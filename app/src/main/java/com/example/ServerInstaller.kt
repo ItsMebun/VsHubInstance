@@ -722,7 +722,17 @@ object ServerInstaller {
             val soFile = File(nativeDir, soName)
             if (soFile.exists()) {
                 val targetLink = File(toolsBinDir, name)
-                if (replaceWithSymlink(soFile, targetLink)) {
+                if (name == "bash") {
+                    try {
+                        targetLink.writeText("#!/system/bin/sh\nexec -a bash \"${soFile.absolutePath}\" \"\$@\"\n")
+                        targetLink.setExecutable(true, false)
+                        standaloneLinked.add(name)
+                    } catch (e: Exception) {
+                        if (replaceWithSymlink(soFile, targetLink)) {
+                            standaloneLinked.add(name)
+                        }
+                    }
+                } else if (replaceWithSymlink(soFile, targetLink)) {
                     standaloneLinked.add(name)
                 }
             }
@@ -950,13 +960,19 @@ object ServerInstaller {
             modified = true
         }
 
+        val resolvedBashPath = if (toolsBinDir != null) {
+            File(toolsBinDir, "bash").takeIf { it.exists() }?.absolutePath ?: bashBinary?.absolutePath ?: ""
+        } else {
+            bashBinary?.absolutePath ?: ""
+        }
+
         if (bashBinary != null) {
             val existingBash = profiles.optJSONObject("bash")
             val existingBashPath = existingBash?.optString("path", "")
             val hasOverrideName = existingBash?.optBoolean("overrideName", false) == true
-            if (existingBash == null || existingBashPath != bashBinary.absolutePath || !hasOverrideName) {
+            if (existingBash == null || existingBashPath != resolvedBashPath || !hasOverrideName) {
                 val bashProfile = JSONObject().apply {
-                    put("path", bashBinary.absolutePath)
+                    put("path", resolvedBashPath)
                     put("args", org.json.JSONArray().apply {
                         put("--login")
                         put("-i")

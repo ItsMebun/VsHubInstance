@@ -814,7 +814,7 @@ class VSCodiumImprovementsTest {
             val userSettings = org.json.JSONObject(File(userDataDir, "User/settings.json").readText())
             assertEquals("bash", userSettings.optString("terminal.integrated.defaultProfile.linux"))
             val profiles = userSettings.getJSONObject("terminal.integrated.profiles.linux")
-            assertEquals(File(nativeDir, "libt_bash.so").absolutePath, profiles.getJSONObject("bash").getString("path"))
+            assertEquals(File(dirsExecutable.toolsBinDir, "bash").absolutePath, profiles.getJSONObject("bash").getString("path"))
             assertEquals(File(dirsExecutable.toolsBinDir, "sh").absolutePath, profiles.getJSONObject("sh").getString("path"))
 
             // Env population in normal executable mode

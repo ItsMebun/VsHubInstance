@@ -636,6 +636,56 @@ body,
   min-width: 0 !important;
   box-sizing: border-box !important;
   overflow-x: hidden !important;
+  overflow-y: auto !important;
+}
+
+@media (max-height: 520px) {
+  .letterpress {
+    display: none !important;
+  }
+}
+
+/* Profiles editor narrow-mode stacking & wrapping (Task 1.1) */
+.profiles-editor,
+.profiles-editor > .monaco-split-view2,
+.profiles-editor > .monaco-split-view2 > .split-view-container {
+  display: flex !important;
+  flex-direction: column !important;
+  width: 100% !important;
+  height: auto !important;
+  max-width: 100% !important;
+  overflow: visible !important;
+}
+
+.profiles-editor .sidebar-view,
+.profiles-editor .contents-view,
+.profiles-editor .sidebar-container,
+.profiles-editor .contents-container {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  height: auto !important;
+  overflow: visible !important;
+}
+
+.profiles-editor .profile-associations-table,
+.profiles-editor .profile-content-tree-header,
+.profiles-editor .profile-tree-item-container,
+.profiles-editor .profile-body .profile-row-container {
+  display: flex !important;
+  flex-direction: column !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+  overflow-wrap: anywhere !important;
+}
+
+.profiles-editor .monaco-inputbox,
+.profiles-editor .monaco-select-box {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
 }
 
 /* D4: Replace desktop watermark shortcut hints with 3 touch-friendly actions */
@@ -776,7 +826,7 @@ body,
     bottom: var(--vsc-drawer-bottom, 22px) !important;
     left: 0 !important;
     right: 0 !important;
-    background: rgba(0, 0, 0, 0.52) !important;
+    background: rgba(15, 17, 21, 0.28) !important;
     z-index: 59 !important;
   }
 

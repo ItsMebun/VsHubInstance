@@ -2,6 +2,9 @@ package com.example
 
 import android.app.Activity
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.net.Uri
@@ -170,9 +173,7 @@ object WebViewConfigurator {
         webView.isHorizontalScrollBarEnabled = false
         webView.setBackgroundColor(ThemeColorHelper.getLastPageColor(context))
 
-        if (clipboardBridge != null) {
-            webView.addJavascriptInterface(clipboardBridge, ClipboardBridge.JS_INTERFACE_NAME)
-        }
+        // Clipboard handled via WebViewCompat.addWebMessageListener in installClipboardPolyfill
         if (themeColorBridge != null) {
             webView.addJavascriptInterface(themeColorBridge, THEME_JS_INTERFACE_NAME)
         }
@@ -317,60 +318,123 @@ object WebViewConfigurator {
      */
     fun installClipboardPolyfill(webView: WebView, port: Int, bridgeToken: String) {
         if (port <= 0 || bridgeToken.isBlank()) return
+        val context = webView.context
+        val allowedOrigins = setOf(
+            "http://127.0.0.1:$port",
+            "http://localhost:$port"
+        )
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            try {
+                WebViewCompat.addWebMessageListener(
+                    webView,
+                    "VSCodiumClipboardBridge",
+                    allowedOrigins,
+                    object : WebViewCompat.WebMessageListener {
+                        override fun onPostMessage(
+                            view: WebView,
+                            message: androidx.webkit.WebMessageCompat,
+                            sourceOrigin: Uri,
+                            isMainFrame: Boolean,
+                            replyProxy: androidx.webkit.JavaScriptReplyProxy
+                        ) {
+                            val data = message.data ?: return
+                            try {
+                                val json = org.json.JSONObject(data)
+                                val type = json.optString("type")
+                                val requestId = json.optString("requestId")
+                                val text = json.optString("text")
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+
+                                when (type) {
+                                    "read" -> {
+                                        val clipText = try {
+                                            val clip = cm?.primaryClip
+                                            if (clip != null && clip.itemCount > 0) {
+                                                clip.getItemAt(0).text?.toString() ?: clip.getItemAt(0).coerceToText(context).toString()
+                                            } else ""
+                                        } catch (_: Exception) { "" }
+                                        val replyJson = org.json.JSONObject().apply {
+                                            put("requestId", requestId)
+                                            put("text", clipText ?: "")
+                                        }
+                                        replyProxy.postMessage(replyJson.toString())
+                                    }
+                                    "write" -> {
+                                        if (!text.isNullOrEmpty()) {
+                                            try {
+                                                val clip = ClipData.newPlainText("VSCodium", text)
+                                                cm?.setPrimaryClip(clip)
+                                            } catch (_: Exception) {}
+                                        }
+                                        val replyJson = org.json.JSONObject().apply {
+                                            put("requestId", requestId)
+                                            put("success", true)
+                                        }
+                                        replyProxy.postMessage(replyJson.toString())
+                                    }
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to add WebMessageListener for clipboard", e)
+            }
+        }
+
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
 
-        val quotedToken = JSONObject.quote(bridgeToken)
         val script = """
             (function() {
                 if (window.top !== window) return;
                 if (window.__vscodiumClipboardPatched) return;
-                var bridgeToken = $quotedToken;
-                var bridge = window.${ClipboardBridge.JS_INTERFACE_NAME};
-                if (!bridge) return;
+                var bridge = window.VSCodiumClipboardBridge;
+                if (!bridge || typeof bridge.postMessage !== 'function') return;
+
+                var reqIdCounter = 0;
+                function callBridge(type, text) {
+                    return new Promise(function(resolve, reject) {
+                        var reqId = 'req_' + (++reqIdCounter) + '_' + Date.now();
+                        var listener = function(event) {
+                            try {
+                                var data = JSON.parse(event.data);
+                                if (data && data.requestId === reqId) {
+                                    bridge.onmessage = null;
+                                    resolve(data);
+                                }
+                            } catch (_) {}
+                        };
+                        bridge.onmessage = listener;
+                        bridge.postMessage(JSON.stringify({ type: type, requestId: reqId, text: text }));
+                    });
+                }
 
                 function wrapRead(orig) {
                     return function() {
-                        var self = this, args = arguments;
-                        try {
-                            return Promise.resolve(orig.apply(self, args)).catch(function(reason) {
-                                var text = bridge.readFromClipboard(bridgeToken);
-                                return (text === null || text === undefined) ? '' : text;
-                            });
-                        } catch (e) {
-                            var text = bridge.readFromClipboard(bridgeToken);
-                            return Promise.resolve((text === null || text === undefined) ? '' : text);
-                        }
+                        return callBridge('read').then(function(res) {
+                            return res.text || '';
+                        }).catch(function() {
+                            return orig ? orig.apply(this, arguments) : '';
+                        });
                     };
                 }
 
                 function wrapWrite(orig) {
                     return function(text) {
-                        var self = this, args = arguments;
-                        try {
-                            return Promise.resolve(orig.apply(self, args)).catch(function(reason) {
-                                if (typeof text === 'string' && bridge.copyToClipboard(bridgeToken, text)) {
-                                    return;
-                                }
-                                throw reason;
-                            });
-                        } catch (e) {
-                            if (typeof text === 'string' && bridge.copyToClipboard(bridgeToken, text)) {
-                                return Promise.resolve();
-                            }
-                            return Promise.reject(e);
-                        }
+                        if (typeof text !== 'string') text = String(text || '');
+                        return callBridge('write', text).then(function(res) {
+                            return res.success ? undefined : (orig ? orig.apply(this, arguments) : undefined);
+                        }).catch(function() {
+                            return orig ? orig.apply(this, arguments) : undefined;
+                        });
                     };
                 }
 
-                var proto = window.Clipboard && window.Clipboard.prototype;
-                if (proto && typeof proto.readText === 'function') {
-                    proto.readText = wrapRead(proto.readText);
-                    if (typeof proto.writeText === 'function') {
-                        proto.writeText = wrapWrite(proto.writeText);
+                if (navigator.clipboard) {
+                    if (typeof navigator.clipboard.readText === 'function') {
+                        navigator.clipboard.readText = wrapRead(navigator.clipboard.readText.bind(navigator.clipboard));
                     }
-                    window.__vscodiumClipboardPatched = true;
-                } else if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
-                    navigator.clipboard.readText = wrapRead(navigator.clipboard.readText.bind(navigator.clipboard));
                     if (typeof navigator.clipboard.writeText === 'function') {
                         navigator.clipboard.writeText = wrapWrite(navigator.clipboard.writeText.bind(navigator.clipboard));
                     }
@@ -379,10 +443,6 @@ object WebViewConfigurator {
             })();
         """.trimIndent()
 
-        val allowedOrigins = setOf(
-            "http://127.0.0.1:$port",
-            "http://localhost:$port"
-        )
         try {
             WebViewCompat.addDocumentStartJavaScript(webView, script, allowedOrigins)
         } catch (e: Exception) {
