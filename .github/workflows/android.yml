@@ -1,0 +1,286 @@
+name: Android CI (Workflow 2)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Gradle Wrapper Exists and Is Executable
+        run: |
+          set -euo pipefail
+          if [[ ! -f "gradlew" ]]; then
+            echo "gradlew not found, generating Gradle wrapper..."
+            gradle wrapper
+          fi
+          chmod +x gradlew
+          chmod +x scripts/*.sh scripts/*.py
+          ./gradlew --version
+
+      - name: Generate Ephemeral Debug Keystore
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.android
+          if [[ ! -f "debug.keystore" ]]; then
+            echo "Generating ephemeral debug.keystore for CI..."
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -alias androiddebugkey \
+              -keypass android \
+              -storepass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          cp -f debug.keystore ~/.android/debug.keystore
+
+      - name: Evaluate Signing Credentials
+        id: evaluate-signing
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" && -n "${{ secrets.KEYSTORE_PASSWORD }}" ]]; then
+            echo "HAS_SIGNING=true" >> "$GITHUB_ENV"
+            echo "Signing secrets detected."
+          else
+            echo "HAS_SIGNING=false" >> "$GITHUB_ENV"
+            echo "No signing secrets detected; release signing will be skipped."
+          fi
+
+      - name: Install Tooling Dependencies (patchelf & unzip)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y patchelf unzip curl
+
+      - name: Locate Preinstalled NDK or Restore Cached NDK r27c
+        id: locate-ndk
+        run: |
+          set -euo pipefail
+          NDK_PATH=""
+          for base in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" "${ANDROID_HOME:-}/ndk" "${ANDROID_SDK_ROOT:-}/ndk" "/usr/local/lib/android/sdk/ndk"; do
+            if [[ -n "${base}" && -d "${base}" ]]; then
+              if [[ -d "${base}/toolchains/llvm" ]]; then
+                NDK_PATH="${base}"
+                break
+              else
+                cand=$(ls -d "${base}/"* 2>/dev/null | sort -V | tail -n 1 || true)
+                if [[ -n "${cand}" && -d "${cand}/toolchains/llvm" ]]; then
+                  NDK_PATH="${cand}"
+                  break
+                fi
+              fi
+            fi
+          done
+          if [[ -n "${NDK_PATH}" ]]; then
+            echo "FOUND_NDK=true" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+            echo "Using preinstalled NDK: ${NDK_PATH}"
+          else
+            echo "FOUND_NDK=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Cache Android NDK r27c (Fallback when not preinstalled)
+        if: env.FOUND_NDK != 'true'
+        id: cache-ndk
+        uses: actions/cache@v4
+        with:
+          path: /opt/android-ndk-r27c
+          key: android-ndk-r27c-linux-x86_64
+
+      - name: Install NDK r27c on Cache Miss
+        if: env.FOUND_NDK != 'true'
+        run: |
+          set -euo pipefail
+          if [[ ! -d "/opt/android-ndk-r27c/toolchains/llvm" ]]; then
+            curl -fsSL "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip" -o /tmp/ndk.zip
+            sudo unzip -q /tmp/ndk.zip -d /opt
+            rm -f /tmp/ndk.zip
+          fi
+          echo "ANDROID_NDK_HOME=/opt/android-ndk-r27c" >> "$GITHUB_ENV"
+
+      - name: Cache node-pty Build Inputs
+        uses: actions/cache@v4
+        with:
+          path: .cache/pty-build
+          key: pty-build-v1-${{ hashFiles('server-manifest.lock', 'scripts/build-standalone-pty.sh') }}
+
+      - name: Cache Native Terminal Tools Packages
+        uses: actions/cache@v4
+        with:
+          path: .cache/tools-download
+          key: tools-download-v1-${{ hashFiles('tools-manifest.lock', 'scripts/fetch-tools.sh') }}
+
+      - name: Fetch and Stage Server Distribution + Bionic node-pty
+        env:
+          REQUIRE_PATCHELF: "1"
+          REQUIRE_PTY: "1"
+        run: |
+          set -euo pipefail
+          ./scripts/fetch-server.sh
+          ./scripts/fetch-tools.sh
+
+      - name: Run Unit Tests and Assemble Debug APK
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug
+
+      - name: Verify APK Integrity and ELF Constraints
+        run: |
+          set -euo pipefail
+          ./scripts/verify-apk.sh app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish Debug APK to Prerelease (latest-debug)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-apk
+          APK_ASSET="dist-apk/vscodium-arm64-debug.apk"
+          cp -f app/build/outputs/apk/debug/app-debug.apk "${APK_ASSET}"
+          if ! gh release view latest-debug --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            if ! gh release create latest-debug \
+              --repo "${GITHUB_REPOSITORY}" \
+              --prerelease \
+              --title "Latest Debug APK" \
+              --notes "Automated debug APK build (release assets do not count toward Actions artifact storage)." 2>/tmp/gh_release_err.log; then
+              echo "::warning::Skipping release creation (insufficient permissions or fork context)."
+              cat /tmp/gh_release_err.log || true
+              exit 0
+            fi
+          fi
+          if ! gh release upload latest-debug "${APK_ASSET}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber 2>/tmp/gh_upload_err.log; then
+            echo "::warning::Skipping release upload (insufficient permissions or fork context)."
+            cat /tmp/gh_upload_err.log || true
+            exit 0
+          fi
+          echo "Published ${APK_ASSET} to prerelease tag latest-debug (commit ${GITHUB_SHA::7})."
+
+      - name: Assemble and Sign Release APK
+        if: env.HAS_SIGNING == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="$(pwd)/release.keystore"
+          echo "${KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE_FILE}"
+          export KEYSTORE_PATH="${KEYSTORE_FILE}"
+
+          ./gradlew --no-daemon assembleRelease
+          rm -f "${KEYSTORE_FILE}"
+
+      - name: Publish Signed Release APK to Prerelease (latest-debug)
+        if: env.HAS_SIGNING == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-apk
+          REL_ASSET="dist-apk/vscodium-arm64-release.apk"
+          cp -f app/build/outputs/apk/release/app-release.apk "${REL_ASSET}"
+          if ! gh release upload latest-debug "${REL_ASSET}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber 2>/tmp/gh_rel_upload_err.log; then
+            echo "::warning::Skipping signed release APK upload (insufficient permissions or fork context)."
+            cat /tmp/gh_rel_upload_err.log || true
+            exit 0
+          fi
+
+  mobile-snapshots:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install WebP Encoder (cwebp)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends webp
+
+      - name: Install Playwright Harness Dependencies
+        working-directory: scripts/playwright-harness
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Cache x64 VSCodium Server Tarball
+        uses: actions/cache@v4
+        with:
+          path: .cache/server-download
+          key: server-x64-v1-${{ hashFiles('server-manifest.lock') }}
+
+      - name: Fetch Pinned x64 VSCodium Server
+        run: |
+          set -euo pipefail
+          VSC_TAG=$(node -e "console.log(JSON.parse(require('fs').readFileSync('server-manifest.lock','utf8')).vscodium_tag)")
+          TAR_NAME="vscodium-reh-web-linux-x64-${VSC_TAG}.tar.gz"
+          mkdir -p .cache/server-download
+          if [[ ! -f ".cache/server-download/${TAR_NAME}" ]]; then
+            curl -fsSL "https://github.com/VSCodium/vscodium/releases/download/${VSC_TAG}/${TAR_NAME}" -o ".cache/server-download/${TAR_NAME}"
+          fi
+
+      - name: Verify Single-Source Assets & Guardrails
+        run: |
+          set -euo pipefail
+          node scripts/playwright-harness/verify-single-source.mjs
+          if [[ -f "scripts/verify-ci-guards.mjs" ]]; then
+            node scripts/verify-ci-guards.mjs
+          fi
+
+      - name: Capture Before & After Mobile Workbench Snapshots
+        working-directory: scripts/playwright-harness
+        run: |
+          set -euo pipefail
+          node capture-snapshots.mjs --mode=before --out=snapshots/before --allow-overflow
+          node capture-snapshots.mjs --mode=after --out=snapshots/after
+          TOTAL_BYTES=$(du -sb snapshots | awk '{print $1}')
+          echo "Mobile snapshots total bytes: ${TOTAL_BYTES} (limit: 10485760)"
+          if (( TOTAL_BYTES > 10485760 )); then
+            echo "ERROR: Snapshot artifact exceeds 10 MiB budget (${TOTAL_BYTES} bytes)" >&2
+            exit 1
+          fi
+
+      - name: Upload Mobile Snapshot Artifacts (<= 10 MB WebP, 1-day retention)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-workbench-snapshots
+          path: |
+            scripts/playwright-harness/README.md
+            scripts/playwright-harness/snapshots/
+          retention-days: 1
+          if-no-files-found: warn

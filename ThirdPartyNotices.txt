@@ -1,0 +1,50 @@
+Third Party Software Notices and Information
+--------------------------------------------------
+
+This application incorporates or adapts components from the following open source projects:
+
+1. VSCodium (MIT License)
+   Source: https://github.com/VSCodium/vscodium
+   Copyright (c) The VSCodium contributors.
+
+2. Visual Studio Code - Code-OSS (MIT License)
+   Source: https://github.com/microsoft/vscode
+   Copyright (c) Microsoft Corporation.
+
+3. VSCodroid (MIT License)
+   Source: https://github.com/rmyndharis/VSCodroid
+   Copyright (c) VSCodroid contributors.
+   Adapted components: edge-to-edge WindowInsets & cutout handling, hardware-accelerated
+   WebView focus/clipboard fallback bridge, responsive status bar / dialog rules,
+   touch modifier accessory bar & beforeinput chord injection concept, WebView version guard,
+   dynamic theme-color contrast sync, per-upgrade WebView cache reset,
+   Pty Host worker-thread adaptation, webview service-worker patch, and NDK node-pty build script.
+
+4. Node.js (MIT and BSD-style Licenses)
+   Source: https://github.com/nodejs/node
+   Copyright Node.js contributors.
+
+5. node-pty (MIT License)
+   Source: https://github.com/microsoft/node-pty
+   Copyright (c) Microsoft Corporation.
+
+6. Termux Packages (Apache-2.0 / GPLv3)
+   Source: https://github.com/termux/termux-packages
+   Copyright (c) Termux contributors.
+
+7. Ripgrep (MIT / UNLICENSE)
+   Source: https://github.com/BurntSushi/ripgrep
+   Copyright (c) Andrew Gallant.
+
+8. PCRE2 (BSD-3-Clause License)
+   Source: https://github.com/PCRE2Project/pcre2
+   Copyright (c) University of Cambridge.
+
+9. AndroidX WebKit, Core, and Jetpack libraries (Apache-2.0)
+   Copyright (c) The Android Open Source Project.
+
+10. Apache Commons Compress (Apache-2.0)
+    Copyright (c) The Apache Software Foundation.
+
+11. Zstandard JNI (BSD 2-Clause License)
+    Copyright (c) Luben Karavelov.

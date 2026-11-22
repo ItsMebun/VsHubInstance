@@ -1,0 +1,204 @@
+Adapted from VSCodroid (MIT License, https://github.com/rmyndharis/VSCodroid)
+for VS Code commit e646868227c3e3a9e3f24277c8c7220be42c0be7 (VSCodium 1.143.17232).
+
+Run the Pty Host inside a worker_threads Worker instead of forking a child
+process, keeping it outside Android 12+'s background child-process limit (32)
+and gracefully flushing remaining terminal output before teardown.
+
+diff --git a/src/bootstrap-fork.ts b/src/bootstrap-fork.ts
+--- a/src/bootstrap-fork.ts
++++ b/src/bootstrap-fork.ts
+@@ -7,6 +7,28 @@ import * as performance from './vs/base/common/performance.js';
+ import { removeGlobalNodeJsModuleLookupPaths, devInjectNodeModuleLookupPath } from './bootstrap-node.js';
+ import { bootstrapESM } from './bootstrap-esm.js';
+ import { enableNodeCompileCache, getNodeCompileCacheKindForUtilityProcess } from './vs/base/node/nodeCompileCache.js';
++import { isMainThread, parentPort } from 'worker_threads';
++
++// When running as a worker_threads Worker instead of child_process.fork(), expose
++// the same IPC surface (process.send, process.connected, disconnect/message events).
++if (!isMainThread && parentPort) {
++	const port = parentPort;
++	const proc = process as unknown as {
++		send?: (message: unknown) => boolean;
++		connected?: boolean;
++		disconnect?: () => void;
++	};
++	proc.send = (message: unknown) => { port.postMessage(message); return true; };
++	proc.connected = true;
++	proc.disconnect = () => { process.emit('disconnect' as never); };
++	port.on('message', (message: unknown) => {
++		if (message && typeof message === 'object' && '__vsc_disconnect' in message) {
++			proc.connected = false;
++			process.emit('disconnect' as never);
++			return;
++		}
++		process.emit('message' as never, message as never);
++	});
++}
+ 
+ performance.mark('code/fork/start');
+ 
+diff --git a/src/vs/base/node/workerAsChildProcess.ts b/src/vs/base/node/workerAsChildProcess.ts
+new file mode 100644
+--- /dev/null
++++ b/src/vs/base/node/workerAsChildProcess.ts
+@@ -0,0 +1,105 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { ChildProcess, ForkOptions } from 'child_process';
++import { EventEmitter } from 'events';
++import { Worker } from 'worker_threads';
++
++const WORKER_EXIT_GRACE_MS = 3_000;
++
++/**
++ * Runs a module that expects to be a `child_process.fork` child inside a
++ * `worker_threads` Worker, presenting the ChildProcess subset VS Code IPC uses.
++ */
++export class WorkerAsChildProcess extends EventEmitter {
++
++	private readonly _worker: Worker;
++	private _connected = true;
++	private _killed = false;
++	private _killSignal: NodeJS.Signals | number = 'SIGTERM';
++
++	constructor(modulePath: string, args: string[], options: ForkOptions) {
++		super();
++
++		const execArgv: string[] = [];
++		let maxOldGenerationSizeMb: number | undefined;
++		for (const arg of options.execArgv ?? []) {
++			const match = /^--max-old-space-size=(\d+)$/.exec(arg);
++			if (match) {
++				maxOldGenerationSizeMb = parseInt(match[1], 10);
++			} else {
++				execArgv.push(arg);
++			}
++		}
++
++		this._worker = new Worker(modulePath, {
++			argv: args,
++			env: options.env as NodeJS.ProcessEnv,
++			execArgv,
++			resourceLimits: maxOldGenerationSizeMb ? { maxOldGenerationSizeMb } : undefined,
++			stdout: true,
++			stderr: true
++		});
++
++		this._worker.on('message', (message: unknown) => this.emit('message', message));
++		this._worker.on('error', (err: Error) => {
++			this._connected = false;
++			this.emit('error', err);
++		});
++		this._worker.on('exit', (code: number) => {
++			this._connected = false;
++			this.emit('exit', this._killed ? 0 : code, this._killed ? this._killSignal : null);
++		});
++	}
++
++	get pid(): number {
++		return this._worker.threadId;
++	}
++
++	get connected(): boolean {
++		return this._connected;
++	}
++
++	get stdout(): NodeJS.ReadableStream {
++		return this._worker.stdout;
++	}
++
++	get stderr(): NodeJS.ReadableStream {
++		return this._worker.stderr;
++	}
++
++	send(message: unknown): boolean {
++		if (!this._connected) {
++			return false;
++		}
++		try {
++			this._worker.postMessage(message);
++			return true;
++		} catch (err) {
++			this.emit('error', err);
++			return false;
++		}
++	}
++
++	kill(signal?: NodeJS.Signals | number): void {
++		if (this._killed) {
++			return;
++		}
++		this._killed = true;
++		this._connected = false;
++		this._killSignal = signal ?? 'SIGTERM';
++
++		if (signal === 'SIGKILL' || signal === 9) {
++			this._worker.terminate();
++			return;
++		}
++
++		try {
++			this._worker.postMessage({ __vsc_disconnect: true });
++		} catch {
++			// Ignore if worker already closed
++		}
++
++		const deadline = setTimeout(() => { this._worker.terminate(); }, WORKER_EXIT_GRACE_MS);
++		this._worker.once('exit', () => clearTimeout(deadline));
++	}
++}
++
++export function forkOrWorker(useWorker: boolean, fork: typeof import('child_process').fork, modulePath: string, args: string[], options: ForkOptions): ChildProcess {
++	if (useWorker) {
++		return new WorkerAsChildProcess(modulePath, args, options) as unknown as ChildProcess;
++	}
++	return fork(modulePath, args, options);
++}
+diff --git a/src/vs/base/parts/ipc/node/ipc.cp.ts b/src/vs/base/parts/ipc/node/ipc.cp.ts
+--- a/src/vs/base/parts/ipc/node/ipc.cp.ts
++++ b/src/vs/base/parts/ipc/node/ipc.cp.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { ChildProcess, fork, ForkOptions } from 'child_process';
++import { forkOrWorker } from '../../../node/workerAsChildProcess.js';
+ import { createCancelablePromise, Delayer } from '../../../common/async.js';
+ import { VSBuffer } from '../../../common/buffer.js';
+ import { CancellationToken } from '../../../common/cancellation.js';
+@@ -79,6 +80,11 @@ export interface IIPCOptions {
+ 	 * full of messages - see notes on that method.
+ 	 */
+ 	useQueue?: boolean;
++
++	/**
++	 * Runs the module in a worker_threads Worker instead of forking a process.
++	 */
++	useWorker?: boolean;
+ }
+ 
+ export class Client implements IChannelClient, IDisposable {
+@@ -204,7 +210,8 @@ export class Client implements IChannelClient, IDisposable {
+ 
+ 			removeDangerousEnvVariables(forkOpts.env);
+ 
+-			this.child = fork(this.modulePath, args, forkOpts);
++			const asWorker = this.options.useWorker === true;
++			this.child = forkOrWorker(asWorker, fork, this.modulePath, args, forkOpts);
+ 
+ 			const onMessageEmitter = new Emitter<VSBuffer>();
+ 			const onRawMessage = Event.fromNodeEventEmitter(this.child, 'message', msg => msg);
+diff --git a/src/vs/platform/terminal/node/nodePtyHostStarter.ts b/src/vs/platform/terminal/node/nodePtyHostStarter.ts
+--- a/src/vs/platform/terminal/node/nodePtyHostStarter.ts
++++ b/src/vs/platform/terminal/node/nodePtyHostStarter.ts
+@@ -22,6 +22,7 @@ export class NodePtyHostStarter extends Disposable implements IPtyHostStarter {
+ 	start(): IPtyHostConnection {
+ 		const opts: IIPCOptions = {
+ 			serverName: 'Pty Host',
++			useWorker: true,
+ 			args: ['--type=ptyHost', '--logsPath', this._environmentService.logsHome.with({ scheme: Schemas.file }).fsPath],
+ 			env: {
+ 				VSCODE_ESM_ENTRYPOINT: 'vs/platform/terminal/node/ptyHostMain',

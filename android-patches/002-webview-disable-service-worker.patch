@@ -1,0 +1,27 @@
+Adapted from VSCodroid (MIT License, https://github.com/rmyndharis/VSCodroid)
+for VS Code commit e646868227c3e3a9e3f24277c8c7220be42c0be7 (VSCodium 1.143.17232).
+
+Disable the webview service worker inside Android WebView iframes where
+controllerchange never fires, and relax the inline script CSP hash accordingly.
+
+diff --git a/src/vs/workbench/contrib/webview/browser/pre/index.html b/src/vs/workbench/contrib/webview/browser/pre/index.html
+--- a/src/vs/workbench/contrib/webview/browser/pre/index.html
++++ b/src/vs/workbench/contrib/webview/browser/pre/index.html
+@@ -5,7 +5,7 @@
+ 	<meta charset="UTF-8">
+ 
+ 	<meta http-equiv="Content-Security-Policy"
+-		content="default-src 'none'; script-src 'sha256-7cKy9iQfWRXcgRS74x6I4q5cRDkv8nQz51jecqMmQ5w=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
++		content="default-src 'none'; script-src 'unsafe-inline' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
+ 
+ 	<!-- Disable pinch zooming -->
+ 	<meta name="viewport"
+@@ -33,7 +33,7 @@
+ 		const ID = searchParams.get('id');
+ 		const webviewOrigin = searchParams.get('origin');
+ 		const onElectron = searchParams.get('platform') === 'electron';
+-		const disableServiceWorker = searchParams.has('disableServiceWorker');
++		const disableServiceWorker = true;
+ 		const expectedWorkerVersion = parseInt(searchParams.get('swVersion'));
+ 
+ 		/**

@@ -1,0 +1,363 @@
+{
+  "schema_version": 1,
+  "arch": "arm64-v8a",
+  "prefix": "libt_",
+  "termux_repo_base": "https://packages.termux.dev/apt/termux-main/",
+  "support_archive": "tools-support.tar.gz",
+  "packages": [
+    {
+      "tier": "T1",
+      "package": "bash",
+      "version": "5.3.20",
+      "filename": "bash_5.3.20_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/b/bash/bash_5.3.20_aarch64.deb",
+      "sha256": "26b5b3ab5b0ac0e3b372ac1e7ddd89270519c1eb25b88fe4175485c2de8086b2",
+      "size_bytes": 956852,
+      "license": "GPL-3.0-or-later",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/bin/bash": "libt_bash.so"
+      }
+    },
+    {
+      "tier": "T1",
+      "package": "readline",
+      "version": "8.3.6",
+      "filename": "readline_8.3.6_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/r/readline/readline_8.3.6_aarch64.deb",
+      "sha256": "616cc73009bc0223f61caed8dd09455714455aa5ea5e180126e2f69c4c775136",
+      "size_bytes": 294164,
+      "license": "GPL-3.0-or-later",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libreadline.so.8.3": "libt_readline.so"
+      }
+    },
+    {
+      "tier": "T1",
+      "package": "libiconv",
+      "version": "1.19.1",
+      "filename": "libiconv_1.19.1_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libi/libiconv/libiconv_1.19.1_aarch64.deb",
+      "sha256": "a1c6323eff4f660e16ae6f5832356444b3269c19a4f61146355a49e7c4be5ed1",
+      "size_bytes": 562252,
+      "license": "LGPL-2.1-or-later",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libiconv.so": "libt_icv.so"
+      }
+    },
+    {
+      "tier": "T1",
+      "package": "ncurses",
+      "version": "6.6.20260307+really6.5.20250830",
+      "filename": "ncurses_6.6.20260307+really6.5.20250830_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/n/ncurses/ncurses_6.6.20260307+really6.5.20250830_aarch64.deb",
+      "sha256": "f44bbfdc3d42ec0217bffa978309390e59cea5a48a9a83226d4a496c42ad0b99",
+      "size_bytes": 557792,
+      "license": "MIT",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libncursesw.so.6.5": "libt_ncurses.so",
+        "./data/data/com.termux/files/usr/bin/clear": "libt_clear.so",
+        "./data/data/com.termux/files/usr/bin/tset": "libt_tset.so"
+      }
+    },
+    {
+      "tier": "T1",
+      "package": "busybox",
+      "version": "1.38.0-1",
+      "filename": "busybox_1.38.0-1_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/b/busybox/busybox_1.38.0-1_aarch64.deb",
+      "sha256": "1bb7f1d4c00cadd0e1117b6dd7110311b8bf749ef00b486e96cfdc11c98f8fd9",
+      "size_bytes": 471928,
+      "license": "GPL-2.0-only",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/bin/busybox": "libt_busybox.so",
+        "./data/data/com.termux/files/usr/lib/libbusybox.so.1.38.0": "libt_bbcore.so"
+      }
+    },
+    {
+      "tier": "T1",
+      "package": "libandroid-selinux",
+      "version": "14.0.0.11-1",
+      "filename": "libandroid-selinux_14.0.0.11-1_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/liba/libandroid-selinux/libandroid-selinux_14.0.0.11-1_aarch64.deb",
+      "sha256": "00afd8c34087c2864737b51fd9d104dc5e955f6ec3c0f50c0c7ef5b4a56866b9",
+      "size_bytes": 59624,
+      "license": "Apache-2.0",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libandroid-selinux.so": "libt_selinux.so"
+      }
+    },
+    {
+      "tier": "T1",
+      "package": "ripgrep",
+      "version": "15.2.0",
+      "filename": "ripgrep_15.2.0_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/r/ripgrep/ripgrep_15.2.0_aarch64.deb",
+      "sha256": "38e28bc297000517b24702568a483eca7dc3323eb6bdccc9033f031776bdcc6c",
+      "size_bytes": 1216572,
+      "license": "MIT OR Unlicense",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/bin/rg": "librg.so"
+      }
+    },
+    {
+      "tier": "T1",
+      "package": "pcre2",
+      "version": "10.49",
+      "filename": "pcre2_10.49_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/p/pcre2/pcre2_10.49_aarch64.deb",
+      "sha256": "c27995e5f52b8ecc9b8b3e662eb08e49f82a18bfd3f34343936acc7b23964724",
+      "size_bytes": 1001320,
+      "license": "BSD-3-Clause",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libpcre2-8.so": "libpcre2-8.so"
+      }
+    },
+    {
+      "tier": "T1",
+      "package": "libandroid-support",
+      "version": "29-1",
+      "filename": "libandroid-support_29-1_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/liba/libandroid-support/libandroid-support_29-1_aarch64.deb",
+      "sha256": "f2f145d6135ad4843ac9670153be3e3944dc1e6f1736d46d2306c28f2b86f517",
+      "size_bytes": 10880,
+      "license": "Apache-2.0",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libandroid-support.so": "libandroid_support.so"
+      }
+    },
+    {
+      "tier": "T2",
+      "package": "git",
+      "version": "2.56.1",
+      "filename": "git_2.56.1_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/g/git/git_2.56.1_aarch64.deb",
+      "sha256": "3343f56fc99e2f0631a553a39789769495435cb07b6ffb3c71a7fcb7bd561e95",
+      "size_bytes": 4566396,
+      "license": "GPL-2.0-only",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/bin/git": "libt_git.so",
+        "./data/data/com.termux/files/usr/libexec/git-core/git-remote-http": "libt_githttp.so"
+      }
+    },
+    {
+      "tier": "T2",
+      "package": "less",
+      "version": "710",
+      "filename": "less_710_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/l/less/less_710_aarch64.deb",
+      "sha256": "bff261b48553bcde3a93e0d7c2a51dbb1b7e5025767a1ee9a1cb4459a3789499",
+      "size_bytes": 143624,
+      "license": "GPL-3.0-or-later OR BSD-2-Clause",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/bin/less": "libt_less.so"
+      }
+    },
+    {
+      "tier": "T2",
+      "package": "curl",
+      "version": "8.23.0",
+      "filename": "curl_8.23.0_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/c/curl/curl_8.23.0_aarch64.deb",
+      "sha256": "e57a9975a828eb48790bec0da950795af165aa714f6a33d266c45a4e2898aa85",
+      "size_bytes": 246160,
+      "license": "curl",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/bin/curl": "libt_curl.so"
+      }
+    },
+    {
+      "tier": "T2",
+      "package": "libcurl",
+      "version": "8.23.0",
+      "filename": "libcurl_8.23.0_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libc/libcurl/libcurl_8.23.0_aarch64.deb",
+      "sha256": "2011bb9709261bb3d5ecaa6672faa333be14cf48ad4af37031e3e365309557ac",
+      "size_bytes": 1043340,
+      "license": "curl",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libcurl.so": "libt_cl.so"
+      }
+    },
+    {
+      "tier": "T2",
+      "package": "libnghttp2",
+      "version": "1.71.0",
+      "filename": "libnghttp2_1.71.0_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libn/libnghttp2/libnghttp2_1.71.0_aarch64.deb",
+      "sha256": "ae33e7b21e0636be8686b9b13a20e31267f047f69cb26b4befd70c9a9bae221e",
+      "size_bytes": 96396,
+      "license": "MIT",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libnghttp2.so": "libt_ngh2.so"
+      }
+    },
+    {
+      "tier": "T2",
+      "package": "libnghttp3",
+      "version": "1.19.0",
+      "filename": "libnghttp3_1.19.0_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libn/libnghttp3/libnghttp3_1.19.0_aarch64.deb",
+      "sha256": "8bb6fa31f9281cd48047ec9a571cadf153538f5b38f0203ad7a4e221344b14a6",
+      "size_bytes": 69948,
+      "license": "MIT",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libnghttp3.so": "libt_ngh3.so"
+      }
+    },
+    {
+      "tier": "T2",
+      "package": "libngtcp2",
+      "version": "1.26.0",
+      "filename": "libngtcp2_1.26.0_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libn/libngtcp2/libngtcp2_1.26.0_aarch64.deb",
+      "sha256": "8225ecde58104ef5aa234fa54a1bea5051a8a9ef2937e5ba996b3e8dda68c8eb",
+      "size_bytes": 175116,
+      "license": "MIT",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libngtcp2.so": "libt_ngtp.so",
+        "./data/data/com.termux/files/usr/lib/libngtcp2_crypto_ossl.so": "libt_ngtp_ossl.so"
+      }
+    },
+    {
+      "tier": "T2",
+      "package": "libssh2",
+      "version": "1.11.1-2",
+      "filename": "libssh2_1.11.1-2_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libs/libssh2/libssh2_1.11.1-2_aarch64.deb",
+      "sha256": "1add4e0a926b848814e7e2f1817ea28b123c54cabd5bbc4e5cfd65291cbad84e",
+      "size_bytes": 219220,
+      "license": "BSD-3-Clause",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libssh2.so": "libt_sh.so"
+      }
+    },
+    {
+      "tier": "T2",
+      "package": "openssl",
+      "version": "1:3.6.5",
+      "filename": "openssl_1:3.6.5_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/o/openssl/openssl_1:3.6.5_aarch64.deb",
+      "sha256": "a2fb7856875e63ef6b90442752e05974813372c3ca86d2513a78ea43c67a0f8b",
+      "size_bytes": 2482764,
+      "license": "Apache-2.0",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libcrypto.so.3": "libcrypto3.so",
+        "./data/data/com.termux/files/usr/lib/libssl.so.3": "libssl3.so"
+      }
+    },
+    {
+      "tier": "T2",
+      "package": "zlib",
+      "version": "1.4",
+      "filename": "zlib_1.4_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/z/zlib/zlib_1.4_aarch64.deb",
+      "sha256": "e3027565ae50bcd8ba5113c988b589754ae192c9cc3e6afbe3e4ed7c06b2598e",
+      "size_bytes": 63780,
+      "license": "Zlib",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libz.so.1.4": "libz1.so"
+      }
+    },
+    {
+      "tier": "T2",
+      "package": "ca-certificates",
+      "version": "1:2026.11.05-1",
+      "filename": "ca-certificates_1:2026.11.05-1_all.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/c/ca-certificates/ca-certificates_1:2026.11.05-1_all.deb",
+      "sha256": "12fc350fc5ad638338b06b04835bce897615f8c93f96d30ac396cdb39b850c6b",
+      "size_bytes": 110148,
+      "license": "MPL-2.0",
+      "elf_mappings": {}
+    },
+    {
+      "tier": "T3",
+      "package": "openssh",
+      "version": "10.6p2",
+      "filename": "openssh_10.6p2_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/o/openssh/openssh_10.6p2_aarch64.deb",
+      "sha256": "e5db7ee07fe619eec9044f2cd29d7ca49f5ff4c0b5a1dbcdcccfbcb3849077d8",
+      "size_bytes": 969908,
+      "license": "BSD-2-Clause AND BSD-3-Clause AND ISC",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/bin/ssh": "libt_ssh.so",
+        "./data/data/com.termux/files/usr/bin/scp": "libt_scp.so",
+        "./data/data/com.termux/files/usr/bin/sftp": "libt_sftp.so",
+        "./data/data/com.termux/files/usr/bin/ssh-keygen": "libt_sshkeygen.so",
+        "./data/data/com.termux/files/usr/bin/ssh-agent": "libt_sshagent.so",
+        "./data/data/com.termux/files/usr/bin/ssh-add": "libt_sshadd.so",
+        "./data/data/com.termux/files/usr/bin/ssh-keyscan": "libt_sshkeyscan.so",
+        "./data/data/com.termux/files/usr/libexec/ssh-pkcs11-helper": "libt_sshpkcs11.so",
+        "./data/data/com.termux/files/usr/libexec/ssh-sk-helper": "libt_sshsk.so"
+      }
+    },
+    {
+      "tier": "T3",
+      "package": "ldns",
+      "version": "1.9.2",
+      "filename": "ldns_1.9.2_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/l/ldns/ldns_1.9.2_aarch64.deb",
+      "sha256": "fcc8feb86be077e59cb3fd1f05867061ea1e985b11a36d30603ce1cdecd6b68a",
+      "size_bytes": 305108,
+      "license": "BSD-3-Clause",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libldns.so": "libt_ld.so"
+      }
+    },
+    {
+      "tier": "T3",
+      "package": "libedit",
+      "version": "20260512-3.1-0",
+      "filename": "libedit_20260512-3.1-0_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libe/libedit/libedit_20260512-3.1-0_aarch64.deb",
+      "sha256": "728da8f45e9c0027f0c5844346dd8cea153a43394bceee36a257972acf0ed440",
+      "size_bytes": 79888,
+      "license": "BSD-3-Clause",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libedit.so": "libt_ed.so"
+      }
+    },
+    {
+      "tier": "T3",
+      "package": "krb5",
+      "version": "1.22.3",
+      "filename": "krb5_1.22.3_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/k/krb5/krb5_1.22.3_aarch64.deb",
+      "sha256": "2f8b1831df2d00f821d71b44da2babada49097bc71a1ffcd25bcdbeff466564a",
+      "size_bytes": 902704,
+      "license": "MIT",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libgssapi_krb5.so.2.2": "libt_gsskrb5.so",
+        "./data/data/com.termux/files/usr/lib/libkrb5.so.3.3": "libt_krb5.so",
+        "./data/data/com.termux/files/usr/lib/libk5crypto.so.3.1": "libt_k5cryp.so",
+        "./data/data/com.termux/files/usr/lib/libcom_err.so.3.0": "libt_comerr.so",
+        "./data/data/com.termux/files/usr/lib/libkrb5support.so.0.1": "libt_krb5sup.so"
+      }
+    },
+    {
+      "tier": "T3",
+      "package": "libandroid-glob",
+      "version": "0.6-3",
+      "filename": "libandroid-glob_0.6-3_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/liba/libandroid-glob/libandroid-glob_0.6-3_aarch64.deb",
+      "sha256": "2276ae8adedf0db76c2f4ffc94cc4cceb2f4f5d78e021b54e2e046d1233e7826",
+      "size_bytes": 7032,
+      "license": "BSD-3-Clause",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libandroid-glob.so": "libt_glob.so"
+      }
+    },
+    {
+      "tier": "T3",
+      "package": "libresolv-wrapper",
+      "version": "1.1.8",
+      "filename": "libresolv-wrapper_1.1.8_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libr/libresolv-wrapper/libresolv-wrapper_1.1.8_aarch64.deb",
+      "sha256": "41c989a4c6f85575ac542ab5d710fead6fec4cb41941f634666a68a765c13370",
+      "size_bytes": 11248,
+      "license": "BSD-3-Clause",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libresolv_wrapper.so": "libt_reswrap.so"
+      }
+    }
+  ]
+}

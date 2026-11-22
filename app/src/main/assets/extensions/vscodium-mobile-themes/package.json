@@ -1,0 +1,27 @@
+{
+  "name": "vscodium-mobile-themes",
+  "displayName": "VSCodium Mobile Themes",
+  "description": "Flat Slate Light and Dark themes aligned with NullTrace Hub tokens.",
+  "version": "1.0.0",
+  "publisher": "vscodium-mobile",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Themes"
+  ],
+  "contributes": {
+    "themes": [
+      {
+        "label": "VSCodium Mobile Dark",
+        "uiTheme": "vs-dark",
+        "path": "./themes/vscodium-mobile-dark.json"
+      },
+      {
+        "label": "VSCodium Mobile Light",
+        "uiTheme": "vs",
+        "path": "./themes/vscodium-mobile-light.json"
+      }
+    ]
+  }
+}

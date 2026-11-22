@@ -1,0 +1,1255 @@
+package com.example
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Looper
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import androidx.core.graphics.Insets
+import androidx.core.view.WindowInsetsCompat
+import androidx.test.core.app.ActivityScenario
+import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+import java.io.File
+import java.util.UUID
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class InstanceHubTest {
+
+    @get:Rule
+    val composeRule = createEmptyComposeRule()
+
+    private lateinit var context: Context
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        AllFilesAccessHelper.hasRequestedAllFilesAccessThisProcess = true
+        AllFilesAccessHelper.externalStorageManagerOverride = { true }
+        cleanAppStorage()
+    }
+
+    private fun cleanAppStorage() {
+        File(context.filesDir, "instances.json").delete()
+        File(context.filesDir, "instances.json.tmp").delete()
+        File(context.filesDir, "instances").deleteRecursively()
+        File(context.filesDir, "vscode").deleteRecursively()
+        File(context.filesDir, "home").deleteRecursively()
+        File(context.filesDir, "ipc").deleteRecursively()
+        File(context.cacheDir, "tmp").deleteRecursively()
+    }
+
+    @Test
+    fun testFreshInstallVsLegacyMigrationAndIdempotency() {
+        val fresh = InstanceStore.loadAll(context)
+        assertTrue("Fresh install should start empty", fresh.isEmpty())
+        assertTrue(File(context.filesDir, "instances.json").exists())
+
+        cleanAppStorage()
+        val legacyUserData = File(context.filesDir, "vscode/user-data/User").apply { mkdirs() }
+        val legacySettings = File(legacyUserData, "settings.json").apply {
+            writeText("{\"editor.tabSize\": 2}")
+        }
+
+        val migrated = InstanceStore.ensureMigrated(context)
+        assertEquals(1, migrated.size)
+        val defaultRec = migrated.first()
+        assertEquals("Default", defaultRec.name)
+        assertTrue(defaultRec.usesLegacyPaths)
+
+        val resolved = InstanceStore.resolvePaths(context, defaultRec)
+        assertEquals(File(context.filesDir, "vscode/user-data").absolutePath, resolved.userDataDir.absolutePath)
+        assertEquals(File(context.filesDir, "home").absolutePath, resolved.homeDir.absolutePath)
+        assertEquals(File(context.filesDir, "ipc").absolutePath, resolved.ipcDir.absolutePath)
+        assertTrue("Legacy settings file must remain intact in-place", legacySettings.exists())
+
+        val secondCall = InstanceStore.ensureMigrated(context)
+        assertEquals(1, secondCall.size)
+        assertEquals(defaultRec.id, secondCall.first().id)
+    }
+
+    @Test
+    fun testUuidPathContainmentAndDeleteIsolation() {
+        val fakeWorkspace = File(context.cacheDir, "external-project-${System.nanoTime()}").apply {
+            mkdirs()
+        }
+        val markerFile = File(fakeWorkspace, "keep-me.txt").apply { writeText("important") }
+        try {
+            val id = UUID.randomUUID().toString()
+            val rec = InstanceRecord(id = id, name = "Alpha", startFolder = fakeWorkspace.absolutePath)
+            InstanceStore.saveInstance(context, rec)
+
+            val paths = InstanceStore.resolvePaths(context, rec)
+            assertTrue(paths.userDataDir.absolutePath.contains("instances/$id/user-data"))
+            paths.userDataDir.mkdirs()
+            val instanceFile = File(paths.userDataDir, "state.json").apply { writeText("{}") }
+            assertTrue(instanceFile.exists())
+
+            val afterDelete = InstanceStore.deleteInstance(context, id)
+            assertTrue(afterDelete.none { it.id == id })
+            assertFalse("Instance directory must be deleted", File(context.filesDir, "instances/$id").exists())
+            assertTrue("External startFolder must NOT be deleted", markerFile.exists())
+
+            assertThrows(IllegalArgumentException::class.java) {
+                InstanceStore.resolvePaths(context, InstanceRecord(id = "../escape", name = "Bad"))
+            }
+        } finally {
+            fakeWorkspace.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testValidationHelpersAndSettingsMergeAndServerWiring() {
+        val tempDir = File(context.cacheDir, "wiring-test-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val startFolder = File(tempDir, "proj").apply { mkdirs() }
+
+            val existing = listOf(InstanceRecord(id = UUID.randomUUID().toString(), name = "Work"))
+            assertNotNull(InstanceRecord.validateName("", existing))
+            assertNotNull(InstanceRecord.validateName("  work  ", existing))
+            assertNull(InstanceRecord.validateName("Work", existing, editingId = existing.first().id))
+            assertNull(InstanceRecord.validateName("Personal", existing))
+
+            assertNotNull(InstanceRecord.validateStartFolder("relative/path").second)
+            assertNotNull(InstanceRecord.validateStartFolder(File(tempDir, "missing").absolutePath).second)
+            assertEquals(startFolder.absolutePath, InstanceRecord.validateStartFolder(startFolder.absolutePath).first)
+
+            assertNotNull(InstanceRecord.validateSettingsJson("{bad").second)
+            val validJson = InstanceRecord.validateSettingsJson("{\"editor.tabSize\":2}").first!!
+            val userDir = File(tempDir, "user-data")
+            val serverDir = File(tempDir, "server-data")
+            ServerInstaller.seedDefaultSettingsIfNeeded(
+                serverDataDir = serverDir,
+                userDataDir = userDir,
+                defaultDialogPath = tempDir.absolutePath,
+                customSettingsJson = validJson
+            )
+            val parsedUserJson = JSONObject(File(userDir, "User/settings.json").readText())
+            assertEquals(2, parsedUserJson.getInt("editor.tabSize"))
+            assertEquals("on", parsedUserJson.getString("editor.wordWrap"))
+
+            val (_, blockedErr) = InstanceRecord.parseAndValidateEnvVars("HOME=/tmp")
+            assertNotNull(blockedErr)
+            val (_, vscErr) = InstanceRecord.parseAndValidateEnvVars("VSCODIUM_FOO=bar")
+            assertNotNull(vscErr)
+            val (envMap, okErr) = InstanceRecord.parseAndValidateEnvVars("RUST_LOG=debug\nMY_VAR=hello=world")
+            assertNull(okErr)
+            assertEquals("debug", envMap["RUST_LOG"])
+            assertEquals("hello=world", envMap["MY_VAR"])
+
+            assertNotNull(InstanceRecord.validateNodeMemoryMb("64", 4096).second)
+            assertNotNull(InstanceRecord.validateNodeMemoryMb("8192", 4096).second)
+            assertEquals(1024, InstanceRecord.validateNodeMemoryMb("1024", 4096).first)
+            assertNotNull(InstanceRecord.parseAndValidateExtensions("not valid").second)
+            val (exts, extErr) = InstanceRecord.parseAndValidateExtensions("esbenp.prettier-vscode\nrust-lang.rust-analyzer@0.3.1")
+            assertNull(extErr)
+            assertEquals(listOf("esbenp.prettier-vscode", "rust-lang.rust-analyzer@0.3.1"), exts)
+
+            val rec = InstanceRecord(
+                id = UUID.randomUUID().toString(),
+                name = "Rust",
+                startFolder = startFolder.absolutePath,
+                envVars = mapOf("RUST_LOG" to "info"),
+                nodeMemoryMb = 768,
+                preinstalledExtensions = exts
+            )
+            val dirs = ServerInstaller.ServerDirs(
+                serverDir = File(tempDir, "srv"),
+                homeDir = File(tempDir, "home").apply { mkdirs() },
+                tmpDir = File(tempDir, "tmp").apply { mkdirs() },
+                userDataDir = userDir,
+                extensionsDir = File(tempDir, "ext"),
+                serverDataDir = serverDir,
+                workspaceDir = File(tempDir, "ws"),
+                shimFile = File(tempDir, "shim.js"),
+                caCertFile = File(tempDir, "ca.pem"),
+                ipcDir = File(tempDir, "ipc")
+            )
+            val cmd = ServerProcess.buildServerCommand(
+                nodeExecutable = File(tempDir, "libnode.so"),
+                serverMainJs = File(tempDir, "server-main.js"),
+                dirs = dirs,
+                port = 4321,
+                tokenFile = File(tempDir, "tkn"),
+                instance = rec
+            )
+            assertTrue(cmd.contains("--default-folder=${startFolder.absolutePath}"))
+            assertTrue(cmd.contains("--start-server"))
+            assertTrue(cmd.contains("--reconnection-grace-time=${ServerProcess.RECONNECTION_GRACE_TIME_SECONDS}"))
+            assertFalse(cmd.contains("--enable-remote-auto-shutdown"))
+            assertTrue(cmd.contains("--install-extension=esbenp.prettier-vscode"))
+            assertTrue(cmd.contains("--install-extension=rust-lang.rust-analyzer@0.3.1"))
+
+            val env = linkedMapOf<String, String>()
+            ServerProcess.applyInstanceEnvironment(
+                env = env,
+                context = context,
+                nativeLibDir = tempDir.absolutePath,
+                nodeExecutable = File(tempDir, "libnode.so"),
+                dirs = dirs,
+                maxOldSpaceMb = rec.nodeMemoryMb,
+                isDebuggable = false,
+                instance = rec
+            )
+            assertEquals("info", env["RUST_LOG"])
+            assertEquals(dirs.homeDir.absolutePath, env["HOME"])
+            assertTrue(env["NODE_OPTIONS"]!!.contains("--require=${dirs.shimFile.absolutePath}"))
+            assertTrue(env["NODE_OPTIONS"]!!.contains("--max-old-space-size=768"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testStablePortAndLastActiveAtMigrationAndPersistence() {
+        val legacyJson = JSONObject().apply {
+            put("id", UUID.randomUUID().toString())
+            put("name", "LegacyOrigin")
+            put("port", 41234)
+        }
+        val parsed = InstanceRecord.fromJson(legacyJson)
+        assertNotNull(parsed)
+        assertEquals(41234, parsed!!.effectiveStablePort())
+        assertEquals(41234, parsed.stablePort)
+        assertEquals(0L, parsed.lastActiveAt)
+
+        InstanceStore.saveInstance(context, parsed)
+        InstanceStore.updatePortIfNeeded(context, parsed.id, 42222)
+        InstanceStore.touchLastActive(context, parsed.id, 1700000123456L)
+
+        val reloaded = InstanceStore.findById(context, parsed.id)!!
+        assertEquals(42222, reloaded.effectiveStablePort())
+        assertEquals(42222, reloaded.port)
+        assertEquals(1700000123456L, reloaded.lastActiveAt)
+    }
+
+    @Test
+    fun testServerServiceConcurrencyCapReconnectAndLiveHealthProbeRefresh() = runBlocking {
+        val controller = Robolectric.buildService(ServerService::class.java).create()
+        val service = controller.get()
+        try {
+            val r1 = InstanceRecord(id = UUID.randomUUID().toString(), name = "One")
+            val r2 = InstanceRecord(id = UUID.randomUUID().toString(), name = "Two")
+            val r3 = InstanceRecord(id = UUID.randomUUID().toString(), name = "Three")
+
+            assertTrue(service.startInstance(r1.id, recordOverride = r1) { h, _ -> h.markReady(30001, "t1") } is ServerService.StartResult.StartedOrReconnected)
+            assertTrue(service.startInstance(r2.id, recordOverride = r2) { h, _ -> h.markReady(30002, "t2") } is ServerService.StartResult.StartedOrReconnected)
+            assertEquals(2, service.activeInstanceCount())
+
+            assertTrue(service.startInstance(r1.id, recordOverride = r1) { _, _ -> } is ServerService.StartResult.StartedOrReconnected)
+
+            val res3 = service.startInstance(r3.id, recordOverride = r3) { h, _ -> h.markReady(30003, "t3") }
+            assertEquals(ServerService.StartResult.LimitReached, res3)
+            assertFalse(service.canStartAnother(r3.id))
+
+            service.stopInstance(r1.id)
+            assertEquals(1, service.activeInstanceCount())
+            assertTrue(service.canStartAnother(r3.id))
+            val retry3 = service.startInstance(r3.id, recordOverride = r3) { h, _ -> h.markReady(30003, "t3") }
+            assertEquals(ServerService.StartResult.StartedOrReconnected, retry3)
+            assertEquals(2, service.activeInstanceCount())
+
+            // Live health probe sweep clears Ready instances that have no live process backing them
+            service.refreshRunningStates()
+            assertEquals(0, service.activeInstanceCount())
+            assertEquals(ServerService.ServerState.Stopped, service.getState(r2.id))
+            assertEquals(ServerService.ServerState.Stopped, service.getState(r3.id))
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun testReturnToHubIpcAction() {
+        val ipcDir = File(context.cacheDir, "ipc-hub-${System.nanoTime()}").apply { mkdirs() }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            var returnedCount = 0
+            val ipc = FolderPickerIpc(
+                ipcDir = ipcDir,
+                onRequest = {},
+                onReturnToHub = { returnedCount++ }
+            )
+            val parsed = ipc.parseRequest("""{"id":"hub_1","action":"returnToHub"}""")
+            assertNotNull(parsed)
+            assertEquals("returnToHub", parsed!!.action)
+
+            ipc.start(scope)
+            File(ipcDir, "pick-folder.req").writeText("""{"id":"hub_2","action":"returnToHub"}""")
+
+            val deadline = System.currentTimeMillis() + 3000L
+            while (returnedCount == 0 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50)
+            }
+            assertEquals(1, returnedCount)
+            assertTrue(File(ipcDir, "pick-folder.res").exists())
+            ipc.stop()
+        } finally {
+            scope.cancel()
+            ipcDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testHubUiRedesignedEmptyListEditorOverflowDiscardAndRunningBanner() {
+        ActivityScenario.launch(HubActivity::class.java).use { scenario ->
+            composeRule.waitForIdle()
+            // Top bar title "Instances", centered empty text, persistent extended FAB
+            composeRule.onNodeWithText("Instances").assertIsDisplayed()
+            composeRule.onNodeWithTag("hub_empty_state_text").assertTextContains("No instances yet.")
+            composeRule.onNodeWithTag("hub_new_fab").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+
+            // New instance editor has 3 labeled sections and does NOT show running-only helper
+            composeRule.onNodeWithText("New instance").assertIsDisplayed()
+            composeRule.onNodeWithText("General").assertIsDisplayed()
+            composeRule.onNodeWithText("Environment").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("Extensions").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_running_helper").assertDoesNotExist()
+
+            // Browse still launches system OpenDocumentTree
+            composeRule.onNodeWithTag("editor_folder_input").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_folder_browse_button").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            scenario.onActivity { activity ->
+                val launchedIntent = Shadows.shadowOf(activity).nextStartedActivity
+                assertNotNull("Browse button must launch system folder picker", launchedIntent)
+                assertEquals(Intent.ACTION_OPEN_DOCUMENT_TREE, launchedIntent.action)
+            }
+
+            // Clean cancel closes without discard dialog
+            composeRule.onNodeWithTag("editor_cancel_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("hub_discard_dialog").assertDoesNotExist()
+
+            // Open New instance again, test validation error on blank name (sticky bottom Save is always clickable)
+            composeRule.onNodeWithTag("hub_new_fab").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_save_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("Name must be 1 to 40 characters.").performScrollTo().assertIsDisplayed()
+
+            // Verify placeholders
+            composeRule.onNodeWithTag("editor_settings_input").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText(context.getString(R.string.hub_editor_settings_placeholder), substring = true).assertExists()
+            composeRule.onNodeWithTag("editor_env_input").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText(context.getString(R.string.hub_editor_env_placeholder), substring = true).assertExists()
+
+            // Edit fields + dirty Cancel triggers discard confirmation, Keep editing stays in editor
+            composeRule.onNodeWithTag("editor_name_input").performScrollTo().performTextReplacement("Dev")
+            composeRule.onNodeWithTag("editor_env_input").performScrollTo().performTextInput("FOO=bar")
+            composeRule.onNodeWithTag("editor_memory_input").performScrollTo().performTextReplacement("256abc")
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_memory_input").assertTextContains("256")
+
+            composeRule.onNodeWithTag("editor_cancel_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("hub_discard_dialog").assertIsDisplayed()
+            composeRule.onNodeWithTag("hub_discard_keep_button").performClick()
+            composeRule.waitForIdle()
+
+            // Rotate / recreate preserves unsaved edits
+            scenario.recreate()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("Dev").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("FOO=bar").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_memory_input").performScrollTo().assertTextContains("256")
+
+            // Save valid instance
+            composeRule.onNodeWithTag("editor_save_button").performClick()
+            composeRule.waitForIdle()
+
+            val saved = InstanceStore.loadAll(context)
+            assertEquals(1, saved.size)
+            val rec = saved.first()
+            assertEquals("Dev", rec.name)
+            assertEquals(mapOf("FOO" to "bar"), rec.envVars)
+            assertEquals(256, rec.nodeMemoryMb)
+
+            // Hub row displays name + No folder + same extended FAB, and overflow menu holds Configure/Delete
+            composeRule.onNodeWithTag("hub_row_${rec.id}").assertIsDisplayed()
+            composeRule.onNodeWithText("No folder").assertIsDisplayed()
+            composeRule.onNodeWithTag("hub_new_fab").assertIsDisplayed()
+            composeRule.onNodeWithTag("hub_overflow_${rec.id}").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("hub_configure_${rec.id}").assertIsDisplayed()
+            composeRule.onNodeWithTag("hub_stop_${rec.id}").assertDoesNotExist()
+            composeRule.onNodeWithTag("hub_delete_${rec.id}").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+
+            composeRule.onNodeWithTag("hub_delete_confirm_dialog").assertIsDisplayed()
+            composeRule.onNodeWithTag("hub_delete_confirm_button").performClick()
+            composeRule.waitForIdle()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            assertTrue(InstanceStore.loadAll(context).isEmpty())
+            composeRule.onNodeWithTag("hub_empty_state_text").assertIsDisplayed()
+            composeRule.onNodeWithTag("hub_new_fab").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun testInstanceExitPromptBackImeGuardRotationStayLeaveAndStop() {
+        val rec = InstanceRecord(
+            id = UUID.randomUUID().toString(),
+            name = "MobileRepo",
+            stablePort = 43321
+        )
+        InstanceStore.saveInstance(context, rec)
+
+        try {
+            ActivityScenario.launch<InstanceActivity>(
+                InstanceActivity.createIntent(context, rec.id)
+            ).use { scenario ->
+                composeRule.waitForIdle()
+
+                // Simulate open soft keyboard -> 1st Back hides keyboard only, prompt stays closed
+                scenario.onActivity { activity ->
+                    activity.onBackPressedDispatcher.onBackPressed()
+                }
+                composeRule.waitForIdle()
+                // Exit prompt opened directly when IME is closed
+                composeRule.onNodeWithTag("exit_prompt_title").assertTextContains("Leave MobileRepo?")
+                composeRule.onNodeWithTag("exit_prompt_message").assertTextContains("It keeps running in the background.")
+                composeRule.onNodeWithTag("exit_prompt_stay_button").assertIsDisplayed()
+                composeRule.onNodeWithTag("exit_prompt_leave_button").assertIsDisplayed()
+                composeRule.onNodeWithTag("exit_prompt_stop_button").assertIsDisplayed()
+
+                // Rotation / process recreation preserves open Exit Prompt without silent exit
+                scenario.recreate()
+                composeRule.waitForIdle()
+                scenario.onActivity { activity ->
+                    assertTrue(activity.showExitPrompt)
+                    assertFalse(activity.isFinishing)
+                }
+                composeRule.onNodeWithTag("exit_prompt_title").assertIsDisplayed()
+
+                // Tapping Stay dismisses Exit Prompt and keeps Activity open
+                composeRule.onNodeWithTag("exit_prompt_stay_button").performClick()
+                composeRule.waitForIdle()
+                scenario.onActivity { activity ->
+                    assertFalse(activity.showExitPrompt)
+                    assertFalse(activity.isFinishing)
+                }
+
+                // Tapping Leave finishes InstanceActivity, updates lastActiveAt, and starts HubActivity
+                scenario.onActivity { activity ->
+                    activity.showExitPromptSheet()
+                }
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("exit_prompt_leave_button").performClick()
+                composeRule.waitForIdle()
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+                scenario.onActivity { activity ->
+                    assertTrue(activity.isFinishing)
+                    val nextIntent = Shadows.shadowOf(activity).nextStartedActivity
+                    assertNotNull("Leave should navigate to HubActivity", nextIntent)
+                    assertEquals(HubActivity::class.java.name, nextIntent!!.component?.className)
+                }
+                val afterLeave = InstanceStore.findById(context, rec.id)!!
+                assertTrue("lastActiveAt must be recorded on Leave", afterLeave.lastActiveAt > 0L)
+            }
+
+            // Second launch: test Stop instance navigates to HubActivity and marks server stopped
+            ActivityScenario.launch<InstanceActivity>(
+                InstanceActivity.createIntent(context, rec.id)
+            ).use { scenario2 ->
+                composeRule.waitForIdle()
+                scenario2.onActivity { activity ->
+                    activity.showExitPromptSheet()
+                }
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("exit_prompt_stop_button").performClick()
+                composeRule.waitForIdle()
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+                scenario2.onActivity { activity ->
+                    assertTrue(activity.isFinishing)
+                    val stopIntent = Shadows.shadowOf(activity).nextStartedService
+                    assertNotNull("Stop instance should stop service or running instance", stopIntent)
+                    val hubIntent = Shadows.shadowOf(activity).nextStartedActivity
+                    assertEquals(HubActivity::class.java.name, hubIntent?.component?.className)
+                }
+            }
+        } finally {
+            InstanceStore.deleteInstance(context, rec.id)
+        }
+    }
+
+    @Test
+    fun testImeFirstBackDoubleLeaveGuardAnd200PercentFontScale() {
+        val rec = InstanceRecord(
+            id = UUID.randomUUID().toString(),
+            name = "ScaleTest",
+            startFolder = context.filesDir.absolutePath
+        )
+        InstanceStore.saveInstance(context, rec)
+        try {
+            // 1. Running instance renders at 200% fontScale, shows "Running", overflow Stop, and Edit running helper
+            ActivityScenario.launch(HubActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    activity.setContent {
+                        val base = LocalDensity.current
+                        CompositionLocalProvider(
+                            LocalDensity provides Density(base.density, 2.0f)
+                        ) {
+                            HubTheme(darkTheme = true) {
+                                InstanceListScreen(
+                                    instances = listOf(rec),
+                                    instanceStates = mapOf(rec.id to ServerService.ServerState.Ready(41000, "tok")),
+                                    onCreateInstance = {},
+                                    onOpenInstance = {},
+                                    onConfigureInstance = {},
+                                    onStopInstance = {},
+                                    onRequestDelete = {}
+                                )
+                            }
+                        }
+                    }
+                }
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("hub_row_${rec.id}").assertIsDisplayed()
+                composeRule.onNodeWithTag("hub_status_running_${rec.id}", useUnmergedTree = true).assertIsDisplayed()
+                composeRule.onNodeWithTag("hub_overflow_${rec.id}").performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("hub_stop_${rec.id}").assertIsDisplayed()
+                composeRule.onNodeWithTag("hub_configure_${rec.id}").assertIsDisplayed()
+                composeRule.onNodeWithTag("hub_delete_${rec.id}").assertIsDisplayed()
+
+                scenario.onActivity { activity ->
+                    activity.setContent {
+                        val base = LocalDensity.current
+                        CompositionLocalProvider(
+                            LocalDensity provides Density(base.density, 2.0f)
+                        ) {
+                            HubTheme(darkTheme = false) {
+                                InstanceEditorScreen(
+                                    state = HubViewModel.EditorUiState(editingId = rec.id, name = rec.name),
+                                    isEditingRunning = true,
+                                    onBack = {},
+                                    onNameChanged = {},
+                                    onStartFolderChanged = {},
+                                    onSettingsJsonChanged = {},
+                                    onEnvVarsChanged = {},
+                                    onNodeMemoryChanged = {},
+                                    onExtensionsChanged = {},
+                                    onSave = {}
+                                )
+                            }
+                        }
+                    }
+                }
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("editor_running_helper").assertIsDisplayed()
+                composeRule.onNodeWithTag("editor_save_button").assertIsDisplayed()
+            }
+
+            // 2. IME open -> 1st Back hides IME, 2nd Back opens Exit Prompt; double Leave is idempotent
+            ActivityScenario.launch<InstanceActivity>(
+                InstanceActivity.createIntent(context, rec.id)
+            ).use { scenario ->
+                composeRule.waitForIdle()
+                scenario.onActivity { activity ->
+                    val field = InstanceActivity::class.java.getDeclaredField("isImeCurrentlyVisible")
+                    field.isAccessible = true
+                    field.setBoolean(activity, true)
+                    activity.onBackPressedDispatcher.onBackPressed()
+                    assertFalse("1st Back with IME open must close IME instead of opening Exit Prompt", activity.showExitPrompt)
+
+                    activity.onBackPressedDispatcher.onBackPressed()
+                    assertTrue("2nd Back after IME closes must open Exit Prompt", activity.showExitPrompt)
+
+                    // Rapid double Leave call is guarded cleanly
+                    activity.performGracefulLeave()
+                    activity.performGracefulLeave()
+                    assertTrue(activity.exitActionInFlight)
+                }
+            }
+        } finally {
+            InstanceStore.deleteInstance(context, rec.id)
+        }
+    }
+
+    @Test
+    fun testInstanceBackPolicyDecisions() {
+        // Keyboard open -> hides IME even if folder open and WebView history exists
+        assertEquals(
+            InstanceBackPolicy.Action.HIDE_IME,
+            InstanceBackPolicy.decide(
+                exitActionInFlight = false,
+                isExitPromptVisible = false,
+                isImeVisible = true,
+                hasOpenFolder = true,
+                webViewCanGoBack = true
+            )
+        )
+
+        // Keyboard closed with folder open and WebView history -> immediately shows exit prompt
+        assertEquals(
+            InstanceBackPolicy.Action.SHOW_EXIT_PROMPT,
+            InstanceBackPolicy.decide(
+                exitActionInFlight = false,
+                isExitPromptVisible = false,
+                isImeVisible = false,
+                hasOpenFolder = true,
+                webViewCanGoBack = true
+            )
+        )
+
+        // Exit sheet already showing -> Back dismisses (Stay) rather than stacking a second sheet
+        assertEquals(
+            InstanceBackPolicy.Action.DISMISS_EXIT_PROMPT,
+            InstanceBackPolicy.decide(
+                exitActionInFlight = false,
+                isExitPromptVisible = true,
+                isImeVisible = false,
+                hasOpenFolder = true,
+                webViewCanGoBack = true
+            )
+        )
+
+        // Exit action already in flight -> ignored (double-tap / double-back guard)
+        assertEquals(
+            InstanceBackPolicy.Action.IGNORE,
+            InstanceBackPolicy.decide(
+                exitActionInFlight = true,
+                isExitPromptVisible = false,
+                isImeVisible = false,
+                hasOpenFolder = true,
+                webViewCanGoBack = true
+            )
+        )
+    }
+
+    @Test
+    fun testInstanceActivityBackNeverCallsWebViewGoBackAndClearsHistory() {
+        val rec = InstanceRecord(
+            id = UUID.randomUUID().toString(),
+            name = "BackHistoryTest",
+            stablePort = 43456
+        )
+        InstanceStore.saveInstance(context, rec)
+        try {
+            ActivityScenario.launch<InstanceActivity>(
+                InstanceActivity.createIntent(context, rec.id)
+            ).use { scenario ->
+                composeRule.waitForIdle()
+                scenario.onActivity { activity ->
+                    val wvField = InstanceActivity::class.java.getDeclaredField("webView")
+                    wvField.isAccessible = true
+                    var fakeCanGoBack = true
+                    var goBackCalls = 0
+                    var clearHistoryCalls = 0
+                    val spyWebView = object : android.webkit.WebView(activity) {
+                        override fun canGoBack(): Boolean = fakeCanGoBack
+                        override fun goBack() {
+                            goBackCalls++
+                            fakeCanGoBack = false
+                        }
+                        override fun clearHistory() {
+                            clearHistoryCalls++
+                            fakeCanGoBack = false
+                        }
+                    }
+                    wvField.set(activity, spyWebView)
+
+                    // Single Back with keyboard closed must NEVER call WebView.goBack(), even if canGoBack() is true;
+                    // it opens the Exit Prompt at once
+                    activity.onBackPressedDispatcher.onBackPressed()
+                    assertEquals(0, goBackCalls)
+                    assertTrue(spyWebView.canGoBack())
+                    assertTrue("First Back must immediately show exit prompt even with WebView history", activity.showExitPrompt)
+
+                    // Second Back dismisses sheet (Stay) cleanly without stacking sheets
+                    activity.onBackPressedDispatcher.onBackPressed()
+                    assertFalse("Second Back dismisses Exit Prompt (Stay)", activity.showExitPrompt)
+                    assertEquals(0, goBackCalls)
+
+                    // Subsequent loopback finish clears accumulated WebView history
+                    activity.onWorkbenchPageFinished("http://127.0.0.1:43456/?folder=/sdcard/proj2&tkn=test")
+                    assertEquals(1, clearHistoryCalls)
+                    assertFalse("WebView history must be cleared on loopback page finish", spyWebView.canGoBack())
+                }
+            }
+        } finally {
+            InstanceStore.deleteInstance(context, rec.id)
+        }
+    }
+
+    @Test
+    fun testOverflowMenuConfigureDeleteCancelWorkspacePreservationAndRotation() {
+        val workspaceDir = File(context.cacheDir, "ws-menu-${System.nanoTime()}").apply { mkdirs() }
+        val workspaceFile = File(workspaceDir, "main.kt").apply { writeText("fun main() {}") }
+        val rec = InstanceRecord(
+            id = UUID.randomUUID().toString(),
+            name = "MenuAlpha",
+            startFolder = workspaceDir.absolutePath,
+            settingsJson = "{\n  \"editor.tabSize\": 4\n}",
+            envVars = mapOf("APP_ENV" to "dev"),
+            nodeMemoryMb = 384,
+            preinstalledExtensions = listOf("esbenp.prettier-vscode")
+        )
+        InstanceStore.saveInstance(context, rec)
+        val instanceDir = File(InstanceStore.resolvePaths(context, rec).instanceRoot!!.absolutePath).apply { mkdirs() }
+        File(instanceDir, "marker.txt").writeText("app-data")
+
+        try {
+            ActivityScenario.launch(HubActivity::class.java).use { scenario ->
+                composeRule.waitForIdle()
+
+                // 1. Tapping three dots opens menu WITHOUT launching InstanceActivity
+                composeRule.onNodeWithTag("hub_overflow_${rec.id}").performClick()
+                composeRule.waitForIdle()
+                scenario.onActivity { activity ->
+                    assertNull(
+                        "Tapping three-dot button must not launch InstanceActivity",
+                        Shadows.shadowOf(activity).nextStartedActivity
+                    )
+                }
+
+                // 2. Rotating Hub while overflow menu is open does not crash, and menu remains functional
+                scenario.recreate()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("hub_configure_${rec.id}").assertIsDisplayed().performClick()
+                composeRule.waitForIdle()
+
+                // 3. Configure opens editor pre-filled with saved instance values (same id & settings)
+                composeRule.onNodeWithText("Edit instance").assertIsDisplayed()
+                composeRule.onNodeWithTag("editor_name_input").assertTextContains("MenuAlpha", substring = true)
+                composeRule.onNodeWithTag("editor_settings_input").performScrollTo().assertTextContains("editor.tabSize", substring = true)
+                composeRule.onNodeWithTag("editor_env_input").performScrollTo().assertTextContains("APP_ENV=dev", substring = true)
+                composeRule.onNodeWithTag("editor_memory_input").performScrollTo().assertTextContains("384", substring = true)
+                composeRule.onNodeWithTag("editor_extensions_input").performScrollTo().assertTextContains("esbenp.prettier-vscode", substring = true)
+
+                // Cancel returns to list unchanged
+                composeRule.onNodeWithTag("editor_cancel_button").performClick()
+                composeRule.waitForIdle()
+
+                // 4. Delete -> Cancel leaves instance directory, row, and workspace untouched
+                composeRule.onNodeWithTag("hub_overflow_${rec.id}").performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("hub_delete_${rec.id}").performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("hub_delete_confirm_dialog").assertIsDisplayed()
+                composeRule.onNodeWithText("Delete \"MenuAlpha\"", substring = true).assertIsDisplayed()
+                composeRule.onNodeWithTag("hub_delete_cancel_button").performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("hub_row_${rec.id}").assertIsDisplayed()
+                assertTrue(instanceDir.exists())
+                assertTrue(workspaceFile.exists())
+
+                // Tapping the row opens InstanceActivity (while overflow tap above did not)
+                composeRule.onNodeWithTag("hub_row_${rec.id}").performClick()
+                composeRule.waitForIdle()
+                scenario.onActivity { activity ->
+                    val launched = Shadows.shadowOf(activity).nextStartedActivity
+                    assertNotNull("Tapping row must open InstanceActivity", launched)
+                    assertEquals(InstanceActivity::class.java.name, launched.component?.className)
+                    assertEquals(rec.id, launched.getStringExtra(InstanceActivity.EXTRA_INSTANCE_ID))
+                }
+
+                // 5. Delete -> Confirm deletes ONLY instances/<id>/ and keeps workspace folder intact
+                composeRule.onNodeWithTag("hub_overflow_${rec.id}").performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("hub_delete_${rec.id}").performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("hub_delete_confirm_button").performClick()
+                composeRule.waitForIdle()
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+                assertTrue(InstanceStore.loadAll(context).none { it.id == rec.id })
+                assertFalse("instances/<id>/ directory must be removed", instanceDir.exists())
+                assertTrue("User workspace file must NEVER be deleted", workspaceFile.exists())
+                composeRule.onNodeWithTag("hub_empty_state_text").assertIsDisplayed()
+            }
+        } finally {
+            InstanceStore.deleteInstance(context, rec.id)
+            workspaceDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "land")
+    fun testOverflowMenuLandscapeAndRunningInstanceStopsBeforeDelete() {
+        val workspaceDir = File(context.cacheDir, "ws-running-${System.nanoTime()}").apply { mkdirs() }
+        val workspaceFile = File(workspaceDir, "index.ts").apply { writeText("export const ok = true;") }
+        val rec = InstanceRecord(
+            id = UUID.randomUUID().toString(),
+            name = "RunningOne",
+            startFolder = workspaceDir.absolutePath
+        )
+        InstanceStore.saveInstance(context, rec)
+        val instanceDir = File(InstanceStore.resolvePaths(context, rec).instanceRoot!!.absolutePath).apply { mkdirs() }
+        val logFile = File(instanceDir, "marker.txt").apply { writeText("running-marker") }
+
+        val events = mutableListOf<String>()
+        try {
+            val viewModel = HubViewModel()
+            viewModel.reloadInstances(context)
+            viewModel.updateServiceStates(mapOf(rec.id to ServerService.ServerState.Ready(41200, "tok")))
+
+            ActivityScenario.launch(HubActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    activity.setContent {
+                        HubTheme(darkTheme = true) {
+                            HubRootScreen(
+                                viewModel = viewModel,
+                                onOpenInstance = {},
+                                onStopInstance = {},
+                                onCreateInstance = {},
+                                onConfigureInstance = { r -> viewModel.openEditEditor(activity, r) },
+                                onSaveEditor = { viewModel.saveEditor(activity) },
+                                onConfirmDelete = {
+                                    viewModel.confirmDelete(activity) { id ->
+                                        kotlinx.coroutines.delay(50)
+                                        assertTrue(
+                                            "Instance directory must still exist until graceful stop completes",
+                                            instanceDir.exists()
+                                        )
+                                        events.add("stopped:$id")
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+                composeRule.waitForIdle()
+
+                // Overflow shows Configure, Stop (running), and Delete in landscape
+                composeRule.onNodeWithTag("hub_overflow_${rec.id}").performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("hub_configure_${rec.id}").assertIsDisplayed()
+                composeRule.onNodeWithTag("hub_stop_${rec.id}").assertIsDisplayed()
+                composeRule.onNodeWithTag("hub_delete_${rec.id}").assertIsDisplayed().performClick()
+                composeRule.waitForIdle()
+
+                // Running instance delete dialog warns that instance will be stopped first
+                composeRule.onNodeWithTag("hub_delete_confirm_dialog").assertIsDisplayed()
+                composeRule.onNodeWithText("stopped first", substring = true).assertIsDisplayed()
+
+                composeRule.onNodeWithTag("hub_delete_confirm_button").performClick()
+                val mainLooperShadow = Shadows.shadowOf(Looper.getMainLooper())
+                var ticks = 0
+                while (instanceDir.exists() && ticks < 20) {
+                    mainLooperShadow.idleFor(50, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    ticks++
+                }
+                composeRule.waitForIdle()
+
+                assertEquals(listOf("stopped:${rec.id}"), events)
+                assertFalse(logFile.exists())
+                assertFalse("instances/<id>/ directory must be removed after stop", instanceDir.exists())
+                assertTrue("User workspace folder must remain intact", workspaceFile.exists())
+                assertTrue(InstanceStore.loadAll(context).none { it.id == rec.id })
+            }
+        } finally {
+            InstanceStore.deleteInstance(context, rec.id)
+            workspaceDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w411dp-h915dp")
+    fun testEditorSingleImeInsetAndTightHeightUnpinsActionBar() {
+        ActivityScenario.launch(HubActivity::class.java).use { scenario ->
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("hub_new_fab").performClick()
+            composeRule.waitForIdle()
+
+            val baselineSaveBottom = composeRule.onNodeWithTag("editor_save_button").getBoundsInRoot().bottom
+            val imeDp = 320f
+
+            // Dispatch a realistic IME bottom inset (~320dp) once on decorView
+            scenario.onActivity { activity ->
+                val imePx = (imeDp * activity.resources.displayMetrics.density).toInt()
+                val insets = WindowInsetsCompat.Builder()
+                    .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, imePx))
+                    .setVisible(WindowInsetsCompat.Type.ime(), true)
+                    .build()
+                activity.window.decorView.dispatchApplyWindowInsets(insets.toWindowInsets())
+            }
+            composeRule.waitForIdle()
+
+            val imeSaveBottom = composeRule.onNodeWithTag("editor_save_button").getBoundsInRoot().bottom
+            val saveShiftDp = (baselineSaveBottom - imeSaveBottom).value
+            // Must shift by ~1x IME height (~320dp), NEVER ~2x (~640dp)!
+            assertTrue(
+                "Save button shifted by $saveShiftDp dp; expected single IME height (~320dp), not doubled (~640dp)",
+                saveShiftDp in 280f..360f
+            )
+
+            // Primary editor fields remain comfortably visible above the action bar while typing
+            composeRule.onNodeWithTag("editor_name_input").assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_folder_input").assertIsDisplayed()
+
+            // When remaining height above keyboard is tight (< 260dp, e.g. large IME / landscape),
+            // Cancel/Save unpins to the bottom of the scroll column so input fields keep full space.
+            scenario.onActivity { activity ->
+                val largeImePx = (680f * activity.resources.displayMetrics.density).toInt()
+                val tightInsets = WindowInsetsCompat.Builder()
+                    .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, largeImePx))
+                    .setVisible(WindowInsetsCompat.Type.ime(), true)
+                    .build()
+                activity.window.decorView.dispatchApplyWindowInsets(tightInsets.toWindowInsets())
+            }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_name_input").assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_save_button").performScrollTo().assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun testStreamAR1OpenTargetMatrixAndLegacyJsonMigration() {
+        val startDir = File(context.cacheDir, "r1-start-${System.nanoTime()}").apply { mkdirs() }
+        val activeDir = File(context.cacheDir, "r1-active-${System.nanoTime()}").apply { mkdirs() }
+        val wsFile = File(context.cacheDir, "r1-project-${System.nanoTime()}.code-workspace").apply {
+            writeText("{\"folders\":[]}")
+        }
+        val missingDir = File(context.cacheDir, "r1-missing-${System.nanoTime()}")
+        try {
+            val id = UUID.randomUUID().toString()
+
+            // Legacy JSON without activeFolder/folderEpoch loads cleanly with defaults
+            val legacyJson = org.json.JSONObject().apply {
+                put("id", id)
+                put("name", "LegacyRec")
+                put("startFolder", startDir.absolutePath)
+            }
+            val migrated = InstanceRecord.fromJson(legacyJson)!!
+            assertNull(migrated.activeFolder)
+            assertEquals(0, migrated.folderEpoch)
+            assertEquals(
+                InstanceRecord.OpenTarget(startDir.canonicalPath, ActiveFolder.Kind.FOLDER),
+                migrated.resolveOpenTarget()
+            )
+
+            // Active folder takes precedence over Start folder
+            val withActiveFolder = migrated.copy(
+                activeFolder = ActiveFolder(activeDir.absolutePath, ActiveFolder.Kind.FOLDER, 123L),
+                folderEpoch = 2
+            )
+            val parsed = InstanceRecord.fromJson(withActiveFolder.toJson())!!
+            assertEquals(activeDir.absolutePath, parsed.activeFolder?.path)
+            assertEquals(ActiveFolder.Kind.FOLDER, parsed.activeFolder?.kind)
+            assertEquals(2, parsed.folderEpoch)
+            assertEquals(
+                InstanceRecord.OpenTarget(activeDir.canonicalPath, ActiveFolder.Kind.FOLDER),
+                parsed.resolveOpenTarget()
+            )
+
+            // Active .code-workspace file resolves to WORKSPACE_FILE target
+            val withWorkspaceFile = migrated.copy(
+                activeFolder = ActiveFolder(wsFile.absolutePath, ActiveFolder.Kind.WORKSPACE_FILE, 456L)
+            )
+            assertEquals(
+                InstanceRecord.OpenTarget(wsFile.canonicalPath, ActiveFolder.Kind.WORKSPACE_FILE),
+                withWorkspaceFile.resolveOpenTarget()
+            )
+
+            // Unreadable/missing activeFolder falls back to startFolder, logging reason
+            val reasons = mutableListOf<String>()
+            val fallbackRec = migrated.copy(
+                activeFolder = ActiveFolder(missingDir.absolutePath, ActiveFolder.Kind.FOLDER, 789L)
+            )
+            assertEquals(
+                InstanceRecord.OpenTarget(startDir.canonicalPath, ActiveFolder.Kind.FOLDER),
+                fallbackRec.resolveOpenTarget { reasons.add(it) }
+            )
+            assertTrue(reasons.any { it.contains("falling back to Start folder") })
+
+            // Unset startFolder + unset/missing activeFolder -> null (?ew=true on WebView)
+            val emptyRec = InstanceRecord(id = id, name = "Empty", startFolder = missingDir.absolutePath)
+            assertNull(emptyRec.resolveOpenTarget())
+            assertEquals(
+                "http://127.0.0.1:43210/?ew=true&tkn=tok",
+                InstanceActivity.buildWorkbenchUrl(43210, "tok", emptyRec.resolveOpenTarget())
+            )
+            assertEquals(
+                "http://127.0.0.1:43210/?folder=${Uri.encode(activeDir.canonicalPath)}&tkn=tok",
+                InstanceActivity.buildWorkbenchUrl(43210, "tok", withActiveFolder.resolveOpenTarget())
+            )
+            val wsUrl = InstanceActivity.buildWorkbenchUrl(43210, "tok", withWorkspaceFile.resolveOpenTarget())
+            assertEquals(
+                "http://127.0.0.1:43210/?workspace=${Uri.encode(wsFile.canonicalPath)}&tkn=tok",
+                wsUrl
+            )
+            assertEquals(
+                InstanceRecord.OpenTarget(wsFile.canonicalPath, ActiveFolder.Kind.WORKSPACE_FILE),
+                InstanceActivity.extractOpenTargetFromWorkbenchUrl(wsUrl)
+            )
+        } finally {
+            startDir.deleteRecursively()
+            activeDir.deleteRecursively()
+            wsFile.delete()
+        }
+    }
+
+    @Test
+    fun testStreamAR2R3R4NoServerRestartAndAtomicEpochInterleaving() {
+        val dirA = File(context.cacheDir, "r3-a-${System.nanoTime()}").apply { mkdirs() }
+        val dirB = File(context.cacheDir, "r3-b-${System.nanoTime()}").apply { mkdirs() }
+        val dirC = File(context.cacheDir, "r3-c-${System.nanoTime()}").apply { mkdirs() }
+        val service = Robolectric.setupService(ServerService::class.java)
+        try {
+            val id = UUID.randomUUID().toString()
+            InstanceStore.saveInstance(
+                context,
+                InstanceRecord(
+                    id = id,
+                    name = "DynamicProj",
+                    startFolder = null,
+                    activeFolder = ActiveFolder(dirA.canonicalPath, ActiveFolder.Kind.FOLDER, 100L),
+                    folderEpoch = 0
+                )
+            )
+            val ipcDir = InstanceStore.resolvePaths(context, InstanceStore.findById(context, id)!!).ipcDir.apply {
+                mkdirs()
+            }
+            File(ipcDir, FolderPickerIpc.ACTIVE_FOLDER_FILE).writeText(
+                """{"path":"${dirA.canonicalPath}","kind":"folder","epoch":0,"updatedAt":100}"""
+            )
+
+            // R2: Running server stays running when Start folder changes (URL override handles reopen)
+            var launchCount = 0
+            assertEquals(ServerService.StartResult.StartedOrReconnected, service.startInstance(id) { _, _ -> launchCount++ })
+            assertEquals(1, launchCount)
+
+            // R3: Non-folder edit preserves activeFolder and folderEpoch, including concurrent tracker writes
+            val viewModel = HubViewModel()
+            viewModel.reloadInstances(context)
+            viewModel.openEditEditor(context, InstanceStore.findById(context, id)!!)
+            // Concurrent tracker updates activeFolder to dirC at epoch 0 while editor is open
+            assertTrue(
+                InstanceStore.updateActiveFolder(
+                    context,
+                    id,
+                    ActiveFolder(dirC.canonicalPath, ActiveFolder.Kind.FOLDER, 200L),
+                    expectedEpoch = 0
+                )
+            )
+            viewModel.onNameChanged("RenamedProj")
+            assertTrue(viewModel.saveEditor(context))
+
+            val afterRename = InstanceStore.findById(context, id)!!
+            assertEquals("RenamedProj", afterRename.name)
+            assertEquals(0, afterRename.folderEpoch)
+            assertEquals(dirC.canonicalPath, afterRename.activeFolder?.path)
+
+            // R3: Changing startFolder -> increments folderEpoch, clears activeFolder & IPC report
+            viewModel.openEditEditor(context, afterRename)
+            viewModel.onStartFolderChanged(dirB.absolutePath)
+            assertTrue(viewModel.saveEditor(context))
+
+            val afterStartChange = InstanceStore.findById(context, id)!!
+            assertEquals(dirB.canonicalPath, afterStartChange.startFolder)
+            assertEquals(1, afterStartChange.folderEpoch)
+            assertNull(afterStartChange.activeFolder)
+            assertFalse(FolderPickerIpc.hasActiveFolderReport(ipcDir))
+
+            // R4: Stale epoch report (epoch 0) MUST be dropped; matching epoch (epoch 1) succeeds
+            assertFalse(
+                InstanceStore.updateActiveFolder(
+                    context,
+                    id,
+                    ActiveFolder(dirA.canonicalPath, ActiveFolder.Kind.FOLDER, 300L),
+                    expectedEpoch = 0
+                )
+            )
+            assertNull(InstanceStore.findById(context, id)?.activeFolder)
+            assertTrue(
+                InstanceStore.updateActiveFolder(
+                    context,
+                    id,
+                    ActiveFolder(dirC.canonicalPath, ActiveFolder.Kind.FOLDER, 350L),
+                    expectedEpoch = 1
+                )
+            )
+            assertEquals(dirC.canonicalPath, InstanceStore.findById(context, id)?.activeFolder?.path)
+
+            // R4: Non-canonical or missing path in updateActiveFolder is dropped
+            assertFalse(
+                InstanceStore.updateActiveFolder(
+                    context,
+                    id,
+                    ActiveFolder("${dirB.canonicalPath}/../does-not-exist", ActiveFolder.Kind.FOLDER, 400L),
+                    expectedEpoch = 1
+                )
+            )
+
+            // R2: ServerService does not restart server on reopen
+            assertEquals(ServerService.StartResult.StartedOrReconnected, service.startInstance(id) { _, _ -> launchCount++ })
+            assertEquals(1, launchCount)
+
+            val dirs = ServerInstaller.ServerDirs(
+                serverDir = File(context.cacheDir, "fake-server"),
+                homeDir = File(context.cacheDir, "fake-home"),
+                tmpDir = File(context.cacheDir, "fake-tmp"),
+                userDataDir = File(context.cacheDir, "fake-ud"),
+                extensionsDir = File(context.cacheDir, "fake-ext"),
+                serverDataDir = File(context.cacheDir, "fake-sd"),
+                workspaceDir = File(context.cacheDir, "fake-ws"),
+                shimFile = File(context.cacheDir, "shim.js"),
+                caCertFile = File(context.cacheDir, "cacert.pem"),
+                ipcDir = ipcDir
+            )
+            val updatedRec = InstanceStore.findById(context, id)!!
+            val cmd = ServerProcess.buildServerCommand(
+                nodeExecutable = File("/data/node"),
+                serverMainJs = File("/data/server-main.js"),
+                port = 43210,
+                tokenFile = File("/data/tok"),
+                dirs = dirs,
+                instance = updatedRec
+            )
+            assertTrue(cmd.contains("--default-folder=${dirC.canonicalPath}"))
+        } finally {
+            service.onDestroy()
+            dirA.deleteRecursively()
+            dirB.deleteRecursively()
+            dirC.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testStreamAR6FlushAndTimeoutAndHubEditorDisplay() = kotlinx.coroutines.test.runTest {
+        val dirA = File(context.cacheDir, "ui-a-${System.nanoTime()}").apply { mkdirs() }
+        val dirB = File(context.cacheDir, "ui-b-${System.nanoTime()}").apply { mkdirs() }
+        val ipcDir = File(context.cacheDir, "ipc-flush-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            // R6: Timeout when no ack arrives returns false without crashing
+            assertFalse(FolderPickerIpc.requestTrackerFlushAndAwaitAck(ipcDir, timeoutMs = 80L))
+
+            val id = UUID.randomUUID().toString()
+            InstanceStore.saveInstance(
+                context,
+                InstanceRecord(
+                    id = id,
+                    name = "WorkspaceApp",
+                    startFolder = dirA.canonicalPath,
+                    activeFolder = ActiveFolder(dirB.canonicalPath, ActiveFolder.Kind.FOLDER, 500L),
+                    folderEpoch = 3
+                )
+            )
+
+            val viewModel = HubViewModel()
+            viewModel.reloadInstances(context)
+
+            ActivityScenario.launch(HubActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    activity.setContent {
+                        HubTheme(darkTheme = false) {
+                            HubRootScreen(
+                                viewModel = viewModel,
+                                onOpenInstance = {},
+                                onStopInstance = {},
+                                onCreateInstance = { viewModel.openCreateEditor(activity) },
+                                onConfigureInstance = { r -> viewModel.openEditEditor(activity, r) },
+                                onSaveEditor = { viewModel.saveEditor(activity) },
+                                onConfirmDelete = {}
+                            )
+                        }
+                    }
+                }
+                composeRule.waitForIdle()
+
+                // Hub list row renders single resolved next-open target line (active folder dirB)
+                composeRule.onNodeWithTag("hub_row_target_folder_$id", useUnmergedTree = true)
+                    .assertIsDisplayed()
+                    .assertTextContains(middleTruncatePath(dirB.canonicalPath), substring = true)
+
+                // Editor shows Start folder AND read-only Current folder (dirB)
+                composeRule.onNodeWithTag("hub_overflow_$id").performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("hub_configure_$id").performClick()
+                composeRule.waitForIdle()
+
+                composeRule.onNodeWithTag("editor_folder_input")
+                    .assertIsDisplayed()
+                    .assertTextContains(dirA.canonicalPath, substring = true)
+                composeRule.onNodeWithTag("editor_current_folder_input")
+                    .performScrollTo()
+                    .assertIsDisplayed()
+                    .assertTextContains(middleTruncatePath(dirB.canonicalPath), substring = true)
+
+                // Re-saving without changing Start folder keeps activeFolder & epoch
+                composeRule.onNodeWithTag("editor_name_input")
+                    .performScrollTo()
+                    .performTextReplacement("WorkspaceAppRenamed")
+                composeRule.onNodeWithTag("editor_save_button").performClick()
+                composeRule.waitForIdle()
+            }
+
+            val afterEdit = InstanceStore.findById(context, id)!!
+            assertEquals("WorkspaceAppRenamed", afterEdit.name)
+            assertEquals(dirB.canonicalPath, afterEdit.activeFolder?.path)
+            assertEquals(3, afterEdit.folderEpoch)
+        } finally {
+            dirA.deleteRecursively()
+            dirB.deleteRecursively()
+            ipcDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testEditorAdjustResizeDoublePaddingPrevention() {
+        // 1. Edge-to-edge (unshrunk window): full IME bottom padding is needed
+        assertEquals(
+            960,
+            computeAdjustedImeBottomPaddingPx(
+                desiredBottomPx = 960,
+                unshrunkRootHeightPx = 2400,
+                currentRootHeightPx = 2400
+            )
+        )
+        // 2. API 29 / OEM adjustResize already shrank window by full 960px IME height -> 0px extra padding
+        assertEquals(
+            0,
+            computeAdjustedImeBottomPaddingPx(
+                desiredBottomPx = 960,
+                unshrunkRootHeightPx = 2400,
+                currentRootHeightPx = 1440
+            )
+        )
+        // 3. Partial shrink (e.g. navBar excluded or partial OEM resize): applies only uncompensated delta
+        assertEquals(
+            816,
+            computeAdjustedImeBottomPaddingPx(
+                desiredBottomPx = 960,
+                unshrunkRootHeightPx = 2400,
+                currentRootHeightPx = 2256
+            )
+        )
+    }
+}

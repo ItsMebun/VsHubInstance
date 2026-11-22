@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="hub_window_background">#F6F8FB</color>
+
+    <style name="Theme.VSCodium" parent="android:Theme.DeviceDefault.Light.NoActionBar">
+        <item name="android:windowBackground">@color/hub_window_background</item>
+        <!-- Transparent system bars for edge-to-edge without bytecode bar-color calls -->
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <!-- Cutout mode is API-gated via @integer/window_cutout_mode (shortEdges on API 29, always on 30+) -->
+        <item name="android:windowLayoutInDisplayCutoutMode">@integer/window_cutout_mode</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
+
+    <!-- shortEdges (1) on API 29; values-v30 upgrades to always (3). -->
+    <integer name="window_cutout_mode">1</integer>
+</resources>

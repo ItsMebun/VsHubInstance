@@ -1,0 +1,73 @@
+<resources>
+    <string name="app_name">VSCodium</string>
+    <string name="server_service_notification_title">VSCodium Server</string>
+    <string name="server_service_notification_desc">Running VS Code web server and extension host on 127.0.0.1</string>
+    <string name="server_service_notification_multi_desc">Running %1$d active VSCodium server instances on 127.0.0.1</string>
+    <string name="webview_outdated_title">Update Android System WebView</string>
+    <string name="webview_outdated_message">Detected Chromium WebView %1$s (Chrome %2$d). Version %3$d+ is recommended so VSCodium renders panes and menus without blank screens.</string>
+    <string name="action_continue">Continue</string>
+    <string name="before_unload_title">Leave Editor?</string>
+    <string name="before_unload_message">Unsaved changes in open editors may be lost if you navigate away.</string>
+    <string name="action_leave">Leave</string>
+    <string name="action_stay">Stay</string>
+    <string name="diagnostics_copied_toast">Diagnostics copied to clipboard</string>
+
+    <string name="hub_title">Instances</string>
+    <string name="hub_empty_state">No instances yet.</string>
+    <string name="hub_new_instance">New instance</string>
+    <string name="hub_no_folder">No folder</string>
+    <string name="hub_status_running">Running</string>
+    <string name="hub_overflow_cd">Instance options for %1$s</string>
+    <string name="hub_action_open">Open</string>
+    <string name="hub_action_configure">Configure</string>
+    <string name="hub_action_stop">Stop</string>
+    <string name="hub_action_delete">Delete</string>
+    <string name="hub_limit_title">Instance limit reached</string>
+    <string name="hub_limit_message">Stop another running instance first (limit 2).</string>
+    <string name="hub_action_ok">OK</string>
+    <string name="hub_delete_title">Delete instance?</string>
+    <string name="hub_delete_message">Delete \"%1$s\" and its app data? Workspace folders are not deleted.</string>
+    <string name="hub_delete_running_message">\"%1$s\" is currently running. It will be stopped first, then its app data will be deleted. Workspace folders are not deleted.</string>
+    <string name="hub_action_cancel">Cancel</string>
+    <string name="hub_discard_title">Discard changes?</string>
+    <string name="hub_discard_message">Unsaved changes to this instance will be lost.</string>
+    <string name="hub_discard_keep">Keep editing</string>
+    <string name="hub_discard_confirm">Discard</string>
+
+    <string name="hub_editor_create_title">New instance</string>
+    <string name="hub_editor_edit_title">Edit instance</string>
+    <string name="hub_editor_section_general">General</string>
+    <string name="hub_editor_section_environment">Environment</string>
+    <string name="hub_editor_section_extensions">Extensions</string>
+    <string name="hub_editor_helper_restart">Memory, environment, and extension changes apply on the instance\'s next start.</string>
+    <string name="hub_editor_name_label">Name</string>
+    <string name="hub_editor_name_helper">1 to 40 characters, unique across instances</string>
+    <string name="hub_editor_folder_label">Start folder</string>
+    <string name="hub_editor_folder_helper">Opens the next time you open this instance.</string>
+    <string name="hub_editor_folder_browse">Browse</string>
+    <string name="hub_editor_folder_clear_cd">Clear start folder</string>
+    <string name="hub_editor_current_folder_label">Current folder</string>
+    <string name="hub_editor_current_folder_none">Not set</string>
+    <string name="hub_editor_current_folder_helper">Tracked automatically from the open workspace; takes priority over Start folder.</string>
+    <string name="hub_editor_settings_label">Settings JSON (optional)</string>
+    <string name="hub_editor_settings_placeholder">{\n  \"editor.fontSize\": 14,\n  \"editor.tabSize\": 2\n}</string>
+    <string name="hub_editor_settings_helper">JSON object, e.g. {\"editor.fontSize\": 14}</string>
+    <string name="hub_editor_env_label">Environment variables</string>
+    <string name="hub_editor_env_placeholder">NODE_ENV=development\nLOG_LEVEL=debug</string>
+    <string name="hub_editor_env_helper">KEY=VALUE, one per line</string>
+    <string name="hub_editor_memory_label">Node memory limit</string>
+    <string name="hub_editor_memory_placeholder">512</string>
+    <string name="hub_editor_memory_suffix">MB</string>
+    <string name="hub_editor_memory_helper">Default %1$d MB, device max %2$d MB</string>
+    <string name="hub_editor_extensions_label">Pre-installed extensions</string>
+    <string name="hub_editor_extensions_placeholder">esbenp.prettier-vscode\nrust-lang.rust-analyzer</string>
+    <string name="hub_editor_extensions_helper">publisher.extension, one per line</string>
+    <string name="hub_editor_save">Save</string>
+    <string name="hub_editor_back_cd">Back to instances</string>
+
+    <string name="exit_prompt_title">Leave %1$s?</string>
+    <string name="exit_prompt_message">It keeps running in the background.</string>
+    <string name="exit_prompt_stay">Stay</string>
+    <string name="exit_prompt_leave">Leave</string>
+    <string name="exit_prompt_stop">Stop instance</string>
+</resources>

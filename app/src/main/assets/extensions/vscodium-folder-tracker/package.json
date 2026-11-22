@@ -1,0 +1,23 @@
+{
+  "name": "vscodium-folder-tracker",
+  "displayName": "VSCodium Folder Tracker",
+  "description": "Tracks active workspace folders and .code-workspace files per instance epoch",
+  "version": "1.0.0",
+  "publisher": "vscodium",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.98.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  }
+}

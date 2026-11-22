@@ -1,0 +1,12 @@
+{
+  "vscodium_tag": "1.143.17232",
+  "vscodium_sha": "ca7f7b44b5e5c3faa663f6cdc043998f71936653",
+  "ms_commit": "e646868227c3e3a9e3f24277c8c7220be42c0be7",
+  "node_version": "24.18.0",
+  "ndk_version": "27.2.12479018",
+  "asset_name": "vscodium-reh-web-linux-arm64-1.143.17232.tar.gz",
+  "sha256": "5ad0ccbda2010e99dbb8306fbabfcfd91c80a56ad579ad7903f6635b95d0615f",
+  "size_bytes": 100314479,
+  "file_count": 4709,
+  "built_at": "2026-11-12T00:00:00Z"
+}

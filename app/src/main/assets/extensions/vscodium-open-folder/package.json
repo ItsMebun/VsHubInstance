@@ -1,0 +1,37 @@
+{
+  "name": "vscodium-open-folder",
+  "displayName": "VSCodium Open Folder",
+  "description": "Android folder chooser integration for VSCodium",
+  "version": "1.0.0",
+  "publisher": "vscodium",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.98.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:workbench.action.files.openFolder",
+    "onCommand:workbench.action.files.openFolderInNewWindow",
+    "onCommand:workbench.action.files.openFileFolder",
+    "onCommand:workbench.action.files.openFileFolderInNewWindow",
+    "onCommand:vscodium.returnToHub"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "vscodium.returnToHub",
+        "title": "Return to Hub",
+        "category": "VSCodium"
+      }
+    ]
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  }
+}

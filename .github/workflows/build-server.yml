@@ -1,0 +1,107 @@
+name: Build VSCodium Server (Workflow 1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      vscodium_ref:
+        description: 'VSCodium tag or commit to build'
+        required: true
+        default: '1.143.17232'
+  push:
+    tags:
+      - 'server-*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-server:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 340
+    steps:
+      - name: Free Disk Space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          df -h
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.0
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 17
+
+      - name: Install Native Build Tools & Android NDK r27c
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential zstd patchelf jq libsecret-1-dev libkrb5-dev unzip curl
+          NDK_ZIP="/tmp/android-ndk-r27c-linux.zip"
+          curl -fsSL "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip" -o "${NDK_ZIP}"
+          sudo unzip -q "${NDK_ZIP}" -d /opt
+          rm -f "${NDK_ZIP}"
+          echo "ANDROID_NDK_HOME=/opt/android-ndk-r27c" >> "$GITHUB_ENV"
+
+      - name: Cache Node Dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            ~/.cache/yarn
+          key: server-${{ inputs.vscodium_ref || github.ref_name }}-${{ hashFiles('scripts/**', 'android-patches/**') }}
+          restore-keys: |
+            server-${{ inputs.vscodium_ref || github.ref_name }}-
+            server-
+
+      - name: Execute Server Build Pipeline (with NDK node-pty)
+        env:
+          NODE_OPTIONS: "--max-old-space-size=8192"
+          NDK_VERSION: "27.2.12479018"
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.sh scripts/*.py
+          REF="${{ inputs.vscodium_ref }}"
+          if [[ -z "${REF}" && "${{ github.ref }}" == refs/tags/server-* ]]; then
+            REF="${GITHUB_REF_NAME#server-}"
+            REF="${REF#v}"
+          fi
+          REF="${REF:-1.143.17232}"
+          ./scripts/build-server.sh "${REF}"
+
+      - name: Audit Native Addons
+        run: |
+          set -euo pipefail
+          python3 scripts/audit-native-addons.py
+
+      - name: Upload Server Distribution Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vscodium-reh-web-linux-arm64
+          path: |
+            dist/vscodium-reh-web-linux-arm64-*.tar.gz
+            dist/server-manifest.json
+            dist/*.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (Tags only)
+        if: startsWith(github.ref, 'refs/tags/server-')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "${{ github.ref_name }}" \
+            dist/vscodium-reh-web-linux-arm64-*.tar.gz \
+            dist/server-manifest.json \
+            dist/*.sha256 \
+            --title "VSCodium Server Distribution ${{ github.ref_name }}" \
+            --notes "Reproducible bionic arm64-v8a server distribution for Android with NDK-compiled node-pty"

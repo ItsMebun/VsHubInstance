@@ -1,0 +1,871 @@
+/* Single-source mobile responsive CSS for VSCodium Web Workbench.
+ * Shared identically between Android WebView (WebViewConfigurator.kt) and Playwright snapshot harness.
+ * Rules:
+ *  - No backdrop-filter, no universal (*) selectors, no stacked box-shadows.
+ *  - No CSS height overrides on virtualized .monaco-list-row / .monaco-tl-row.
+ *  - Colors driven strictly by --vscode-* CSS custom properties.
+ */
+
+html,
+body,
+.monaco-workbench {
+  overscroll-behavior: none !important;
+  -webkit-tap-highlight-color: transparent !important;
+  max-width: 100vw !important;
+  overflow-x: hidden !important;
+}
+
+.monaco-scrollable-element {
+  -webkit-overflow-scrolling: touch !important;
+}
+
+/* Core flex/grid shrink safety so narrow splits never push containers past 100vw */
+.monaco-workbench .part,
+.monaco-pane-view .pane,
+.monaco-pane-view .pane > .pane-header,
+.monaco-pane-view .pane > .pane-body,
+.monaco-workbench .part.editor > .content .editor-group-container,
+.monaco-workbench .part.editor > .content .editor-group-container > .editor-container,
+.monaco-workbench .part.titlebar > .titlebar-container,
+.monaco-workbench .part.titlebar > .titlebar-container > .titlebar-center,
+.monaco-workbench .part.titlebar .command-center-center,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-and-actions-container,
+.monaco-workbench .part.sidebar > .content,
+.monaco-workbench .part.panel > .content {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+/* Titlebar & layout controls */
+.monaco-workbench .part.titlebar {
+  overflow: hidden !important;
+}
+
+.monaco-workbench .part.titlebar > .titlebar-container {
+  display: flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+}
+
+.monaco-workbench .part.titlebar > .titlebar-container.has-center > .titlebar-left {
+  flex: 0 1 auto !important;
+  width: auto !important;
+  min-width: 0 !important;
+}
+
+.monaco-workbench .part.titlebar > .titlebar-container.has-center > .titlebar-center {
+  flex: 1 1 0% !important;
+  width: auto !important;
+  max-width: none !important;
+  min-width: 0 !important;
+  margin: 0 4px !important;
+  overflow: hidden !important;
+  justify-content: flex-start !important;
+}
+
+.monaco-workbench .part.titlebar > .titlebar-container.has-center > .titlebar-right {
+  flex: 0 0 auto !important;
+  width: auto !important;
+  min-width: max-content !important;
+  justify-content: flex-end !important;
+}
+
+.monaco-workbench .part.titlebar > .titlebar-container > .titlebar-center > .window-title {
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  max-width: 100% !important;
+}
+
+/* View headers, pane headers, and action bars: wrap cleanly instead of clipping leftmost icons */
+.monaco-workbench .part.sidebar > .composite.title,
+.monaco-workbench .part.panel > .composite.title,
+.monaco-pane-view .pane > .pane-header {
+  height: auto !important;
+  min-height: 36px !important;
+  flex-wrap: wrap !important;
+  gap: 4px !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+  overflow: hidden !important;
+}
+
+.monaco-workbench .part.panel > .composite.title > .composite-bar-container,
+.monaco-workbench .part.panel > .composite.title > .composite-bar-container > .monaco-action-bar {
+  max-width: 100% !important;
+  min-width: 0 !important;
+  overflow: hidden !important;
+}
+
+.monaco-workbench .part.sidebar > .composite.title .title-actions,
+.monaco-workbench .part.sidebar > .composite.title .actions-container,
+.monaco-workbench .part.panel > .composite.title .global-actions .actions-container,
+.monaco-workbench .part.panel > .composite.title .composite-bar-container .actions-container,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .title-actions .actions-container,
+.monaco-pane-view .pane > .pane-header .actions .actions-container {
+  flex-wrap: wrap !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+/* Horizontal scrolling for single-row editor tabs & breadcrumbs */
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container {
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  -webkit-overflow-scrolling: touch !important;
+}
+
+.monaco-breadcrumbs {
+  flex-wrap: nowrap !important;
+  overflow-x: auto !important;
+  max-width: 100% !important;
+}
+
+/* Touch-friendly sashes & scrollbar thumbs */
+.monaco-sash {
+  touch-action: none !important;
+}
+
+.monaco-sash.vertical {
+  min-width: 8px !important;
+}
+
+.monaco-sash.horizontal {
+  min-height: 8px !important;
+}
+
+/* Flat surfaces & viewport clamping for overlay widgets (Quick Input, Dialogs, Menus, Hover, Suggest, Find, Toasts) */
+.quick-input-widget,
+.monaco-dialog-box,
+.monaco-menu,
+.monaco-menu-container,
+.monaco-workbench .monaco-hover,
+.monaco-workbench .suggest-widget,
+.monaco-workbench .parameter-hints-widget,
+.notifications-toasts,
+.notification-toast,
+.find-widget {
+  box-shadow: none !important;
+  max-width: calc(100vw - 16px) !important;
+  box-sizing: border-box !important;
+}
+
+.quick-input-widget {
+  left: 8px !important;
+  right: 8px !important;
+  margin-left: 0 !important;
+  width: auto !important;
+  border: 1px solid var(--vscode-widget-border, transparent) !important;
+}
+
+.quick-input-header {
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+}
+
+.monaco-dialog-box {
+  width: calc(100vw - 24px) !important;
+  min-width: min(280px, calc(100vw - 24px)) !important;
+  max-width: min(520px, calc(100vw - 24px)) !important;
+  max-height: calc(100vh - 24px) !important;
+  border: 1px solid var(--vscode-widget-border, transparent) !important;
+  overflow-y: auto !important;
+}
+
+.monaco-dialog-box > .dialog-buttons-row > .dialog-buttons {
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  margin-left: 0 !important;
+  justify-content: flex-end !important;
+}
+
+.monaco-dialog-box .monaco-button {
+  min-height: 44px !important;
+}
+
+.monaco-menu,
+.monaco-workbench .context-view .monaco-menu-container {
+  max-height: 70vh !important;
+  overflow-y: auto !important;
+  border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border, transparent)) !important;
+}
+
+.monaco-menu .action-menu-item {
+  min-height: 40px !important;
+}
+
+.monaco-workbench .monaco-hover,
+.monaco-workbench .suggest-widget,
+.monaco-workbench .parameter-hints-widget {
+  border: 1px solid var(--vscode-editorWidget-border, var(--vscode-widget-border, transparent)) !important;
+}
+
+.monaco-workbench .monaco-hover .hover-contents,
+.monaco-workbench .rendered-markdown {
+  overflow-wrap: anywhere !important;
+  word-break: break-word !important;
+  max-width: 100% !important;
+}
+
+.monaco-workbench .rendered-markdown pre,
+.monaco-workbench .rendered-markdown code {
+  white-space: pre-wrap !important;
+  overflow-wrap: anywhere !important;
+}
+
+.notifications-toasts {
+  right: 8px !important;
+  left: 8px !important;
+  width: auto !important;
+}
+
+.notification-list-item-details-row,
+.notification-list-item-buttons-container {
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+}
+
+.find-widget {
+  right: 6px !important;
+  max-width: calc(100% - 12px) !important;
+}
+
+/* Search, SCM, Run & Debug, Extensions sidebar responsiveness */
+.search-view .search-widgets-container,
+.scm-view .scm-editor-container,
+.debug-view-content {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+.extension-list-item > .details > .header-container,
+.extension-list-item > .details > .footer {
+  flex-wrap: wrap !important;
+  gap: 4px !important;
+}
+
+.monaco-list-row .label-description,
+.monaco-list-row .label-name {
+  white-space: normal !important;
+  overflow-wrap: anywhere !important;
+  word-break: break-word !important;
+}
+
+.extension-list-item .description {
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+}
+
+/* Extension details editor (K2 layout & readability) */
+.extension-editor,
+.extension-editor > .header,
+.extension-editor > .body,
+.extension-editor > .body > .content {
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+}
+
+.extension-editor > .header {
+  flex-wrap: wrap !important;
+  gap: 10px !important;
+  padding: 12px !important;
+  height: auto !important;
+}
+
+.extension-editor > .header > .icon-container,
+.extension-editor > .header > .icon-container .extension-icon,
+.extension-editor > .header > .icon-container .extension-icon .icon,
+.extension-editor > .header > img.icon {
+  width: 56px !important;
+  height: 56px !important;
+  max-width: 56px !important;
+  max-height: 56px !important;
+  flex-shrink: 0 !important;
+  object-fit: contain !important;
+}
+
+.extension-editor > .header > .icon-container > .extension-icon .codicon {
+  font-size: 48px !important;
+}
+
+.extension-editor > .header > .icon-container .extension-icon-badge {
+  top: 32px !important;
+  width: 24px !important;
+  height: 24px !important;
+  line-height: 24px !important;
+}
+
+.extension-editor > .header > .icon-container .extension-icon-badge .codicon {
+  font-size: 16px !important;
+}
+
+.extension-editor > .header > .details {
+  flex: 1 1 180px !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  padding-left: 0 !important;
+}
+
+.extension-editor > .header > .details > .title {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: baseline !important;
+  gap: 6px !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  white-space: normal !important;
+}
+
+.extension-editor > .header > .details > .title > .name {
+  flex: 0 1 auto !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  font-size: 20px !important;
+  line-height: 26px !important;
+  white-space: normal !important;
+  overflow-wrap: break-word !important;
+  word-break: normal !important;
+}
+
+.extension-editor > .header > .details > .subtitle,
+.extension-editor > .header > .details > .description {
+  white-space: normal !important;
+  overflow-wrap: break-word !important;
+  word-break: normal !important;
+  flex-wrap: wrap !important;
+}
+
+.extension-editor > .header > .details > .actions {
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+}
+
+.extension-editor > .body > .navbar {
+  height: auto !important;
+  min-height: 36px !important;
+  padding: 0 8px !important;
+  overflow-x: auto !important;
+}
+
+.extension-editor > .body > .navbar .actions-container {
+  flex-wrap: wrap !important;
+  gap: 4px !important;
+  max-width: 100% !important;
+}
+
+.extension-editor > .body > .content > .details {
+  flex-direction: column !important;
+  overflow-x: hidden !important;
+}
+
+.extension-editor > .body > .content > .details > .content-container,
+.extension-editor > .body > .content > .details > .additional-details-container {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  height: auto !important;
+}
+
+/* Settings & Keybindings editors (K1 inline + responsive tree width) */
+.settings-editor,
+.settings-editor > .settings-header,
+.settings-editor > .settings-body,
+.keybindings-editor,
+.keybindings-editor > .keybindings-header,
+.keybindings-editor > .keybindings-body {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+.settings-editor {
+  display: flex !important;
+  flex-direction: column !important;
+  height: 100% !important;
+  min-height: 0 !important;
+  overflow: hidden !important;
+}
+
+.settings-editor > .settings-header {
+  flex: 0 0 auto !important;
+  height: auto !important;
+  padding: 10px 12px 0 12px !important;
+}
+
+.settings-editor > .settings-header .search-container,
+.settings-editor > .settings-header .settings-header-controls,
+.keybindings-editor > .keybindings-header .keybindings-search-actions-container {
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+.settings-editor > .settings-header .search-container .monaco-inputbox,
+.settings-editor > .settings-header .settings-target-container,
+.settings-editor > .settings-header .settings-tabs-widget {
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+.settings-editor .settings-tabs-widget .actions-container {
+  flex-wrap: wrap !important;
+  row-gap: 4px !important;
+  max-width: 100% !important;
+}
+
+.settings-editor > .settings-body {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  position: relative !important;
+  overflow: hidden !important;
+}
+
+.settings-editor > .settings-body > .monaco-split-view2,
+.settings-editor > .settings-body > .monaco-split-view2 > .split-view-container,
+.settings-editor > .settings-body .settings-tree-container {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+.settings-editor .settings-tree-container .monaco-list,
+.settings-editor .settings-tree-container .monaco-list-rows,
+.settings-editor .settings-tree-container .monaco-list-row {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+.settings-editor .settings-tree-container .monaco-list-row .monaco-tl-contents {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  padding-left: 10px !important;
+  padding-right: 10px !important;
+  box-sizing: border-box !important;
+}
+
+.settings-editor .setting-item-contents {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+  padding: 10px 30px 14px 10px !important;
+  overflow: visible !important;
+}
+
+/* Move left:-22px desktop gear toolbar inside the setting card so it never clips left edge */
+.settings-editor .setting-item-contents .setting-toolbar-container {
+  left: auto !important;
+  right: 6px !important;
+  top: 8px !important;
+  bottom: auto !important;
+}
+
+.settings-editor .setting-item-contents .setting-item-title {
+  display: block !important;
+  white-space: normal !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  overflow-wrap: anywhere !important;
+  word-break: break-word !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+.settings-editor .setting-item-contents .setting-item-cat-label-container {
+  float: none !important;
+  display: inline !important;
+}
+
+.settings-editor .setting-item-contents .setting-item-label,
+.settings-editor .setting-item-contents .setting-item-description,
+.settings-editor .setting-item-contents .setting-item-markdown,
+.settings-editor .setting-item-contents .setting-item-markdown p,
+.settings-editor .setting-item-contents .setting-item-deprecation-message,
+.setting-item-description,
+.setting-item-label {
+  white-space: normal !important;
+  overflow-wrap: anywhere !important;
+  word-break: break-word !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+.settings-editor .setting-item-bool .setting-item-description {
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  align-items: flex-start !important;
+  gap: 8px !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+.settings-editor .setting-item-bool .setting-value-checkbox {
+  flex: 0 0 auto !important;
+  margin-top: 2px !important;
+}
+
+.settings-editor .setting-item-bool .setting-item-description .setting-item-markdown {
+  flex: 1 1 0% !important;
+  min-width: 0 !important;
+}
+
+.settings-editor .setting-item-contents .setting-item-value {
+  flex-wrap: wrap !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+}
+
+.settings-editor .setting-item.setting-item-text .setting-item-control,
+.settings-editor .setting-item.setting-item-enum .setting-item-value > .setting-item-control,
+.settings-editor .setting-item.setting-item-number .setting-item-value > .setting-item-control,
+.settings-editor .setting-item-contents .setting-item-control,
+.settings-editor .setting-item-contents .monaco-inputbox,
+.settings-editor .setting-item-contents .monaco-select-box {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: min(420px, 100%) !important;
+  box-sizing: border-box !important;
+}
+
+.settings-editor .setting-item.setting-item-enum .setting-item-value > .setting-item-control > select,
+.settings-editor .setting-list-widget .setting-list-object-list-row.select-container,
+.settings-editor .setting-item.setting-item-text .setting-item-validation-message,
+.settings-editor .setting-item.setting-item-number .setting-item-validation-message {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+.settings-editor .setting-item.setting-item-text .setting-item-validation-message,
+.settings-editor .setting-item.setting-item-number .setting-item-validation-message {
+  position: static !important;
+  margin-top: 6px !important;
+}
+
+.settings-editor .setting-list-value,
+.settings-editor .setting-list-sibling,
+.settings-editor .setting-list-object-key,
+.settings-editor .setting-list-object-value {
+  white-space: normal !important;
+  overflow-wrap: anywhere !important;
+}
+
+/* Keybindings Editor: 5-column table has 520px JS SplitView min width; scroll horizontally cleanly inside pane */
+.keybindings-editor > .keybindings-body > .keybindings-table-container {
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  max-width: 100% !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+.keybindings-editor .monaco-table,
+.keybindings-editor .monaco-table > .monaco-split-view2 {
+  min-width: 520px !important;
+}
+
+/* Modal editor safety fallback (when user manually switches useModal back to "some") */
+.monaco-modal-editor-block .modal-editor-resizable,
+.monaco-modal-editor-block .modal-editor-shadow,
+.monaco-modal-editor-block .modal-editor-part,
+.monaco-workbench .modal-editor-part {
+  box-sizing: border-box !important;
+  max-width: calc(100vw - 12px) !important;
+  max-height: calc(100vh - 24px) !important;
+  box-shadow: none !important;
+}
+
+.monaco-modal-editor-block .modal-editor-part {
+  display: grid !important;
+  grid-template-rows: auto minmax(0, 1fr) !important;
+  grid-template-columns: minmax(0, 1fr) !important;
+  width: 100% !important;
+  height: 100% !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  overflow: hidden !important;
+}
+
+.modal-editor-header {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  display: flex !important;
+  align-items: center !important;
+  padding: 0 6px 0 10px !important;
+  box-sizing: border-box !important;
+}
+
+.modal-editor-header .modal-editor-title {
+  min-width: 0 !important;
+  flex: 1 1 auto !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+
+.modal-editor-header .modal-editor-action-container {
+  flex-shrink: 0 !important;
+  display: flex !important;
+  align-items: center !important;
+}
+
+/* Welcome / Getting Started & Watermark */
+.gettingStartedContainer .categories-column,
+.gettingStartedContainer .gettingStartedCategoriesContainer,
+.welcomePage .row {
+  flex-wrap: wrap !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+.gettingStartedContainer,
+.gettingStartedContainer .gettingStartedSlide,
+.editor-group-watermark {
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+  overflow-x: hidden !important;
+}
+
+/* D4: Replace desktop watermark shortcut hints with 3 touch-friendly actions */
+.editor-group-watermark > .watermark-container > .shortcuts {
+  display: none !important;
+}
+
+[data-vsc-role="empty-actions"] {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  gap: 10px !important;
+  width: min(260px, calc(100vw - 48px)) !important;
+  margin: 18px auto 0 auto !important;
+}
+
+[data-vsc-role="empty-action-btn"] {
+  min-height: 44px !important;
+  padding: 10px 16px !important;
+  border-radius: 10px !important;
+  font-size: 14px !important;
+  font-weight: 500 !important;
+  cursor: pointer !important;
+  border: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.35)) !important;
+  background: var(--vscode-button-secondaryBackground, #252C38) !important;
+  color: var(--vscode-button-secondaryForeground, #E8EAED) !important;
+  text-align: center !important;
+  box-sizing: border-box !important;
+}
+
+[data-vsc-role="empty-action-btn"][data-vsc-primary="true"] {
+  background: var(--vscode-button-background, #5B9DFF) !important;
+  color: var(--vscode-button-foreground, #0B111E) !important;
+  border-color: transparent !important;
+  font-weight: 600 !important;
+}
+
+/* Terminal & Diff editor */
+.terminal-wrapper,
+.monaco-diff-editor,
+.markers-panel,
+.output-view,
+.monaco-progress-container {
+  min-width: 0 !important;
+  max-width: 100% !important;
+}
+
+/* Narrow / Portrait viewports: hide Settings split ToC & keep touch targets >= 44px on primary controls */
+@media (max-width: 720px), (orientation: portrait) {
+  .settings-editor > .settings-body .split-view-view:has(> .settings-toc-container),
+  .settings-editor > .settings-body .settings-toc-container,
+  .settings-editor > .settings-body .monaco-sash {
+    display: none !important;
+  }
+
+  .settings-editor > .settings-body .split-view-view:has(> .settings-tree-container) {
+    left: 0 !important;
+    right: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: 100% !important;
+  }
+
+  .gettingStartedContainer .gettingStartedSlideCategories {
+    flex-direction: column !important;
+  }
+
+  .monaco-modal-editor-block .modal-editor-resizable {
+    left: 6px !important;
+    right: 6px !important;
+    width: calc(100vw - 12px) !important;
+    max-width: calc(100vw - 12px) !important;
+  }
+}
+
+/* D1/D2: Narrow screens (< 640 CSS px) use ONE pane at a time — Sidebar as 85% drawer over dimmed scrim */
+[data-vsc-role="sidebar-scrim"],
+[data-vsc-role="sidebar-handle"] {
+  display: none !important;
+}
+
+@media (max-width: 639px) {
+  .monaco-workbench:not(.nosidebar) .monaco-split-view2.horizontal > .split-view-container > .split-view-view:has(> .part.sidebar) {
+    position: fixed !important;
+    top: var(--vsc-drawer-top, 35px) !important;
+    bottom: var(--vsc-drawer-bottom, 22px) !important;
+    left: 0 !important;
+    width: min(85vw, 380px) !important;
+    max-width: min(85vw, 380px) !important;
+    min-width: 0 !important;
+    height: auto !important;
+    z-index: 60 !important;
+    background: var(--vscode-sideBar-background, #171A21) !important;
+    border-right: 1px solid var(--vscode-widget-border, #2A2F3A) !important;
+    overflow: hidden !important;
+  }
+
+  .monaco-workbench:not(.nosidebar) .part.sidebar,
+  .monaco-workbench:not(.nosidebar) .part.sidebar > .composite.title,
+  .monaco-workbench:not(.nosidebar) .part.sidebar > .content,
+  .monaco-workbench:not(.nosidebar) .part.sidebar > .content > .composite,
+  .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-pane-view,
+  .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-scrollable-element,
+  .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-list,
+  .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-list-rows,
+  .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-list-row,
+  .monaco-workbench:not(.nosidebar) .part.sidebar .extensions-viewlet,
+  .monaco-workbench:not(.nosidebar) .part.sidebar .extensions-list,
+  .monaco-workbench:not(.nosidebar) .part.sidebar .search-view,
+  .monaco-workbench:not(.nosidebar) .part.sidebar .scm-view {
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+  }
+
+  .monaco-workbench:not(.nosidebar) .part.sidebar > .composite.title .title-label > h2 {
+    max-width: none !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+  }
+
+  /* Keep main editor/panel column spanning 100vw under the drawer scrim */
+  .monaco-workbench .monaco-split-view2.horizontal > .split-view-container > .split-view-view:has(.part.editor),
+  .monaco-workbench .monaco-split-view2.horizontal > .split-view-container > .split-view-view:has(.part.panel) {
+    left: 0 !important;
+    width: 100vw !important;
+    max-width: 100vw !important;
+    min-width: 0 !important;
+    overflow: hidden !important;
+  }
+
+  .monaco-workbench:not(.nosidebar) ~ [data-vsc-role="sidebar-scrim"],
+  [data-vsc-drawer-open="true"] [data-vsc-role="sidebar-scrim"] {
+    display: block !important;
+    position: fixed !important;
+    top: var(--vsc-drawer-top, 35px) !important;
+    bottom: var(--vsc-drawer-bottom, 22px) !important;
+    left: 0 !important;
+    right: 0 !important;
+    background: rgba(0, 0, 0, 0.52) !important;
+    z-index: 59 !important;
+  }
+
+  [data-vsc-role="sidebar-handle"] {
+    display: flex !important;
+    position: fixed !important;
+    top: 50% !important;
+    transform: translateY(-50%) !important;
+    left: 0 !important;
+    width: 24px !important;
+    height: 56px !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    border: none !important;
+    background: transparent !important;
+    align-items: center !important;
+    justify-content: flex-start !important;
+    z-index: 61 !important;
+    cursor: pointer !important;
+    touch-action: pan-y !important;
+  }
+
+  [data-vsc-role="sidebar-grip"] {
+    display: block !important;
+    width: 4px !important;
+    height: 32px !important;
+    margin-left: 3px !important;
+    border-radius: 999px !important;
+    background: var(--vscode-scrollbarSlider-hoverBackground, rgba(154, 160, 170, 0.72)) !important;
+  }
+
+  [data-vsc-drawer-open="true"] [data-vsc-role="sidebar-handle"] {
+    left: calc(min(85vw, 380px) - 12px) !important;
+    justify-content: center !important;
+  }
+
+  [data-vsc-drawer-open="true"] [data-vsc-role="sidebar-grip"] {
+    margin-left: 0 !important;
+  }
+
+  .monaco-workbench .part.statusbar .statusbar-item > .statusbar-item-label {
+    padding-left: 4px !important;
+    padding-right: 4px !important;
+  }
+}
+
+/* Touch devices: 44px+ hit areas on primary chrome action buttons, horizontal statusbar, hide desktop keyboard layout clutter (D6) */
+@media (pointer: coarse), (max-width: 639px) {
+  .monaco-workbench .part.activitybar .action-item .action-label,
+  .monaco-workbench .part.sidebar > .composite.title .action-label,
+  .monaco-workbench .part.panel > .composite.title .action-label,
+  .monaco-workbench .part.editor > .content .editor-group-container > .title .action-label {
+    min-width: 36px !important;
+    min-height: 36px !important;
+  }
+
+  .monaco-workbench .part.titlebar .action-label {
+    min-width: 28px !important;
+    min-height: 28px !important;
+  }
+
+  .monaco-workbench .part.statusbar > .right-items {
+    flex-direction: row !important;
+    flex-wrap: nowrap !important;
+    overflow-x: auto !important;
+    min-width: 0 !important;
+  }
+
+  [id="status.workbench.keyboardLayout"] {
+    display: none !important;
+  }
+}
+
+/* Compact status bar in short landscape height */
+@media (max-height: 460px) {
+  .monaco-workbench .part.statusbar {
+    min-height: 22px !important;
+    height: 22px !important;
+  }
+}
+
+/* Respect system reduced-motion setting */
+@media (prefers-reduced-motion: reduce) {
+  .monaco-workbench,
+  .monaco-workbench .part,
+  .monaco-sash,
+  .quick-input-widget,
+  .find-widget {
+    transition: none !important;
+    animation: none !important;
+  }
+}

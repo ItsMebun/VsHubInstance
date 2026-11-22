@@ -1,0 +1,1148 @@
+package com.example
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.util.Log
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.io.FileOutputStream
+import java.security.SecureRandom
+
+/**
+ * Full-screen WebView Activity hosting a single isolated VSCodium [InstanceRecord].
+ * Applies per-instance Android WebView Multi-Profile isolation when available, supervises
+ * instance IPC/folder picking, and presents an Exit Prompt on Back or "Return to Hub"
+ * allowing users to Stay, Leave (keeping server running in background), or Stop instance.
+ */
+class InstanceActivity : ComponentActivity(),
+    WebViewConfigurator.FileChooserHandler,
+    WebViewConfigurator.RenderProcessGoneHandler,
+    WebViewConfigurator.RetryHandler,
+    WebViewConfigurator.ErrorHandler,
+    WebViewConfigurator.DiagnosticCopyHandler,
+    WebViewConfigurator.ThemeColorHandler,
+    WebViewConfigurator.DrawerStateHandler,
+    WebViewConfigurator.PageFinishedHandler {
+
+    companion object {
+        private const val TAG = "InstanceActivity"
+        private const val KEY_EXIT_PROMPT_VISIBLE = "state_exit_prompt_visible"
+        private const val LEAVE_FLUSH_TIMEOUT_MS = 200L
+        const val EXTRA_INSTANCE_ID = "extra_instance_id"
+
+        private const val TRACKER_FLUSH_TIMEOUT_MS = 1000L
+
+        fun createIntent(context: Context, instanceId: String): Intent =
+            Intent(context, InstanceActivity::class.java).apply {
+                putExtra(EXTRA_INSTANCE_ID, instanceId)
+            }
+
+        internal fun extractOpenTargetFromWorkbenchUrl(url: String?): InstanceRecord.OpenTarget? {
+            if (url.isNullOrBlank()) return null
+            return try {
+                val uri = Uri.parse(url)
+                val workspace = uri.getQueryParameter("workspace")?.trim()
+                    ?.takeIf { it.isNotEmpty() && it.startsWith("/") }
+                if (workspace != null) {
+                    return InstanceRecord.OpenTarget(workspace, ActiveFolder.Kind.WORKSPACE_FILE)
+                }
+                val folder = uri.getQueryParameter("folder")?.trim()
+                    ?.takeIf { it.isNotEmpty() && it.startsWith("/") }
+                if (folder != null) {
+                    return InstanceRecord.OpenTarget(folder, ActiveFolder.Kind.FOLDER)
+                }
+                null
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        internal fun buildWorkbenchUrl(
+            port: Int,
+            token: String,
+            openTarget: InstanceRecord.OpenTarget?
+        ): String {
+            val base = "http://127.0.0.1:$port/"
+            val validPath = openTarget?.path?.trim()?.takeIf { it.isNotEmpty() && it.startsWith("/") }
+            if (validPath == null) {
+                return "$base?ew=true&tkn=$token"
+            }
+            return when (openTarget.kind) {
+                ActiveFolder.Kind.FOLDER -> "$base?folder=${Uri.encode(validPath)}&tkn=$token"
+                ActiveFolder.Kind.WORKSPACE_FILE -> "$base?workspace=${Uri.encode(validPath)}&tkn=$token"
+            }
+        }
+    }
+
+    private lateinit var instanceRecord: InstanceRecord
+    private var webView: WebView? = null
+    private var container: FrameLayout? = null
+    private var contentStack: LinearLayout? = null
+    private var touchAccessoryBar: TouchAccessoryBar? = null
+    private var exitPromptView: ComposeView? = null
+
+    private var serverService: ServerService? = null
+    private var isBound = false
+    private var currentLoadedUrl: String? = null
+    private var activePort: Int = 0
+    private var activeToken: String = ""
+    private var bridgesInstalledForPort: Int = 0
+    private val sessionBridgeToken: String = generateBridgeToken()
+    private var visualStateRequestId: Long = 0L
+    private var workbenchLoadStartedAtMs: Long = 0L
+    private var stoppedAtMs: Long = 0L
+    private var appInitiatedNavigation: Boolean = false
+    private var cacheCheckedThisProcess: Boolean = false
+    private var isImeCurrentlyVisible: Boolean = false
+    private var lastRemainingContentHeightPx: Int = 0
+    @Volatile
+    private var isSidebarDrawerOpen: Boolean = false
+
+    internal var showExitPrompt by mutableStateOf(false)
+    internal var exitActionInFlight by mutableStateOf(false)
+
+    private val crashGuard = WebViewCrashGuard()
+    private lateinit var keyInjector: WebKeyInjector
+
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var folderPickerIpc: FolderPickerIpc? = null
+    private var pendingFolderRequestId: String? = null
+    private var awaitingPermissionForFolderRequest: Boolean = false
+
+    private val filePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri>? ->
+        val callback = filePathCallback ?: return@registerForActivityResult
+        filePathCallback = null
+        if (uris.isNullOrEmpty()) {
+            callback.onReceiveValue(null)
+            return@registerForActivityResult
+        }
+        try {
+            callback.onReceiveValue(uris.map { copyUriToCache(it) }.toTypedArray())
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to copy picked files to cache", e)
+            callback.onReceiveValue(uris.toTypedArray())
+        }
+    }
+
+    private val folderPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        val reqId = pendingFolderRequestId
+        pendingFolderRequestId = null
+        if (reqId != null) {
+            val resolvedPath = uri?.let { StoragePathResolver.resolveTreeUriToPath(it) }
+            folderPickerIpc?.sendResponse(reqId, resolvedPath)
+        }
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        Log.i(TAG, "POST_NOTIFICATIONS permission granted: $isGranted")
+    }
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val binder = service as? ServerService.LocalBinder
+            val boundService = binder?.getService() ?: return
+            serverService = boundService
+            isBound = true
+
+            when (boundService.startInstance(instanceRecord.id)) {
+                is ServerService.StartResult.LimitReached -> {
+                    val builder = ThemeColorHelper.createHubAlertDialogBuilder(this@InstanceActivity)
+                        .setTitle(R.string.hub_limit_title)
+                        .setMessage(R.string.hub_limit_message)
+                        .setPositiveButton(R.string.hub_action_ok) { _, _ -> returnToHub() }
+                        .setOnCancelListener { returnToHub() }
+                    ThemeColorHelper.styleAndShowHubDialog(builder, this@InstanceActivity)
+                    return
+                }
+                is ServerService.StartResult.NotFound -> {
+                    returnToHub()
+                    return
+                }
+                is ServerService.StartResult.StartedOrReconnected -> Unit
+            }
+
+            lifecycleScope.launch {
+                boundService.instanceStates.collectLatest { states ->
+                    val state = states[instanceRecord.id] ?: ServerService.ServerState.Idle
+                    handleServerState(state)
+                }
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            serverService = null
+            isBound = false
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val requestedId = intent.getStringExtra(EXTRA_INSTANCE_ID)
+        val loaded = requestedId?.let { InstanceStore.findById(this, it) }
+        if (loaded == null) {
+            returnToHub()
+            return
+        }
+        instanceRecord = loaded
+        showExitPrompt = savedInstanceState?.getBoolean(KEY_EXIT_PROMPT_VISIBLE, false) == true
+
+        keyInjector = WebKeyInjector(
+            bridgeToken = sessionBridgeToken,
+            onModifiersClearedFromPage = {
+                runOnUiThread { touchAccessoryBar?.updateModifierHighlight(keyInjector.modifierState) }
+            },
+            onEditableFocusChanged = {
+                runOnUiThread { updateTouchAccessoryBarVisibility() }
+            }
+        )
+
+        val initialBgColor = ThemeColorHelper.getLastPageColor(this)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        ThemeColorHelper.applyEdgeToEdgeBarContrast(this, initialBgColor)
+
+        container = FrameLayout(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(initialBgColor)
+        }
+        contentStack = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        touchAccessoryBar = TouchAccessoryBar(
+            context = this,
+            onKeyClick = { handleAccessoryKeyClick(it) },
+            onCollapsedChanged = { ThemeColorHelper.setAccessoryBarCollapsed(this, it) }
+        ).apply {
+            setInitialCollapsed(ThemeColorHelper.isAccessoryBarCollapsed(this@InstanceActivity))
+        }
+        container?.addView(contentStack)
+
+        val promptOverlay = ComposeView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            visibility = if (showExitPrompt) View.VISIBLE else View.GONE
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                HubTheme {
+                    if (showExitPrompt) {
+                        ExitPromptModalSheet(
+                            instanceName = instanceRecord.name,
+                            actionInFlight = exitActionInFlight,
+                            onStay = { dismissExitPrompt() },
+                            onLeave = { performGracefulLeave() },
+                            onStopInstance = { performStopAndReturnToHub() }
+                        )
+                    }
+                }
+            }
+        }
+        exitPromptView = promptOverlay
+        container?.addView(promptOverlay)
+        setContentView(container)
+
+        ViewCompat.setOnApplyWindowInsetsListener(container!!) { view, insets ->
+            val barsAndCutout = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            isImeCurrentlyVisible = imeVisible
+            val bottomPadding = maxOf(barsAndCutout.bottom, imeInsets.bottom)
+            view.setPadding(barsAndCutout.left, barsAndCutout.top, barsAndCutout.right, bottomPadding)
+            val rootHeight = if (view.height > 0) view.height else resources.displayMetrics.heightPixels
+            lastRemainingContentHeightPx = (rootHeight - barsAndCutout.top - bottomPadding).coerceAtLeast(0)
+            updateTouchAccessoryBarVisibility()
+            WindowInsetsCompat.CONSUMED
+        }
+
+        checkWebViewVersionAndWarnOnce()
+        setupWebView()
+        requestNotificationPermissionIfNeeded()
+
+        val ipcDir = InstanceStore.resolvePaths(this, instanceRecord).ipcDir
+        FolderPickerIpc.writeSessionEpoch(ipcDir, instanceRecord.folderEpoch)
+        folderPickerIpc = FolderPickerIpc(
+            ipcDir = ipcDir,
+            onRequest = { reqId -> runOnUiThread { handleFolderPickerRequest(reqId) } },
+            onReturnToHub = { runOnUiThread { showExitPromptSheet() } },
+            onActiveFolderReport = { report -> handleActiveFolderReport(report) }
+        ).also { it.start(lifecycleScope) }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when (
+                    InstanceBackPolicy.decide(
+                        exitActionInFlight = exitActionInFlight,
+                        isExitPromptVisible = showExitPrompt,
+                        isImeVisible = isImeOpen(),
+                        isSidebarDrawerOpen = isSidebarDrawerOpen
+                    )
+                ) {
+                    InstanceBackPolicy.Action.IGNORE -> Unit
+                    InstanceBackPolicy.Action.DISMISS_EXIT_PROMPT -> dismissExitPrompt()
+                    InstanceBackPolicy.Action.HIDE_IME -> {
+                        container?.let { root ->
+                            WindowInsetsControllerCompat(window, root).hide(WindowInsetsCompat.Type.ime())
+                        }
+                        isImeCurrentlyVisible = false
+                    }
+                    InstanceBackPolicy.Action.CLOSE_SIDEBAR_DRAWER -> {
+                        isSidebarDrawerOpen = false
+                        webView?.evaluateJavascript(
+                            "window.__vscodiumCloseSidebarDrawer && window.__vscodiumCloseSidebarDrawer();",
+                            null
+                        )
+                    }
+                    InstanceBackPolicy.Action.SHOW_EXIT_PROMPT -> showExitPromptSheet()
+                }
+            }
+        })
+
+        bindAndStartServerService()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_EXIT_PROMPT_VISIBLE, showExitPrompt)
+    }
+
+    internal fun isImeOpen(): Boolean {
+        val root = container ?: return isImeCurrentlyVisible
+        val rootInsetsVisible = ViewCompat.getRootWindowInsets(root)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+        return rootInsetsVisible || isImeCurrentlyVisible
+    }
+
+    internal fun showExitPromptSheet() {
+        if (exitActionInFlight || isFinishing || isDestroyed) return
+        showExitPrompt = true
+        exitPromptView?.visibility = View.VISIBLE
+    }
+
+    internal fun dismissExitPrompt() {
+        if (exitActionInFlight) return
+        showExitPrompt = false
+        exitPromptView?.visibility = View.GONE
+    }
+
+    private fun handleActiveFolderReport(report: FolderPickerIpc.ActiveFolderReport) {
+        if (!::instanceRecord.isInitialized) return
+        val updated = InstanceStore.updateActiveFolder(
+            context = this,
+            id = instanceRecord.id,
+            value = report.folder,
+            expectedEpoch = report.epoch
+        )
+        if (updated) {
+            InstanceStore.findById(this, instanceRecord.id)?.let { instanceRecord = it }
+        }
+    }
+
+    private suspend fun flushActiveFolderWithTimeout() {
+        if (!::instanceRecord.isInitialized) return
+        val hasActiveSession =
+            serverService?.getState(instanceRecord.id)?.isActive() == true ||
+                currentLoadedUrl != null ||
+                activePort > 0
+        if (!hasActiveSession) return
+        val ipcDir = InstanceStore.resolvePaths(this, instanceRecord).ipcDir
+        val acked = FolderPickerIpc.requestTrackerFlushAndAwaitAck(ipcDir, TRACKER_FLUSH_TIMEOUT_MS)
+        if (acked) {
+            FolderPickerIpc.readActiveFolderReport(ipcDir)?.let { report ->
+                handleActiveFolderReport(report)
+            }
+        } else {
+            Log.d(TAG, "Folder tracker flush timed out after ${TRACKER_FLUSH_TIMEOUT_MS}ms; keeping stored activeFolder.")
+        }
+    }
+
+    private fun readActiveFolderReportNonBlocking() {
+        if (!::instanceRecord.isInitialized) return
+        val ipcDir = InstanceStore.resolvePaths(this, instanceRecord).ipcDir
+        FolderPickerIpc.readActiveFolderReport(ipcDir)?.let { report ->
+            handleActiveFolderReport(report)
+        }
+    }
+
+    internal fun performGracefulLeave() {
+        if (exitActionInFlight) return
+        exitActionInFlight = true
+        showExitPrompt = false
+        exitPromptView?.visibility = View.GONE
+
+        val wv = webView
+        val hasLoadedPage = currentLoadedUrl != null && wv != null
+        lifecycleScope.launch {
+            flushActiveFolderWithTimeout()
+            if (hasLoadedPage) {
+                flushWorkbenchAndWebViewStorage(wv)
+            }
+            InstanceStore.touchLastActive(this@InstanceActivity, instanceRecord.id)
+            teardownWebViewSafely()
+            returnToHub()
+        }
+    }
+
+    internal fun performStopAndReturnToHub() {
+        if (exitActionInFlight) return
+        exitActionInFlight = true
+        showExitPrompt = false
+        exitPromptView?.visibility = View.GONE
+
+        lifecycleScope.launch {
+            flushActiveFolderWithTimeout()
+            teardownWebViewSafely()
+            val svc = serverService
+            if (svc != null) {
+                svc.stopInstance(instanceRecord.id)
+            } else {
+                InstanceStore.touchLastActive(this@InstanceActivity, instanceRecord.id)
+                try {
+                    startService(ServerService.stopIntent(this@InstanceActivity, instanceRecord.id))
+                } catch (_: Exception) {}
+            }
+            returnToHub()
+        }
+    }
+
+    private suspend fun flushWorkbenchAndWebViewStorage(wv: WebView?) {
+        try {
+            CookieManager.getInstance().flush()
+        } catch (_: Throwable) {}
+
+        if (wv == null) return
+        val ack = CompletableDeferred<Unit>()
+        try {
+            wv.evaluateJavascript(
+                "(function(){try{window.dispatchEvent(new Event('blur'));window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:false}));document.dispatchEvent(new Event('visibilitychange'));}catch(e){}return 'ok';})();"
+            ) {
+                ack.complete(Unit)
+            }
+            withTimeoutOrNull(LEAVE_FLUSH_TIMEOUT_MS) { ack.await() }
+        } catch (_: Throwable) {}
+
+        try {
+            CookieManager.getInstance().flush()
+        } catch (_: Throwable) {}
+    }
+
+    private fun teardownWebViewSafely() {
+        val wv = webView ?: return
+        webView = null
+        try {
+            wv.stopLoading()
+            wv.onPause()
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.destroy()
+        } catch (e: Exception) {
+            Log.w(TAG, "WebView teardown warning", e)
+        }
+    }
+
+    internal fun returnToHub() {
+        val hubIntent = Intent(this, HubActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        startActivity(hubIntent)
+        finish()
+    }
+
+    private fun checkWebViewVersionAndWarnOnce() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val pkg = WebView.getCurrentWebViewPackage() ?: return
+        val versionName = pkg.versionName?.takeIf { it.isNotBlank() } ?: return
+        val major = WebViewVersionGuard.parseMajorVersion(versionName) ?: return
+        val lastWarned = ThemeColorHelper.getLastWarnedWebViewVersion(this)
+        if (WebViewVersionGuard.shouldShowWarningOncePerVersion(versionName, lastWarned)) {
+            ThemeColorHelper.setLastWarnedWebViewVersion(this, versionName)
+            val builder = ThemeColorHelper.createHubAlertDialogBuilder(this)
+                .setTitle(R.string.webview_outdated_title)
+                .setMessage(
+                    getString(
+                        R.string.webview_outdated_message,
+                        versionName,
+                        major,
+                        WebViewVersionGuard.MINIMUM_CHROME_MAJOR
+                    )
+                )
+                .setPositiveButton(R.string.action_continue, null)
+            ThemeColorHelper.styleAndShowHubDialog(builder, this)
+        }
+    }
+
+    private fun handleAccessoryKeyClick(spec: WebKeyInjector.KeySpec) {
+        val wv = webView ?: return
+        if (spec.isModifier) {
+            val updated = keyInjector.tapModifier(spec.id)
+            touchAccessoryBar?.updateModifierHighlight(updated)
+            keyInjector.syncModifiersToWebView(wv)
+        } else {
+            keyInjector.dispatchKeyToWebView(wv, spec)
+            touchAccessoryBar?.updateModifierHighlight(keyInjector.modifierState)
+        }
+    }
+
+    private fun updateTouchAccessoryBarVisibility() {
+        val bar = touchAccessoryBar ?: return
+        val hardwareKeyboard = isHardwareKeyboardAttached(resources.configuration)
+        val remainingPx = if (lastRemainingContentHeightPx > 0) {
+            lastRemainingContentHeightPx
+        } else {
+            resources.displayMetrics.heightPixels
+        }
+        val editableFocused = if (::keyInjector.isInitialized) {
+            keyInjector.isEditableOrTerminalFocused
+        } else {
+            false
+        }
+        bar.updateVisibility(
+            imeVisible = isImeCurrentlyVisible,
+            editableFocused = editableFocused,
+            hardwareKeyboardAttached = hardwareKeyboard,
+            availableContentHeightPx = remainingPx
+        )
+    }
+
+    internal fun isHardwareKeyboardAttached(config: Configuration): Boolean =
+        config.keyboard != Configuration.KEYBOARD_NOKEYS &&
+            config.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+
+    override fun onStart() {
+        super.onStart()
+        val prevStopped = stoppedAtMs
+        stoppedAtMs = 0L
+        if (prevStopped > 0L) {
+            val bgDuration = System.currentTimeMillis() - prevStopped
+            val action = WebViewCrashGuard.decideResumeAction(
+                backgroundDurationMs = bgDuration,
+                hasLoadedWorkbench = currentLoadedUrl != null,
+                hasPendingExternalFlow = pendingFolderRequestId != null || filePathCallback != null
+            )
+            if (action != WebViewCrashGuard.ResumeAction.NONE) {
+                verifyHealthAfterResume(action)
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        readActiveFolderReportNonBlocking()
+        stoppedAtMs = System.currentTimeMillis()
+    }
+
+    private fun verifyHealthAfterResume(action: WebViewCrashGuard.ResumeAction) {
+        lifecycleScope.launch {
+            val healthy = serverService?.probeServerHealth(instanceRecord.id) == true
+            if (!healthy) {
+                onRetryServer()
+                return@launch
+            }
+            if (action == WebViewCrashGuard.ResumeAction.RELOAD_WORKBENCH) {
+                webView?.evaluateJavascript("1+1") { result ->
+                    if (result.isNullOrBlank() || result == "null") {
+                        loadWorkbenchIntoWebView(currentLoadedUrl)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val reqId = pendingFolderRequestId
+        if (reqId != null && awaitingPermissionForFolderRequest) {
+            awaitingPermissionForFolderRequest = false
+            if (AllFilesAccessHelper.hasAllFilesAccess()) {
+                pendingFolderRequestId = null
+                folderPickerIpc?.sendResponse(
+                    requestId = reqId,
+                    resolvedPath = null,
+                    mode = FolderPickerIpc.MODE_DIALOG,
+                    defaultPath = AllFilesAccessHelper.resolveExternalStorageRootPath()
+                )
+            } else {
+                launchSafFolderPickerFallback(reqId)
+            }
+        }
+    }
+
+    private fun launchSafFolderPickerFallback(requestId: String) {
+        try {
+            folderPickerLauncher.launch(AllFilesAccessHelper.buildInitialDocumentsTreeUri())
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to launch SAF OpenDocumentTree fallback", e)
+            pendingFolderRequestId = null
+            folderPickerIpc?.sendResponse(requestId, null)
+        }
+    }
+
+    internal fun handleFolderPickerRequest(
+        requestId: String,
+        settingsStarter: (Intent) -> Unit = { startActivity(it) }
+    ) {
+        if (AllFilesAccessHelper.hasAllFilesAccess()) {
+            pendingFolderRequestId = null
+            awaitingPermissionForFolderRequest = false
+            folderPickerIpc?.sendResponse(
+                requestId = requestId,
+                resolvedPath = null,
+                mode = FolderPickerIpc.MODE_DIALOG,
+                defaultPath = AllFilesAccessHelper.resolveExternalStorageRootPath()
+            )
+            return
+        }
+
+        pendingFolderRequestId = requestId
+        awaitingPermissionForFolderRequest = true
+        val opened = AllFilesAccessHelper.launchSettings(this, settingsStarter)
+        if (!opened) {
+            awaitingPermissionForFolderRequest = false
+            launchSafFolderPickerFallback(requestId)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        touchAccessoryBar?.applyTheme(ThemeColorHelper.isNightMode(this))
+        updateTouchAccessoryBarVisibility()
+        container?.let { ViewCompat.requestApplyInsets(it) }
+        webView?.let { wv ->
+            ViewCompat.requestApplyInsets(wv)
+            if (wv.hasFocus()) {
+                wv.clearFocus()
+                wv.requestFocus()
+            }
+        }
+    }
+
+    private fun scheduleVisualStateSync() {
+        val wv = webView ?: return
+        val reqId = ++visualStateRequestId
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.VISUAL_STATE_CALLBACK)) {
+            try {
+                WebViewCompat.postVisualStateCallback(wv, reqId) { completedId ->
+                    if (completedId == visualStateRequestId && webView === wv) {
+                        wv.postInvalidateOnAnimation()
+                    }
+                }
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "postVisualStateCallback failed, falling back to invalidate", e)
+            }
+        }
+        wv.postInvalidateOnAnimation()
+    }
+
+    private fun applyInstanceWebViewProfile(wv: WebView) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
+        try {
+            val profileName = InstanceStore.profileNameFor(instanceRecord.id)
+            ProfileStore.getInstance().getOrCreateProfile(profileName)
+            WebViewCompat.setProfile(wv, profileName)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to attach isolated WebView profile for ${instanceRecord.id}", t)
+        }
+    }
+
+    private fun setupWebView() {
+        contentStack?.removeAllViews()
+        bridgesInstalledForPort = 0
+
+        val wv = EditorWebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            setBackgroundColor(ThemeColorHelper.getLastPageColor(this@InstanceActivity))
+        }
+        applyInstanceWebViewProfile(wv)
+        this.webView = wv
+        contentStack?.addView(wv)
+        touchAccessoryBar?.let { bar ->
+            (bar.parent as? ViewGroup)?.removeView(bar)
+            contentStack?.addView(
+                bar,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        container?.let { ViewCompat.requestApplyInsets(it) }
+
+        if (!cacheCheckedThisProcess) {
+            cacheCheckedThisProcess = true
+            val versionStamp = "${BuildConfig.VERSION_NAME}:${BuildConfig.VERSION_CODE}"
+            ThemeColorHelper.clearCacheIfAppUpgraded(this, wv, versionStamp)
+        }
+
+        val clipboardBridge = ClipboardBridge(this, sessionBridgeToken)
+        val themeBridge = WebViewConfigurator.ThemeColorBridge(sessionBridgeToken, this)
+        val drawerBridge = WebViewConfigurator.DrawerStateBridge(sessionBridgeToken, this)
+        WebViewConfigurator.configure(
+            webView = wv,
+            fileChooserHandler = this,
+            renderProcessGoneHandler = this,
+            clipboardBridge = clipboardBridge,
+            retryHandler = this,
+            errorHandler = this,
+            diagnosticCopyHandler = this,
+            themeColorBridge = themeBridge,
+            drawerStateBridge = drawerBridge,
+            keyInjector = keyInjector,
+            pageFinishedHandler = this,
+            isAppInitiatedNavigation = { appInitiatedNavigation }
+        )
+
+        if (activePort > 0) {
+            installPortDocumentScripts(wv, activePort)
+        }
+        if (currentLoadedUrl == null) {
+            showLoadingPlaceholder("Starting workbench server...")
+        }
+    }
+
+    private fun installPortDocumentScripts(wv: WebView, port: Int) {
+        if (bridgesInstalledForPort == port || port <= 0) return
+        WebViewConfigurator.installResponsiveDocumentStartScript(wv, port, sessionBridgeToken)
+        WebViewConfigurator.installClipboardPolyfill(wv, port, sessionBridgeToken)
+        WebViewConfigurator.installThemeAndPreconnectScript(wv, port, sessionBridgeToken)
+        keyInjector.installDocumentStartScript(wv, port)
+        bridgesInstalledForPort = port
+    }
+
+    private fun loadWorkbenchIntoWebView(url: String?) {
+        val target = url ?: return
+        val wv = webView ?: return
+        workbenchLoadStartedAtMs = System.currentTimeMillis()
+        appInitiatedNavigation = true
+        wv.loadUrl(target)
+        scheduleVisualStateSync()
+        wv.post { appInitiatedNavigation = false }
+    }
+
+    fun showLoadingPlaceholder(message: String) {
+        val name = if (::instanceRecord.isInitialized) instanceRecord.name else getString(R.string.app_name)
+        val html = WorkbenchHtmlRenderer.buildLoadingHtml(this, name, message)
+        appInitiatedNavigation = true
+        webView?.loadDataWithBaseURL("http://127.0.0.1/", html, "text/html", "UTF-8", null)
+        webView?.post { appInitiatedNavigation = false }
+    }
+
+    fun showErrorPage(title: String, message: String, logTail: String = "") {
+        val html = WorkbenchHtmlRenderer.buildErrorHtml(
+            title = title,
+            message = message,
+            logTail = logTail,
+            isLightTheme = !ThemeColorHelper.isNightMode(this)
+        )
+        appInitiatedNavigation = true
+        webView?.loadDataWithBaseURL("http://127.0.0.1/", html, "text/html", "UTF-8", null)
+        webView?.post { appInitiatedNavigation = false }
+    }
+
+    override fun onRetryServer() {
+        crashGuard.reset()
+        showLoadingPlaceholder("Restarting workbench server...")
+        currentLoadedUrl = null
+        serverService?.restartInstance(instanceRecord.id)
+    }
+
+    override fun onCopyDiagnostics() {
+        val webViewVer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WebView.getCurrentWebViewPackage()?.let { "${it.packageName} ${it.versionName}" } ?: "unknown"
+        } else "pre-O"
+        val logTail = serverService?.getLogTail(instanceRecord.id, 40) ?: ""
+        val diagnostics = buildString {
+            appendLine("App: ${BuildConfig.APPLICATION_ID} ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            appendLine("Instance: ${instanceRecord.name} (${instanceRecord.id})")
+            appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} / Android SDK ${Build.VERSION.SDK_INT}")
+            appendLine("WebView: $webViewVer")
+            appendLine("ActivePort: $activePort")
+            appendLine("--- Log Tail ---")
+            append(logTail)
+        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("VSCodium Diagnostics", diagnostics))
+        Toast.makeText(this, R.string.diagnostics_copied_toast, Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onThemeColorChanged(cssColor: String) {
+        val parsedColor = ThemeColorHelper.parseCssColor(cssColor) ?: return
+        runOnUiThread {
+            ThemeColorHelper.saveLastPageColor(this, parsedColor)
+            container?.setBackgroundColor(parsedColor)
+            webView?.setBackgroundColor(parsedColor)
+            ThemeColorHelper.applyEdgeToEdgeBarContrast(this, parsedColor)
+        }
+    }
+
+    override fun onSidebarDrawerStateChanged(isOpen: Boolean) {
+        isSidebarDrawerOpen = isOpen
+    }
+
+    override fun onWorkbenchPageFinished(url: String) {
+        crashGuard.reset()
+        if (WebViewCrashGuard.isLoopbackUriString(url)) {
+            webView?.let { wv ->
+                wv.clearHistory()
+                WebViewConfigurator.ensureMobileAssetsInjected(wv, sessionBridgeToken)
+                wv.postDelayed({ WebViewConfigurator.logMobileUiProbe(wv) }, 750L)
+            }
+        }
+        val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable && workbenchLoadStartedAtMs > 0L) {
+            val elapsed = System.currentTimeMillis() - workbenchLoadStartedAtMs
+            Log.i(TAG, "[Timing] workbench_page_finished_ms=$elapsed")
+            workbenchLoadStartedAtMs = 0L
+        }
+    }
+
+    override fun onMainFrameLoadError(errorCode: Int, description: String, failingUrl: String) {
+        val logTail = serverService?.getLogTail(instanceRecord.id) ?: ""
+        val portInfo = if (activePort > 0) " (port $activePort)" else ""
+        showErrorPage(
+            title = "Connection Error",
+            message = "Could not connect to the VSCodium server$portInfo. Error: $description (Code $errorCode).",
+            logTail = logTail
+        )
+    }
+
+    private fun handleServerState(state: ServerService.ServerState) {
+        when (state) {
+            is ServerService.ServerState.Ready -> {
+                activePort = state.port
+                activeToken = state.token
+                val latestRecord = InstanceStore.findById(this, instanceRecord.id)
+                    ?.also { instanceRecord = it }
+                    ?: instanceRecord
+                val ipcDir = InstanceStore.resolvePaths(this, latestRecord).ipcDir
+                FolderPickerIpc.writeSessionEpoch(ipcDir, latestRecord.folderEpoch)
+                val openTarget = latestRecord.resolveOpenTarget { reason -> Log.i(TAG, "[R1] $reason") }
+                val targetUrl = buildWorkbenchUrl(
+                    port = state.port,
+                    token = state.token,
+                    openTarget = openTarget
+                )
+                if (currentLoadedUrl != targetUrl) {
+                    currentLoadedUrl = targetUrl
+                    webView?.let { wv ->
+                        installPortDocumentScripts(wv, state.port)
+                        loadWorkbenchIntoWebView(targetUrl)
+                    }
+                }
+            }
+            is ServerService.ServerState.Error -> {
+                currentLoadedUrl = null
+                val logTail = serverService?.getLogTail(instanceRecord.id) ?: ""
+                showErrorPage("Server Error", state.message, logTail)
+            }
+            is ServerService.ServerState.Starting -> {
+                if (currentLoadedUrl == null) showLoadingPlaceholder(state.message)
+            }
+            is ServerService.ServerState.Installing -> {
+                if (currentLoadedUrl == null) showLoadingPlaceholder(state.message)
+            }
+            is ServerService.ServerState.Idle, ServerService.ServerState.Stopped -> Unit
+        }
+    }
+
+    private fun bindAndStartServerService() {
+        val startIntent = ServerService.startIntent(this, instanceRecord.id)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(startIntent)
+            } else {
+                startService(startIntent)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start foreground service", e)
+        }
+        bindService(startIntent, serviceConnection, Context.BIND_AUTO_CREATE)
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    override fun onShowFileChooser(
+        filePathCallback: ValueCallback<Array<Uri>>,
+        fileChooserParams: WebChromeClient.FileChooserParams
+    ): Boolean {
+        this.filePathCallback?.onReceiveValue(null)
+        this.filePathCallback = filePathCallback
+        return try {
+            val mimeTypes = fileChooserParams.acceptTypes
+                ?.filter { it.isNotBlank() }
+                ?.toTypedArray()
+                ?: arrayOf("*/*")
+            filePickerLauncher.launch(mimeTypes)
+            true
+        } catch (e: Exception) {
+            this.filePathCallback?.onReceiveValue(null)
+            this.filePathCallback = null
+            false
+        }
+    }
+
+    private fun copyUriToCache(uri: Uri): Uri {
+        val inputStream = contentResolver.openInputStream(uri) ?: return uri
+        val fileName = "upload_${System.currentTimeMillis()}_${uri.lastPathSegment ?: "file"}"
+        val cacheFile = File(cacheDir, fileName)
+        inputStream.use { input -> FileOutputStream(cacheFile).use { output -> input.copyTo(output) } }
+        return Uri.fromFile(cacheFile)
+    }
+
+    override fun onRenderProcessGone() {
+        val shouldReload = crashGuard.recordCrashAndShouldAutoReload(System.currentTimeMillis())
+        val reloadUrl = currentLoadedUrl
+        currentLoadedUrl = null
+        webView?.destroy()
+        webView = null
+        setupWebView()
+
+        if (!shouldReload) {
+            showErrorPage(
+                title = "Editor Renderer Crashed",
+                message = "The Android WebView renderer stopped multiple times in a row (often due to low memory). Close heavy tabs or tap Retry Server to recover.",
+                logTail = serverService?.getLogTail(instanceRecord.id) ?: ""
+            )
+            return
+        }
+        if (!reloadUrl.isNullOrBlank()) {
+            currentLoadedUrl = reloadUrl
+            loadWorkbenchIntoWebView(reloadUrl)
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        folderPickerIpc?.stop()
+        folderPickerIpc = null
+        if (isBound) {
+            unbindService(serviceConnection)
+            isBound = false
+        }
+        webView?.destroy()
+        webView = null
+        exitPromptView = null
+    }
+
+    private fun generateBridgeToken(): String {
+        val bytes = ByteArray(16)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+internal fun ExitPromptModalSheet(
+    instanceName: String,
+    actionInFlight: Boolean,
+    onStay: () -> Unit,
+    onLeave: () -> Unit,
+    onStopInstance: () -> Unit
+) {
+    val colors = HubTokens.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val stayFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        try {
+            stayFocusRequester.requestFocus()
+        } catch (_: Exception) {}
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!actionInFlight) onStay() },
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
+        containerColor = colors.surface,
+        contentColor = colors.text,
+        tonalElevation = 0.dp,
+        scrimColor = Color.Black.copy(alpha = 0.5f),
+        dragHandle = null
+    ) {
+        Surface(
+            color = colors.surface,
+            contentColor = colors.text,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("exit_prompt_sheet")
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                HorizontalDivider(thickness = 1.dp, color = colors.outline)
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 640.dp)
+                        .align(Alignment.CenterHorizontally)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.exit_prompt_title, instanceName),
+                        style = MaterialTheme.typography.titleLarge,
+                        color = colors.text,
+                        modifier = Modifier.testTag("exit_prompt_title")
+                    )
+                    Text(
+                        text = stringResource(R.string.exit_prompt_message),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.secondaryText,
+                        modifier = Modifier.testTag("exit_prompt_message")
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics(mergeDescendants = false) {},
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TextButton(
+                            onClick = onStopInstance,
+                            enabled = !actionInFlight,
+                            shape = RoundedCornerShape(20.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("exit_prompt_stop_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.exit_prompt_stop),
+                                color = colors.danger
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = onStay,
+                            enabled = !actionInFlight,
+                            shape = RoundedCornerShape(20.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = colors.tonalContainer,
+                                contentColor = colors.text
+                            ),
+                            modifier = Modifier
+                                .focusRequester(stayFocusRequester)
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("exit_prompt_stay_button")
+                        ) {
+                            Text(stringResource(R.string.exit_prompt_stay))
+                        }
+                        Button(
+                            onClick = onLeave,
+                            enabled = !actionInFlight,
+                            shape = RoundedCornerShape(20.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = colors.onAccent
+                            ),
+                            elevation = ButtonDefaults.buttonElevation(
+                                defaultElevation = 0.dp,
+                                pressedElevation = 0.dp,
+                                focusedElevation = 0.dp,
+                                hoveredElevation = 0.dp
+                            ),
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("exit_prompt_leave_button")
+                        ) {
+                            Text(stringResource(R.string.exit_prompt_leave))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
