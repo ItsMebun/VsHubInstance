@@ -3,8 +3,14 @@ name: Android CI (Workflow 2)
 on:
   push:
     branches: [ main, master ]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   pull_request:
     branches: [ main, master ]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   workflow_dispatch:
 
 jobs:
@@ -149,9 +155,11 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/verify-apk.sh app/build/outputs/apk/debug/app-debug.apk
+          echo "Built debug APK at: $(pwd)/app/build/outputs/apk/debug/app-debug.apk"
 
       - name: Publish Debug APK to Prerelease (latest-debug)
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -164,20 +172,20 @@ jobs:
               --repo "${GITHUB_REPOSITORY}" \
               --prerelease \
               --title "Latest Debug APK" \
-              --notes "Automated debug APK build (release assets do not count toward Actions artifact storage)." 2>/tmp/gh_release_err.log; then
-              echo "::warning::Skipping release creation (insufficient permissions or fork context)."
+              --notes "Automated debug APK build (GitHub Release assets do not count toward Actions artifact storage)." 2>/tmp/gh_release_err.log; then
+              echo "::warning::Failed to create prerelease latest-debug; APK remains on runner at ${APK_ASSET}."
               cat /tmp/gh_release_err.log || true
-              exit 0
+              exit 1
             fi
           fi
           if ! gh release upload latest-debug "${APK_ASSET}" \
             --repo "${GITHUB_REPOSITORY}" \
             --clobber 2>/tmp/gh_upload_err.log; then
-            echo "::warning::Skipping release upload (insufficient permissions or fork context)."
+            echo "::warning::Failed to upload ${APK_ASSET} to prerelease latest-debug."
             cat /tmp/gh_upload_err.log || true
-            exit 0
+            exit 1
           fi
-          echo "Published ${APK_ASSET} to prerelease tag latest-debug (commit ${GITHUB_SHA::7})."
+          echo "Published ${APK_ASSET} to https://github.com/${GITHUB_REPOSITORY}/releases/tag/latest-debug (commit ${GITHUB_SHA::7})."
 
       - name: Assemble and Sign Release APK
         if: env.HAS_SIGNING == 'true'
@@ -197,6 +205,7 @@ jobs:
 
       - name: Publish Signed Release APK to Prerelease (latest-debug)
         if: env.HAS_SIGNING == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -207,14 +216,53 @@ jobs:
           if ! gh release upload latest-debug "${REL_ASSET}" \
             --repo "${GITHUB_REPOSITORY}" \
             --clobber 2>/tmp/gh_rel_upload_err.log; then
-            echo "::warning::Skipping signed release APK upload (insufficient permissions or fork context)."
+            echo "::warning::Failed to upload ${REL_ASSET} to prerelease latest-debug."
             cat /tmp/gh_rel_upload_err.log || true
-            exit 0
+            exit 1
+          fi
+          echo "Published ${REL_ASSET} to https://github.com/${GITHUB_REPOSITORY}/releases/tag/latest-debug."
+
+  check-snapshot-paths:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run_snapshots: ${{ steps.filter.outputs.run_snapshots }}
+    steps:
+      - name: Check Changed Paths for Push
+        id: filter
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BEFORE="${{ github.event.before }}"
+          if [[ -n "${BEFORE}" && "${BEFORE}" != "0000000000000000000000000000000000000000" ]]; then
+            FILES=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${BEFORE}...${GITHUB_SHA}" --jq '.files[].filename' 2>/dev/null || true)
+          fi
+          if [[ -z "${FILES:-}" ]]; then
+            FILES=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq '.files[].filename' 2>/dev/null || true)
+          fi
+          if echo "${FILES}" | grep -qE '^(app/src/main/assets/shim/|scripts/playwright-harness/)'; then
+            echo "run_snapshots=true" >> "$GITHUB_OUTPUT"
+            echo "Snapshot-relevant files changed; mobile-snapshots will run."
+          else
+            echo "run_snapshots=false" >> "$GITHUB_OUTPUT"
+            echo "No shim or harness changes in push; skipping mobile-snapshots to conserve minutes."
           fi
 
   mobile-snapshots:
+    needs: check-snapshot-paths
+    if: |
+      always() && (
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'push' && needs.check-snapshot-paths.outputs.run_snapshots == 'true')
+      )
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 20
+    permissions:
+      contents: write
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -224,11 +272,11 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install WebP Encoder (cwebp)
+      - name: Install WebP Encoder (cwebp) and Zip
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends webp
+          sudo apt-get install -y --no-install-recommends webp zip
 
       - name: Install Playwright Harness Dependencies
         working-directory: scripts/playwright-harness
@@ -268,19 +316,48 @@ jobs:
           node capture-snapshots.mjs --mode=before --out=snapshots/before --allow-overflow
           node capture-snapshots.mjs --mode=after --out=snapshots/after
           TOTAL_BYTES=$(du -sb snapshots | awk '{print $1}')
-          echo "Mobile snapshots total bytes: ${TOTAL_BYTES} (limit: 10485760)"
+          echo "Mobile snapshots directory bytes: ${TOTAL_BYTES} (limit: 10485760)"
           if (( TOTAL_BYTES > 10485760 )); then
-            echo "ERROR: Snapshot artifact exceeds 10 MiB budget (${TOTAL_BYTES} bytes)" >&2
+            echo "ERROR: Snapshot output exceeds 10 MiB budget (${TOTAL_BYTES} bytes)" >&2
             exit 1
           fi
 
-      - name: Upload Mobile Snapshot Artifacts (<= 10 MB WebP, 1-day retention)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: mobile-workbench-snapshots
-          path: |
-            scripts/playwright-harness/README.md
-            scripts/playwright-harness/snapshots/
-          retention-days: 1
-          if-no-files-found: warn
+      - name: Package Snapshots Zip (<= 10 MB)
+        run: |
+          set -euo pipefail
+          mkdir -p dist-snapshots
+          ZIP_PATH="dist-snapshots/mobile-workbench-snapshots.zip"
+          zip -r -q "${ZIP_PATH}" scripts/playwright-harness/README.md scripts/playwright-harness/snapshots/
+          ZIP_BYTES=$(stat -c%s "${ZIP_PATH}")
+          echo "Packaged snapshot zip: $(pwd)/${ZIP_PATH} (${ZIP_BYTES} bytes, limit: 10485760)"
+          if (( ZIP_BYTES > 10485760 )); then
+            echo "ERROR: Snapshot zip exceeds 10 MiB budget (${ZIP_BYTES} bytes)" >&2
+            exit 1
+          fi
+
+      - name: Publish Snapshots Zip to Prerelease (latest-snapshots)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ZIP_PATH="dist-snapshots/mobile-workbench-snapshots.zip"
+          if ! gh release view latest-snapshots --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            if ! gh release create latest-snapshots \
+              --repo "${GITHUB_REPOSITORY}" \
+              --prerelease \
+              --title "Latest Mobile Snapshots" \
+              --notes "Automated WebP Playwright mobile snapshots (<= 10 MB; GitHub Release assets do not count toward Actions artifact storage)." 2>/tmp/gh_snap_rel_err.log; then
+              echo "::warning::Failed to create prerelease latest-snapshots; zip remains on runner at ${ZIP_PATH}."
+              cat /tmp/gh_snap_rel_err.log || true
+              exit 1
+            fi
+          fi
+          if ! gh release upload latest-snapshots "${ZIP_PATH}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber 2>/tmp/gh_snap_upload_err.log; then
+            echo "::warning::Failed to upload ${ZIP_PATH} to prerelease latest-snapshots."
+            cat /tmp/gh_snap_upload_err.log || true
+            exit 1
+          fi
+          echo "Published ${ZIP_PATH} to https://github.com/${GITHUB_REPOSITORY}/releases/tag/latest-snapshots (commit ${GITHUB_SHA::7})."

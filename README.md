@@ -65,3 +65,6 @@ VSCodium workbench runs completely on your device inside NullTrace with two main
 NullTrace is licensed under the **MIT License**. See [`LICENSE`](LICENSE) for the full license text.
 
 This application also includes and adapts open-source third-party software (including VSCodium, Visual Studio Code – Code-OSS, VSCodroid adaptations, Node.js, `node-pty`, Termux packages, ripgrep, PCRE2, AndroidX, Apache Commons Compress, and Zstandard JNI). See [`ThirdPartyNotices.txt`](ThirdPartyNotices.txt) for full attributions and license notices.
+
+> Artifact uploads are off until the Actions quota resets (Dec 1). Re-enable after checking Settings > Billing > Usage.
+

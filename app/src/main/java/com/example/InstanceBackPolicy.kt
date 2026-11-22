@@ -11,6 +11,7 @@ object InstanceBackPolicy {
         IGNORE,
         DISMISS_EXIT_PROMPT,
         HIDE_IME,
+        CLOSE_SIDEBAR_DRAWER,
         SHOW_EXIT_PROMPT
     }
 
@@ -19,12 +20,14 @@ object InstanceBackPolicy {
         exitActionInFlight: Boolean,
         isExitPromptVisible: Boolean,
         isImeVisible: Boolean,
+        isSidebarDrawerOpen: Boolean = false,
         hasOpenFolder: Boolean = false,
         webViewCanGoBack: Boolean = false
     ): Action = when {
         exitActionInFlight -> Action.IGNORE
         isExitPromptVisible -> Action.DISMISS_EXIT_PROMPT
         isImeVisible -> Action.HIDE_IME
+        isSidebarDrawerOpen -> Action.CLOSE_SIDEBAR_DRAWER
         else -> Action.SHOW_EXIT_PROMPT
     }
 }

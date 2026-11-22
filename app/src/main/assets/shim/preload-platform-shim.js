@@ -571,6 +571,31 @@
           return cachedMobileDefaults;
         }
 
+        let cachedMobileAssets;
+        function getMobileAssets() {
+          if (cachedMobileAssets !== undefined) return cachedMobileAssets;
+          try {
+            const crypto = require('crypto');
+            const cssPath = path.join(__dirname, 'workbench-mobile.css');
+            const jsPath = path.join(__dirname, 'workbench-mobile.js');
+            const css = fs.existsSync(cssPath) ? fs.readFileSync(cssPath, 'utf8') : '';
+            const js = fs.existsSync(jsPath) ? fs.readFileSync(jsPath, 'utf8') : '';
+            if (css || js) {
+              const hash = crypto
+                .createHash('sha256')
+                .update(css)
+                .update('\n')
+                .update(js)
+                .digest('hex')
+                .slice(0, 12);
+              cachedMobileAssets = { css, js, hash };
+              return cachedMobileAssets;
+            }
+          } catch (_) {}
+          cachedMobileAssets = null;
+          return cachedMobileAssets;
+        }
+
         function patchWorkbenchHtml(html, port) {
           if (!port || !html || html.indexOf('vscode-workbench-web-configuration') === -1) {
             return html;
@@ -582,7 +607,7 @@
 
           const endpoint = 'http://{{uuid}}.localhost:' + port + basePath + '/out/vs/workbench/contrib/webview/browser/pre';
           const mobileDefaults = getMobileDefaults();
-          return html.replace(
+          let patched = html.replace(
             /(<meta\s+id=["']vscode-workbench-web-configuration["']\s+data-settings=["'])([^"']*)(["'])/i,
             function(full, prefix, encodedCfg, suffix) {
               try {
@@ -605,6 +630,23 @@
               }
             }
           );
+
+          const assets = getMobileAssets();
+          if (assets && patched.indexOf('vscodium-mobile-css') === -1 && patched.indexOf('</head>') !== -1) {
+            const nonceMatch = patched.match(/<script\s+[^>]*nonce=["']([^"']+)["']/i);
+            const nonceAttr = nonceMatch ? ' nonce="' + escapeHtmlAttr(nonceMatch[1]) + '"' : '';
+            const safeCss = assets.css.replace(/<\/style/gi, '<\\/style');
+            const safeJs = assets.js.replace(/<\/script/gi, '<\\/script');
+            const injection =
+              (safeCss ? '\n<style id="vscodium-mobile-css">' + safeCss + '</style>' : '') +
+              (safeJs
+                ? '\n<script id="vscodium-mobile-js"' + nonceAttr + '>window.__vscodiumMobileUiHash=' +
+                  JSON.stringify(assets.hash) + ';\n' + safeJs + '\n</script>'
+                : '');
+            patched = patched.replace('</head>', injection + '\n</head>');
+          }
+
+          return patched;
         }
 
         const PRE_STATIC_RE = /^\/[^/]+\/static\/out\/vs\/workbench\/contrib\/webview\/browser\/pre\/(?:index\.html|fake\.html|service-worker\.js)(?:\?.*)?$/;

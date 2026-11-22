@@ -159,6 +159,8 @@ object ServerInstaller {
                 // Extract platform shim, network DNS preload, and CA cert bundle from assets
                 val shimFile = copyAssetToFile(context, "shim/preload-platform-shim.js", File(filesDir, "preload-platform-shim.js"))
                 copyAssetToFile(context, "shim/mobile-defaults.json", File(filesDir, "mobile-defaults.json"))
+                copyAssetToFile(context, "shim/workbench-mobile.css", File(filesDir, "workbench-mobile.css"))
+                copyAssetToFile(context, "shim/workbench-mobile.js", File(filesDir, "workbench-mobile.js"))
                 copyAssetToFile(context, "shim/preload-network-dns.js", File(filesDir, "preload-network-dns.js"))
                 val caCertFile = copyAssetToFile(context, "certs/cacert.pem", File(filesDir, "cacert.pem"))
 
@@ -951,7 +953,8 @@ object ServerInstaller {
         if (bashBinary != null) {
             val existingBash = profiles.optJSONObject("bash")
             val existingBashPath = existingBash?.optString("path", "")
-            if (existingBash == null || existingBashPath != bashBinary.absolutePath) {
+            val hasOverrideName = existingBash?.optBoolean("overrideName", false) == true
+            if (existingBash == null || existingBashPath != bashBinary.absolutePath || !hasOverrideName) {
                 val bashProfile = JSONObject().apply {
                     put("path", bashBinary.absolutePath)
                     put("args", org.json.JSONArray().apply {
@@ -959,6 +962,7 @@ object ServerInstaller {
                         put("-i")
                     })
                     put("icon", "terminal-bash")
+                    put("overrideName", true)
                 }
                 profiles.put("bash", bashProfile)
                 json.put("terminal.integrated.profiles.linux", profiles)

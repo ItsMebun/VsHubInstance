@@ -22,6 +22,7 @@ debug.keystore
 /.cache
 /dist
 /dist-apk
+/dist-snapshots
 /rebuilt-dist
 /app/src/main/assets/server
 /app/src/main/assets/tools

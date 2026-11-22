@@ -27,5 +27,8 @@
   "terminal.integrated.tabs.enabled": false,
   "diffEditor.renderSideBySide": false,
   "chat.disableAIFeatures": true,
-  "workbench.secondarySideBar.defaultVisibility": "hidden"
+  "workbench.secondarySideBar.defaultVisibility": "hidden",
+  "workbench.sash.size": 20,
+  "workbench.tips.enabled": false,
+  "terminal.integrated.tabs.title": "bash"
 }
