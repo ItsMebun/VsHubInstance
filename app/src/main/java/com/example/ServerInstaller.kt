@@ -721,18 +721,9 @@ object ServerInstaller {
         for ((name, soName) in STANDALONE_TOOL_LINKS) {
             val soFile = File(nativeDir, soName)
             if (soFile.exists()) {
+                soFile.setExecutable(true, false)
                 val targetLink = File(toolsBinDir, name)
-                if (name == "bash") {
-                    try {
-                        targetLink.writeText("#!/system/bin/sh\nexec -a bash \"${soFile.absolutePath}\" \"\$@\"\n")
-                        targetLink.setExecutable(true, false)
-                        standaloneLinked.add(name)
-                    } catch (e: Exception) {
-                        if (replaceWithSymlink(soFile, targetLink)) {
-                            standaloneLinked.add(name)
-                        }
-                    }
-                } else if (replaceWithSymlink(soFile, targetLink)) {
+                if (replaceWithSymlink(soFile, targetLink)) {
                     standaloneLinked.add(name)
                 }
             }
@@ -771,10 +762,27 @@ object ServerInstaller {
             val finished = proc.waitFor(3, TimeUnit.SECONDS)
             if (!finished) {
                 proc.destroyForcibly()
-                false
-            } else {
-                proc.exitValue() == 0
+                return false
             }
+            if (proc.exitValue() != 0) {
+                return false
+            }
+            val bashProbe = File(toolsBinDir, "bash")
+            if (bashProbe.exists()) {
+                val bashPb = ProcessBuilder(bashProbe.absolutePath, "--noprofile", "--norc", "-c", "exit 0")
+                bashPb.environment()["LD_LIBRARY_PATH"] = nativeLibDir
+                val bashProc = bashPb.start()
+                val bashFinished = bashProc.waitFor(3, TimeUnit.SECONDS)
+                if (!bashFinished) {
+                    bashProc.destroyForcibly()
+                    return false
+                }
+                if (bashProc.exitValue() != 0) {
+                    Log.w(TAG, "tools/bin/bash probe failed with exit=${bashProc.exitValue()}")
+                    return false
+                }
+            }
+            true
         } catch (e: Exception) {
             Log.w(TAG, "tools/bin symlink exec self-test failed (falling back to rc shell functions): ${e.message}")
             false
@@ -960,7 +968,7 @@ object ServerInstaller {
             modified = true
         }
 
-        val resolvedBashPath = if (toolsBinDir != null) {
+        val resolvedBashPath = if (symlinksExecutable && toolsBinDir != null) {
             File(toolsBinDir, "bash").takeIf { it.exists() }?.absolutePath ?: bashBinary?.absolutePath ?: ""
         } else {
             bashBinary?.absolutePath ?: ""

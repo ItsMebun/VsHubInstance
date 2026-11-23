@@ -488,6 +488,9 @@ object WebViewConfigurator {
                     var style = getComputedStyle(target);
                     var color = (style.getPropertyValue('--vscode-editor-background') || '').trim();
                     if (!color || color === 'transparent' || color === 'rgba(0, 0, 0, 0)') {
+                        color = (style.getPropertyValue('--vscode-sideBar-background') || '').trim();
+                    }
+                    if (!color || color === 'transparent' || color === 'rgba(0, 0, 0, 0)') {
                         color = (style.backgroundColor || '').trim();
                     }
                     if (color && color !== 'transparent' && color !== 'rgba(0, 0, 0, 0)' && color !== lastSent) {
@@ -495,15 +498,17 @@ object WebViewConfigurator {
                         try { bridge.notifyThemeColor(bridgeToken, color); } catch (_) {}
                     }
                 }
+                window.__vscodiumReportThemeColor = reportThemeColor;
 
                 function initObserver() {
                     addPreconnect();
                     reportThemeColor();
+                    setTimeout(reportThemeColor, 400);
+                    setTimeout(reportThemeColor, 1200);
                     var obs = new MutationObserver(function() {
                         reportThemeColor();
                     });
-                    var workbench = document.querySelector('.monaco-workbench');
-                    var target = workbench || document.body || document.documentElement;
+                    var target = document.querySelector('.monaco-workbench') || document.body || document.documentElement;
                     if (target) {
                         obs.observe(target, {
                             attributes: true,

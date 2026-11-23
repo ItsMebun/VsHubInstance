@@ -117,7 +117,12 @@ class ServerProcess(
             val xdgDataDir = File(dirs.homeDir, ".local/share").apply { mkdirs() }
 
             val bashBinary = File(nativeLibDir, "libt_bash.so")
-            val effectiveShell = if (bashBinary.exists()) bashBinary.absolutePath else "/system/bin/sh"
+            val effectiveShell = if (bashBinary.exists()) {
+                bashBinary.setExecutable(true, false)
+                bashBinary.absolutePath
+            } else {
+                "/system/bin/sh"
+            }
             val effectiveCaCert = listOf(dirs.toolsCaCertFile, dirs.caCertFile)
                 .firstOrNull { it.exists() && it.length() > 0L }
 

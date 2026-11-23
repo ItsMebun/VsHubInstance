@@ -1079,8 +1079,97 @@ class VSCodiumImprovementsTest {
             val seeded = org.json.JSONObject(File(fakeUserDataDir, "User/settings.json").readText())
             val bashProfile = seeded.getJSONObject("terminal.integrated.profiles.linux").getJSONObject("bash")
             assertTrue("bash profile must set overrideName=true", bashProfile.optBoolean("overrideName", false))
+            assertEquals(File(fakeSettingsDir, "libt_bash.so").absolutePath, bashProfile.optString("path"))
         } finally {
             fakeSettingsDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun testTerminalBashSymlinkLocalhostCleartextThemeFallbackAndMobileBundle() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. tools/bin/bash must be a direct symlink to libt_bash.so (never an Android-mksh-incompatible `exec -a` wrapper)
+        val tempRoot = File(context.cacheDir, "bash-symlink-test-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val nativeDir = File(tempRoot, "native").apply { mkdirs() }
+            val libBash = File(nativeDir, "libt_bash.so").apply { writeText("ELF_BASH") }
+            val libBusybox = File(nativeDir, "libt_busybox.so").apply { writeText("ELF_BB") }
+            val filesRoot = File(tempRoot, "files").apply { mkdirs() }
+            val homeDir = File(filesRoot, "home").apply { mkdirs() }
+
+            ServerInstaller.toolsExecTestOverride = { _, _ -> true }
+            val dirs = ServerInstaller.ensureToolsInstalled(
+                context = context,
+                nativeLibDir = nativeDir.absolutePath,
+                homeDir = homeDir,
+                filesDir = filesRoot
+            )
+            val bashLink = File(dirs.toolsBinDir, "bash")
+            assertTrue("tools/bin/bash must exist", bashLink.exists())
+            assertTrue("tools/bin/bash must be a symbolic link", java.nio.file.Files.isSymbolicLink(bashLink.toPath()))
+            assertEquals(libBash.canonicalPath, bashLink.canonicalPath)
+            assertFalse("Must never contain exec -a wrapper", bashLink.readText().contains("exec -a"))
+
+            // When symlinksExecutable = false, even if toolsBinDir/bash exists, bash profile resolves to libt_bash.so directly
+            val userDataDir = File(filesRoot, "user-data").apply { mkdirs() }
+            val serverDataDir = File(filesRoot, "server-data").apply { mkdirs() }
+            ServerInstaller.seedDefaultSettingsIfNeeded(
+                serverDataDir = serverDataDir,
+                userDataDir = userDataDir,
+                nativeLibDir = nativeDir.absolutePath,
+                toolsBinDir = dirs.toolsBinDir,
+                symlinksExecutable = false,
+                context = context
+            )
+            val seeded = org.json.JSONObject(File(userDataDir, "User/settings.json").readText())
+            val bashProfile = seeded.getJSONObject("terminal.integrated.profiles.linux").getJSONObject("bash")
+            assertEquals(libBash.absolutePath, bashProfile.optString("path"))
+            assertTrue(libBusybox.exists())
+        } finally {
+            ServerInstaller.toolsExecTestOverride = null
+            tempRoot.deleteRecursively()
+        }
+
+        // 2. network_security_config allows subdomains on localhost (required by http://<uuid>.localhost:<port> extension webviews)
+        val nscId = context.resources.getIdentifier("network_security_config", "xml", context.packageName)
+        assertTrue("network_security_config XML resource must exist", nscId != 0)
+        val parser = context.resources.getXml(nscId)
+        var foundLocalhostWithSubdomains = false
+        while (parser.eventType != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+            if (parser.eventType == org.xmlpull.v1.XmlPullParser.START_TAG && parser.name == "domain") {
+                val includeSub = parser.getAttributeBooleanValue(null, "includeSubdomains", false)
+                val host = parser.nextText().trim()
+                if (host == "localhost" && includeSub) {
+                    foundLocalhostWithSubdomains = true
+                }
+            }
+            parser.next()
+        }
+        assertTrue("localhost domain-config must enable includeSubdomains=true", foundLocalhostWithSubdomains)
+
+        // 3. Light mode default page color does not flash dark background before first CSS measurement
+        context.getSharedPreferences("vscodium_ui_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+        val lightConfig = android.content.res.Configuration(context.resources.configuration).apply {
+            uiMode = (uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK.inv()) or
+                android.content.res.Configuration.UI_MODE_NIGHT_NO
+        }
+        val lightContext = context.createConfigurationContext(lightConfig)
+        val expectedLightBg = androidx.compose.ui.graphics.Color(0xFFF6F8FB).hashCode()
+        assertEquals(0xFFF6F8FB.toInt(), ThemeColorHelper.getLastPageColor(lightContext))
+        assertTrue(expectedLightBg != 0)
+
+        // 4. Mobile CSS/JS bundle contains Profiles scrollable-element fix, touch scrollbars, collapsible banner, and resize layout hook
+        val script = WebViewConfigurator.buildResponsiveDocumentStartScript(context)
+        assertTrue(script.contains(".profiles-editor"))
+        assertTrue(script.contains(".monaco-scrollable-element > .split-view-container"))
+        assertTrue(script.contains("touch-scrollbar"))
+        assertTrue(script.contains("banner-toggle"))
+        assertTrue(script.contains("__vscodiumForceLayout"))
+
+        ServerInstaller.ensureInstalled(context)
+        val defaultsJson = org.json.JSONObject(File(context.filesDir, "mobile-defaults.json").readText())
+        assertEquals("down", defaultsJson.optString("workbench.editor.openSideBySideDirection"))
+    }
 }
+

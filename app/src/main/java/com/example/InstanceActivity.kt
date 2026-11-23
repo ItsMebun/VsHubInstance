@@ -280,6 +280,7 @@ class InstanceActivity : ComponentActivity(),
 
         val initialBgColor = ThemeColorHelper.getLastPageColor(this)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.decorView.setBackgroundColor(initialBgColor)
         ThemeColorHelper.applyEdgeToEdgeBarContrast(this, initialBgColor)
 
         container = FrameLayout(this).apply {
@@ -336,12 +337,25 @@ class InstanceActivity : ComponentActivity(),
             )
             val imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime())
             val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            val imeChanged = isImeCurrentlyVisible != imeVisible
             isImeCurrentlyVisible = imeVisible
             val bottomPadding = maxOf(barsAndCutout.bottom, imeInsets.bottom)
+            val paddingChanged = view.paddingLeft != barsAndCutout.left ||
+                view.paddingTop != barsAndCutout.top ||
+                view.paddingRight != barsAndCutout.right ||
+                view.paddingBottom != bottomPadding
             view.setPadding(barsAndCutout.left, barsAndCutout.top, barsAndCutout.right, bottomPadding)
             val rootHeight = if (view.height > 0) view.height else resources.displayMetrics.heightPixels
             lastRemainingContentHeightPx = (rootHeight - barsAndCutout.top - bottomPadding).coerceAtLeast(0)
             updateTouchAccessoryBarVisibility()
+            if (paddingChanged || imeChanged) {
+                webView?.post {
+                    webView?.evaluateJavascript(
+                        "window.__vscodiumForceLayout && window.__vscodiumForceLayout();",
+                        null
+                    )
+                }
+            }
             WindowInsetsCompat.CONSUMED
         }
 
@@ -697,6 +711,12 @@ class InstanceActivity : ComponentActivity(),
         container?.let { ViewCompat.requestApplyInsets(it) }
         webView?.let { wv ->
             ViewCompat.requestApplyInsets(wv)
+            wv.post {
+                wv.evaluateJavascript("window.__vscodiumForceLayout && window.__vscodiumForceLayout();", null)
+            }
+            wv.postDelayed({
+                wv.evaluateJavascript("window.__vscodiumForceLayout && window.__vscodiumForceLayout();", null)
+            }, 220L)
             if (wv.hasFocus()) {
                 wv.clearFocus()
                 wv.requestFocus()
@@ -857,6 +877,7 @@ class InstanceActivity : ComponentActivity(),
         val parsedColor = ThemeColorHelper.parseCssColor(cssColor) ?: return
         runOnUiThread {
             ThemeColorHelper.saveLastPageColor(this, parsedColor)
+            window.decorView.setBackgroundColor(parsedColor)
             container?.setBackgroundColor(parsedColor)
             webView?.setBackgroundColor(parsedColor)
             ThemeColorHelper.applyEdgeToEdgeBarContrast(this, parsedColor)

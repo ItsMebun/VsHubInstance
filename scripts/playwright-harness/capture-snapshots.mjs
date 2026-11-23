@@ -33,7 +33,9 @@ const SCROLL_ALLOW_LIST = [
   { selector: '.xterm-viewport', reason: 'Terminal scrollback viewport' },
   { selector: '.monaco-keybinding-key', reason: 'Compact keycap token' },
   { selector: '.setting-item-modified-indicator', reason: '2px left gutter indicator' },
-  { selector: '.monaco-inputbox > .ibwrapper > .input', reason: 'Single-line filter input box' }
+  { selector: '.monaco-inputbox > .ibwrapper > .input', reason: 'Single-line filter input box' },
+  { selector: '.keybindings-table-container', reason: 'Horizontally scrollable Keyboard Shortcuts table preserving full Command names' },
+  { selector: '.profile-associations-table', reason: 'Horizontally scrollable Profiles associations table' }
 ];
 
 function parseArgs() {

@@ -30,5 +30,6 @@
   "workbench.secondarySideBar.defaultVisibility": "hidden",
   "workbench.sash.size": 20,
   "workbench.tips.enabled": false,
+  "workbench.editor.openSideBySideDirection": "down",
   "terminal.integrated.tabs.title": "bash"
 }

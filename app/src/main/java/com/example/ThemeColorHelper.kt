@@ -99,12 +99,13 @@ object ThemeColorHelper {
 
     fun getLastPageColor(context: Context): Int {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getInt(KEY_LAST_PAGE_COLOR, DEFAULT_DARK_BG)
+        val fallback = if (isNightMode(context)) DEFAULT_DARK_BG else LightHubColors.background.toArgb()
+        return prefs.getInt(KEY_LAST_PAGE_COLOR, fallback)
     }
 
     fun saveLastPageColor(context: Context, @ColorInt color: Int): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (prefs.getInt(KEY_LAST_PAGE_COLOR, DEFAULT_DARK_BG) == color) {
+        if (prefs.contains(KEY_LAST_PAGE_COLOR) && prefs.getInt(KEY_LAST_PAGE_COLOR, DEFAULT_DARK_BG) == color) {
             return false
         }
         prefs.edit().putInt(KEY_LAST_PAGE_COLOR, color).apply()

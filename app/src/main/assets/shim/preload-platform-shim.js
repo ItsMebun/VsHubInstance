@@ -34,25 +34,51 @@
     return fs.existsSync(candidate) ? candidate : null;
   }
 
+  function isUsableExecutable(filePath) {
+    if (!filePath) return false;
+    try {
+      if (!fs.existsSync(filePath)) return false;
+      fs.accessSync(filePath, fs.constants.X_OK);
+      const st = fs.lstatSync(filePath);
+      if (st.isFile() && st.size > 0 && st.size < 256) {
+        const snippet = fs.readFileSync(filePath, 'utf8');
+        if (snippet.includes('exec -a ')) return false;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function resolveAndroidShell(candidate) {
     if (!candidate) {
       const bashPath = getBundledBashPath();
-      if (bashPath) return bashPath;
+      if (isUsableExecutable(bashPath)) return bashPath;
       const toolsSh = getBundledToolsShPath();
-      if (toolsSh) return toolsSh;
+      if (isUsableExecutable(toolsSh)) return toolsSh;
       return fs.existsSync(ANDROID_SHELL) ? ANDROID_SHELL : candidate;
     }
-    if (candidate === 'bash' || candidate === '/bin/bash') {
+    if (candidate === 'bash' || candidate === '/bin/bash' || candidate.endsWith('/tools/bin/bash')) {
+      if (candidate.endsWith('/tools/bin/bash') && isUsableExecutable(candidate)) {
+        return candidate;
+      }
       const bashPath = getBundledBashPath();
-      if (bashPath) return bashPath;
+      if (isUsableExecutable(bashPath)) return bashPath;
+      const toolsSh = getBundledToolsShPath();
+      if (isUsableExecutable(toolsSh)) return toolsSh;
       return fs.existsSync(ANDROID_SHELL) ? ANDROID_SHELL : candidate;
     }
     if (candidate === 'sh' || candidate === '/bin/sh') {
       const toolsSh = getBundledToolsShPath();
-      if (toolsSh) return toolsSh;
+      if (isUsableExecutable(toolsSh)) return toolsSh;
       if (!fs.existsSync(candidate) && fs.existsSync(ANDROID_SHELL)) {
         return ANDROID_SHELL;
       }
+    }
+    if (!isUsableExecutable(candidate)) {
+      const bashPath = getBundledBashPath();
+      if (isUsableExecutable(bashPath)) return bashPath;
+      if (fs.existsSync(ANDROID_SHELL)) return ANDROID_SHELL;
     }
     return candidate;
   }
@@ -460,15 +486,70 @@
             (request === 'node-pty' || request.endsWith('/node-pty') || request.endsWith('/node-pty/lib/index.js')) &&
             exports && typeof exports.spawn === 'function' && !exports.__vscodiumSpawnPatched) {
           const origSpawn = exports.spawn;
+          const cpSync = require('child_process').execFileSync;
+          const verifiedShellCache = new Map();
+
+          function probeShellExecutable(shellPath, env) {
+            if (verifiedShellCache.has(shellPath)) return verifiedShellCache.get(shellPath);
+            let ok = false;
+            try {
+              const probeArgs = shellPath.endsWith('bash') || shellPath.endsWith('libt_bash.so')
+                ? ['--noprofile', '--norc', '-c', 'exit 0']
+                : ['-c', 'exit 0'];
+              cpSync(shellPath, probeArgs, {
+                env: env || process.env,
+                timeout: 2000,
+                stdio: ['ignore', 'ignore', 'pipe']
+              });
+              ok = true;
+            } catch (probeErr) {
+              const stderrMsg = probeErr && probeErr.stderr ? probeErr.stderr.toString().trim() : '';
+              console.error('[platform-shim] Shell probe failed for ' + shellPath + ': ' + (probeErr && probeErr.message || probeErr) + (stderrMsg ? ' stderr=' + stderrMsg : ''));
+            }
+            verifiedShellCache.set(shellPath, ok);
+            return ok;
+          }
+
           exports.spawn = function patchedPtySpawn(file, args, opt) {
-            const safeFile = resolveAndroidShell(file);
             const safeOpt = Object.assign({}, opt || {});
             if (safeOpt.env) {
               const envCopy = Object.assign({}, safeOpt.env);
               if (envCopy.SHELL) envCopy.SHELL = resolveAndroidShell(envCopy.SHELL);
               safeOpt.env = envCopy;
             }
-            return origSpawn.call(this, safeFile, args, safeOpt);
+            let safeFile = resolveAndroidShell(file);
+            let safeArgs = Array.isArray(args) ? args.slice() : args;
+            if (!probeShellExecutable(safeFile, safeOpt.env)) {
+              const fallbackCandidates = [getBundledBashPath(), ANDROID_SHELL].filter(Boolean);
+              let picked = false;
+              for (const fb of fallbackCandidates) {
+                if (fb !== safeFile && probeShellExecutable(fb, safeOpt.env)) {
+                  console.warn('[platform-shim] Falling back terminal shell from ' + safeFile + ' to ' + fb);
+                  safeFile = fb;
+                  if (fb === ANDROID_SHELL) {
+                    safeArgs = ['-i'];
+                  }
+                  picked = true;
+                  break;
+                }
+              }
+              if (!picked && fs.existsSync(ANDROID_SHELL)) {
+                safeFile = ANDROID_SHELL;
+                safeArgs = ['-i'];
+              }
+            }
+            if (safeOpt.env) {
+              safeOpt.env.SHELL = safeFile;
+            }
+            const ptyProc = origSpawn.call(this, safeFile, safeArgs, safeOpt);
+            if (ptyProc && typeof ptyProc.onExit === 'function') {
+              ptyProc.onExit(function(ev) {
+                if (ev && typeof ev.exitCode === 'number' && ev.exitCode !== 0) {
+                  console.error('[platform-shim] Terminal PTY exited non-zero shell=' + safeFile + ' args=' + JSON.stringify(safeArgs || []) + ' exitCode=' + ev.exitCode + ' signal=' + ev.signal);
+                }
+              });
+            }
+            return ptyProc;
           };
           try {
             Object.defineProperty(exports, '__vscodiumSpawnPatched', { value: true });
@@ -649,8 +730,8 @@
           return patched;
         }
 
-        const PRE_STATIC_RE = /^\/[^/]+\/static\/out\/vs\/workbench\/contrib\/webview\/browser\/pre\/(?:index\.html|fake\.html|service-worker\.js)(?:\?.*)?$/;
-        const WEBVIEW_HOST_RE = /^[a-z0-9]{20,64}\.localhost(?::\d+)?$/i;
+        const PRE_STATIC_RE = /^\/[^/]+\/static\/out\/vs\/workbench\/contrib\/webview\/browser\/pre\/.*$/;
+        const WEBVIEW_HOST_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.localhost(?::\d+)?$/i;
 
         function wrapRequestListener(listener) {
           if (typeof listener !== 'function') return listener;

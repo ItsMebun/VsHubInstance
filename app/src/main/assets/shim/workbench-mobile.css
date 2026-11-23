@@ -77,10 +77,9 @@ body,
   max-width: 100% !important;
 }
 
-/* View headers, pane headers, and action bars: wrap cleanly instead of clipping leftmost icons */
+/* View headers stay flexible for actions; pane section headers stay synced to SplitView collapsed row height so labels (A_PSPFILE, OUTLINE, TIMELINE, INSTALLED, POPULAR) never clip */
 .monaco-workbench .part.sidebar > .composite.title,
-.monaco-workbench .part.panel > .composite.title,
-.monaco-pane-view .pane > .pane-header {
+.monaco-workbench .part.panel > .composite.title {
   height: auto !important;
   min-height: 36px !important;
   flex-wrap: wrap !important;
@@ -89,6 +88,69 @@ body,
   min-width: 0 !important;
   box-sizing: border-box !important;
   overflow: hidden !important;
+}
+
+.monaco-pane-view .pane > .pane-header {
+  height: calc(var(--vscode-workbench-sidebar-font-size, 15px) * 1.692308) !important;
+  min-height: 24px !important;
+  line-height: 1.25 !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: nowrap !important;
+  gap: 4px !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+  overflow: hidden !important;
+}
+
+.monaco-pane-view .pane > .pane-header > h3.title,
+.monaco-pane-view .pane > .pane-header > .title {
+  line-height: 1.25 !important;
+  display: flex !important;
+  align-items: center !important;
+  min-width: 0 !important;
+}
+
+/* Fill sidebar height/width cleanly without dead grey bands & allow SCM/Welcome content to span full width */
+.monaco-workbench:not(.nosidebar) .part.sidebar {
+  display: flex !important;
+  flex-direction: column !important;
+  background: var(--vscode-sideBar-background, #171A21) !important;
+}
+
+.monaco-workbench:not(.nosidebar) .part.sidebar > .composite.title {
+  flex: 0 0 auto !important;
+}
+
+.monaco-workbench:not(.nosidebar) .part.sidebar > .content {
+  flex: 1 1 0% !important;
+  min-height: 0 !important;
+  height: auto !important;
+  background: var(--vscode-sideBar-background, #171A21) !important;
+}
+
+.monaco-workbench .part.sidebar .monaco-pane-view,
+.monaco-workbench .part.sidebar .pane-body {
+  background: var(--vscode-sideBar-background, #171A21) !important;
+}
+
+.monaco-pane-view .pane > .pane-body .welcome-view-content,
+.scm-view .welcome-view-content {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+  padding: 12px 16px !important;
+}
+
+.welcome-view-content .button-container,
+.welcome-view-content .monaco-button {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-height: 44px !important;
 }
 
 .monaco-workbench .part.panel > .composite.title > .composite-bar-container,
@@ -102,11 +164,83 @@ body,
 .monaco-workbench .part.sidebar > .composite.title .actions-container,
 .monaco-workbench .part.panel > .composite.title .global-actions .actions-container,
 .monaco-workbench .part.panel > .composite.title .composite-bar-container .actions-container,
-.monaco-workbench .part.editor > .content .editor-group-container > .title .title-actions .actions-container,
-.monaco-pane-view .pane > .pane-header .actions .actions-container {
+.monaco-workbench .part.editor > .content .editor-group-container > .title .title-actions .actions-container {
   flex-wrap: wrap !important;
   max-width: 100% !important;
   min-width: 0 !important;
+}
+
+.monaco-pane-view .pane > .pane-header .actions .actions-container {
+  flex-wrap: nowrap !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+/* Restricted Mode & editor banners: compact single line with chevron toggle to expand/collapse full text */
+.editor-banner {
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+  align-items: center !important;
+  padding-right: 4px !important;
+}
+
+.editor-banner .message-container {
+  flex: 1 1 0% !important;
+  min-width: 0 !important;
+}
+
+.editor-banner .message-actions-container {
+  flex: 0 1 auto !important;
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: nowrap !important;
+}
+
+.editor-banner .action-container .action-label {
+  min-width: 32px !important;
+  min-height: 26px !important;
+}
+
+.editor-banner[data-vsc-banner-expanded="true"] {
+  height: auto !important;
+  min-height: 26px !important;
+  flex-wrap: wrap !important;
+  padding: 6px 8px !important;
+  row-gap: 4px !important;
+  position: relative !important;
+  z-index: 30 !important;
+}
+
+.editor-banner[data-vsc-banner-expanded="true"] .message-container {
+  flex: 1 1 200px !important;
+  white-space: normal !important;
+  line-height: 1.35 !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+}
+
+.editor-banner[data-vsc-banner-expanded="true"] .message-actions-container {
+  flex: 1 1 100% !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+}
+
+[data-vsc-role="banner-toggle"] {
+  flex: 0 0 auto !important;
+  min-width: 32px !important;
+  min-height: 26px !important;
+  padding: 0 6px !important;
+  margin: 0 2px !important;
+  border: none !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  color: inherit !important;
+  font-size: 13px !important;
+  line-height: 1 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  cursor: pointer !important;
 }
 
 /* Horizontal scrolling for single-row editor tabs & breadcrumbs */
@@ -561,10 +695,11 @@ body,
   overflow-wrap: anywhere !important;
 }
 
-/* Keybindings Editor: 5-column table has 520px JS SplitView min width; scroll horizontally cleanly inside pane */
+/* Keybindings Editor: keep 5-column Command & Keybinding names untruncated inside horizontally scrollable container */
 .keybindings-editor > .keybindings-body > .keybindings-table-container {
   overflow-x: auto !important;
   overflow-y: hidden !important;
+  -webkit-overflow-scrolling: touch !important;
   max-width: 100% !important;
   width: 100% !important;
   box-sizing: border-box !important;
@@ -572,7 +707,7 @@ body,
 
 .keybindings-editor .monaco-table,
 .keybindings-editor .monaco-table > .monaco-split-view2 {
-  min-width: 520px !important;
+  min-width: 780px !important;
 }
 
 /* Modal editor safety fallback (when user manually switches useModal back to "some") */
@@ -645,40 +780,114 @@ body,
   }
 }
 
-/* Profiles editor narrow-mode stacking & wrapping (Task 1.1) */
-.profiles-editor,
+/* Profiles editor narrow-mode stacking & wrapping (matches upstream .monaco-scrollable-element nesting so outer height never collapses to 0px) */
+.profiles-editor {
+  display: block !important;
+  width: 100% !important;
+  height: 100% !important;
+  margin: 0 !important;
+  max-width: 100% !important;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  box-sizing: border-box !important;
+}
+
 .profiles-editor > .monaco-split-view2,
-.profiles-editor > .monaco-split-view2 > .split-view-container {
+.profiles-editor > .monaco-split-view2 > .monaco-scrollable-element,
+.profiles-editor > .monaco-split-view2 > .monaco-scrollable-element > .split-view-container {
   display: flex !important;
   flex-direction: column !important;
+  position: relative !important;
   width: 100% !important;
   height: auto !important;
+  min-height: 100% !important;
   max-width: 100% !important;
   overflow: visible !important;
 }
 
+.profiles-editor > .monaco-split-view2 > .sash-container {
+  display: none !important;
+}
+
+.profiles-editor > .monaco-split-view2 > .monaco-scrollable-element > .split-view-container > .split-view-view {
+  position: static !important;
+  left: auto !important;
+  top: auto !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  height: auto !important;
+  overflow: visible !important;
+  box-sizing: border-box !important;
+}
+
 .profiles-editor .sidebar-view,
+.profiles-editor .sidebar-container {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  height: auto !important;
+  padding: 10px 12px !important;
+  box-sizing: border-box !important;
+  overflow: visible !important;
+}
+
+.profiles-editor .sidebar-view {
+  border-bottom: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.28)) !important;
+}
+
+.profiles-editor .sidebar-view .monaco-list {
+  height: 180px !important;
+  max-height: 210px !important;
+  min-height: 96px !important;
+  width: 100% !important;
+}
+
 .profiles-editor .contents-view,
-.profiles-editor .sidebar-container,
 .profiles-editor .contents-container {
   width: 100% !important;
   max-width: 100% !important;
   min-width: 0 !important;
   height: auto !important;
+  min-height: 260px !important;
+  padding: 10px 12px 24px 12px !important;
+  box-sizing: border-box !important;
   overflow: visible !important;
 }
 
-.profiles-editor .profile-associations-table,
+.profiles-editor .contents-container .profile-tree,
+.profiles-editor .contents-container .monaco-list {
+  width: 100% !important;
+  min-height: 200px !important;
+}
+
+.profiles-editor .profile-header,
+.profiles-editor .profile-body,
+.profiles-editor .profile-contents-container,
 .profiles-editor .profile-content-tree-header,
 .profiles-editor .profile-tree-item-container,
-.profiles-editor .profile-body .profile-row-container {
-  display: flex !important;
-  flex-direction: column !important;
+.profiles-editor .profile-row-container {
   width: 100% !important;
   max-width: 100% !important;
   min-width: 0 !important;
   box-sizing: border-box !important;
+  white-space: normal !important;
   overflow-wrap: anywhere !important;
+}
+
+.profiles-editor .profile-header {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  height: auto !important;
+}
+
+.profiles-editor .profile-associations-table {
+  display: block !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  overflow-x: auto !important;
+  box-sizing: border-box !important;
 }
 
 .profiles-editor .monaco-inputbox,
@@ -761,20 +970,49 @@ body,
   }
 }
 
-/* D1/D2: Narrow screens (< 640 CSS px) use ONE pane at a time — Sidebar as 85% drawer */
-[data-vsc-role="sidebar-handle"] {
+/* Stack Split Editors vertically on viewports narrower than 700px */
+@media (max-width: 699px) {
+  .monaco-workbench .part.editor > .content .monaco-split-view2.horizontal > .monaco-scrollable-element > .split-view-container {
+    display: flex !important;
+    flex-direction: column !important;
+    width: 100% !important;
+    height: 100% !important;
+  }
+
+  .monaco-workbench .part.editor > .content .monaco-split-view2.horizontal > .monaco-scrollable-element > .split-view-container > .split-view-view {
+    position: static !important;
+    left: auto !important;
+    top: auto !important;
+    width: 100% !important;
+    flex: 1 1 0% !important;
+    min-height: 140px !important;
+    max-width: 100% !important;
+  }
+
+  .monaco-workbench .part.editor > .content .monaco-split-view2.horizontal > .sash-container {
+    display: none !important;
+  }
+}
+
+/* Mobile & Touch Sidebar Drawer (Portrait + Landscape): strict direct-child > .part.sidebar targeting avoids tearing outer workbench rows */
+[data-vsc-role="sidebar-handle"],
+[data-vsc-role="sidebar-scrim"] {
   display: none !important;
 }
 
-@media (max-width: 639px) {
+@media (max-width: 1024px), (pointer: coarse) {
+  .monaco-workbench .monaco-grid-view .monaco-split-view2.horizontal > .sash-container {
+    display: none !important;
+  }
+
   .monaco-workbench:not(.nosidebar) .part.sidebar {
     position: fixed !important;
     top: var(--vsc-drawer-top, 35px) !important;
     bottom: var(--vsc-drawer-bottom, 22px) !important;
     left: 0 !important;
-    width: min(85vw, 380px) !important;
-    max-width: min(85vw, 380px) !important;
-    min-width: min(85vw, 380px) !important;
+    width: var(--vsc-sidebar-w, min(85vw, 380px)) !important;
+    max-width: 100vw !important;
+    min-width: min(180px, 45vw) !important;
     height: auto !important;
     z-index: 60 !important;
     background: var(--vscode-sideBar-background, #171A21) !important;
@@ -783,15 +1021,14 @@ body,
     overflow: hidden !important;
   }
 
-  .monaco-workbench:not(.nosidebar) .monaco-split-view2.horizontal > .split-view-container > .split-view-view:has(> .part.sidebar),
-  .monaco-workbench:not(.nosidebar) .split-view-view:has(.part.sidebar) {
+  .monaco-workbench:not(.nosidebar) .monaco-grid-view .monaco-split-view2.horizontal > .monaco-scrollable-element > .split-view-container > .split-view-view:has(> .part.sidebar) {
     position: fixed !important;
     top: var(--vsc-drawer-top, 35px) !important;
     bottom: var(--vsc-drawer-bottom, 22px) !important;
     left: 0 !important;
-    width: min(85vw, 380px) !important;
-    max-width: min(85vw, 380px) !important;
-    min-width: min(85vw, 380px) !important;
+    width: var(--vsc-sidebar-w, min(85vw, 380px)) !important;
+    max-width: 100vw !important;
+    min-width: min(180px, 45vw) !important;
     height: auto !important;
     z-index: 60 !important;
     overflow: visible !important;
@@ -822,11 +1059,10 @@ body,
     text-overflow: clip !important;
   }
 
-  /* Keep main editor/panel column spanning 100vw under the drawer */
-  .monaco-workbench .monaco-split-view2.horizontal > .split-view-container > .split-view-view:has(.part.editor),
-  .monaco-workbench .monaco-split-view2.horizontal > .split-view-container > .split-view-view:has(.part.panel),
-  .monaco-workbench .split-view-view:has(.part.editor),
-  .monaco-workbench .split-view-view:has(.part.panel) {
+  /* Keep main editor/panel column spanning 100vw under the drawer (only direct horizontal sibling views) */
+  .monaco-workbench .monaco-grid-view .monaco-split-view2.horizontal > .monaco-scrollable-element > .split-view-container > .split-view-view:has(> .monaco-grid-branch-node):has(.part.editor),
+  .monaco-workbench .monaco-grid-view .monaco-split-view2.horizontal > .monaco-scrollable-element > .split-view-container > .split-view-view:has(> .part.editor),
+  .monaco-workbench .monaco-grid-view .monaco-split-view2.horizontal > .monaco-scrollable-element > .split-view-container > .split-view-view:has(> .part.panel) {
     left: 0 !important;
     width: 100vw !important;
     max-width: 100vw !important;
@@ -834,14 +1070,28 @@ body,
     overflow: hidden !important;
   }
 
-  [data-vsc-role="sidebar-handle"] {
+  html[data-vsc-drawer-open="true"] [data-vsc-role="sidebar-scrim"] {
+    display: block !important;
+    position: fixed !important;
+    top: var(--vsc-drawer-top, 35px) !important;
+    bottom: var(--vsc-drawer-bottom, 22px) !important;
+    left: 0 !important;
+    right: 0 !important;
+    background: transparent !important;
+    z-index: 55 !important;
+    touch-action: pan-x !important;
+  }
+
+  /* Handle only visible when drawer is open (>= 28dp hit area, snapped on right edge) */
+  html[data-vsc-drawer-open="true"] [data-vsc-role="sidebar-handle"] {
     display: flex !important;
     position: fixed !important;
     top: 50% !important;
     transform: translateY(-50%) !important;
     left: 0;
-    width: 24px !important;
-    height: 56px !important;
+    width: 30px !important;
+    min-width: 28px !important;
+    height: 72px !important;
     padding: 0 !important;
     margin: 0 !important;
     border: none !important;
@@ -855,10 +1105,10 @@ body,
 
   [data-vsc-role="sidebar-grip"] {
     display: block !important;
-    width: 4px !important;
-    height: 32px !important;
+    width: 6px !important;
+    height: 40px !important;
     border-radius: 999px !important;
-    background: var(--vscode-scrollbarSlider-hoverBackground, rgba(154, 160, 170, 0.72)) !important;
+    background: var(--vscode-scrollbarSlider-activeBackground, var(--vscode-scrollbarSlider-hoverBackground, rgba(154, 160, 170, 0.85))) !important;
   }
 
   .monaco-workbench .part.statusbar .statusbar-item > .statusbar-item-label {
@@ -867,19 +1117,69 @@ body,
   }
 }
 
-/* Touch devices: 44px+ hit areas on primary chrome action buttons, horizontal statusbar, hide desktop keyboard layout clutter (D6) */
-@media (pointer: coarse), (max-width: 639px) {
+/* Custom Right-Edge Touch Scrollbars (Portrait + Landscape) */
+.monaco-scrollable-element[data-vsc-has-touch-sb="true"] > .scrollbar.vertical {
+  opacity: 0 !important;
+  right: 0 !important;
+  left: auto !important;
+}
+
+[data-vsc-role="touch-scrollbar"] {
+  position: absolute !important;
+  top: 2px !important;
+  bottom: 2px !important;
+  right: 1px !important;
+  left: auto !important;
+  width: 24px !important;
+  z-index: 45 !important;
+  pointer-events: auto !important;
+  touch-action: none !important;
+  opacity: 0 !important;
+  transition: opacity 220ms ease !important;
+}
+
+[data-vsc-role="touch-scrollbar"][data-vsc-visible="true"],
+[data-vsc-role="touch-scrollbar"][data-vsc-active="true"] {
+  opacity: 1 !important;
+}
+
+[data-vsc-role="touch-thumb"] {
+  position: absolute !important;
+  right: 2px !important;
+  left: auto !important;
+  top: 0;
+  width: 10px !important;
+  min-height: 28px !important;
+  border-radius: 999px !important;
+  background: var(--vscode-scrollbarSlider-background, rgba(136, 146, 164, 0.52)) !important;
+  pointer-events: none !important;
+  transition: width 120ms ease, right 120ms ease, background-color 120ms ease !important;
+}
+
+[data-vsc-role="touch-scrollbar"][data-vsc-active="true"] > [data-vsc-role="touch-thumb"] {
+  width: 14px !important;
+  right: 1px !important;
+  background: var(--vscode-scrollbarSlider-activeBackground, rgba(136, 146, 164, 0.88)) !important;
+}
+
+/* Touch devices: 44px+ hit areas on primary chrome action buttons (never inflate pane-header height!), horizontal statusbar */
+@media (pointer: coarse), (max-width: 1024px) {
   .monaco-workbench .part.activitybar .action-item .action-label,
   .monaco-workbench .part.sidebar > .composite.title .action-label,
   .monaco-workbench .part.panel > .composite.title .action-label,
   .monaco-workbench .part.editor > .content .editor-group-container > .title .action-label {
-    min-width: 36px !important;
+    min-width: 40px !important;
     min-height: 36px !important;
   }
 
+  .monaco-pane-view .pane > .pane-header .actions .action-label {
+    min-width: 32px !important;
+    min-height: 24px !important;
+  }
+
   .monaco-workbench .part.titlebar .action-label {
-    min-width: 28px !important;
-    min-height: 28px !important;
+    min-width: 32px !important;
+    min-height: 30px !important;
   }
 
   .monaco-workbench .part.statusbar > .right-items {
@@ -899,6 +1199,10 @@ body,
   .monaco-workbench .part.statusbar {
     min-height: 22px !important;
     height: 22px !important;
+  }
+
+  .monaco-workbench .part.activitybar {
+    min-height: 32px !important;
   }
 }
 
