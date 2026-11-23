@@ -17,13 +17,19 @@ function resolveServerRoot() {
   if (fs.existsSync(workbenchJs)) {
     return serverDir;
   }
-  const tarPath = path.join(repoRoot, '.cache', 'server-download', `vscodium-reh-web-linux-x64-${vscTag}.tar.gz`);
-  if (fs.existsSync(tarPath)) {
-    fs.mkdirSync(serverDir, { recursive: true });
-    execFileSync('tar', ['-xzf', tarPath, '--strip-components=1', '-C', serverDir], { stdio: 'inherit' });
-    return serverDir;
+  const tarCandidates = [
+    path.join(repoRoot, '.cache', 'server-download', lock.asset_name || ''),
+    path.join(repoRoot, '.cache', 'server-download', `vscodium-reh-web-linux-x64-${vscTag}.tar.gz`),
+    path.join(repoRoot, '.cache', 'server-download', `vscodium-reh-web-linux-arm64-${vscTag}.tar.gz`)
+  ];
+  for (const tarPath of tarCandidates) {
+    if (tarPath && fs.existsSync(tarPath)) {
+      fs.mkdirSync(serverDir, { recursive: true });
+      execFileSync('tar', ['-xzf', tarPath, '--strip-components=1', '-C', serverDir], { stdio: 'inherit' });
+      return serverDir;
+    }
   }
-  throw new Error(`Missing unpacked VSCodium tree at ${serverDir} and tarball at ${tarPath}`);
+  throw new Error(`Missing unpacked VSCodium tree at ${serverDir} and tarball at ${tarCandidates[0]}`);
 }
 
 function stripCssComments(css) {

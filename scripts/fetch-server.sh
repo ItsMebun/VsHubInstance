@@ -102,7 +102,8 @@ if [[ "${NEED_TERMUX_STAGE}" == "0" ]]; then
 fi
 
 if [[ "${NEED_TERMUX_STAGE}" == "1" ]]; then
-    rm -rf "${JNILIBS_DIR}"
+    # Do not wipe tools libraries (libt_*.so)
+    find "${JNILIBS_DIR}" -maxdepth 1 -name "lib*.so" ! -name "libt_*.so" -delete 2>/dev/null || true
     mkdir -p "${JNILIBS_DIR}"
     echo "Staging Android Bionic Node.js runtime, core libraries, and ripgrep into ${JNILIBS_DIR}..."
 

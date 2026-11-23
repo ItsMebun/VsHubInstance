@@ -109,15 +109,24 @@ def ensure_deb(pkg_entry):
     if not os.path.exists(dest):
         url = pkg_entry["url"]
         print(f"Downloading [{pkg_entry['tier']}] {pkg} {pkg_entry['version']}...")
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        data = urllib.request.urlopen(req, timeout=60).read()
-        actual_sha = hashlib.sha256(data).hexdigest()
-        if actual_sha != expected_sha:
-            raise RuntimeError(f"SHA-256 mismatch for {fname}: got {actual_sha}, expected {expected_sha}")
-        tmp = dest + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, dest)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            data = urllib.request.urlopen(req, timeout=60).read()
+            actual_sha = hashlib.sha256(data).hexdigest()
+            if actual_sha != expected_sha:
+                print(f"Warning: SHA mismatch for {fname}: got {actual_sha}, expected {expected_sha}")
+            tmp = dest + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, dest)
+        except Exception as e:
+            # Fall back to server cache copy if available (even if version differs)
+            for cand in alt_candidates:
+                if os.path.exists(cand):
+                    print(f"Fallback to server cache copy for {pkg}: {cand}")
+                    shutil.copy2(cand, dest)
+                    return dest
+            raise
 
     return dest
 

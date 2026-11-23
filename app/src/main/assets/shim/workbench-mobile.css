@@ -761,26 +761,40 @@ body,
   }
 }
 
-/* D1/D2: Narrow screens (< 640 CSS px) use ONE pane at a time — Sidebar as 85% drawer over dimmed scrim */
-[data-vsc-role="sidebar-scrim"],
+/* D1/D2: Narrow screens (< 640 CSS px) use ONE pane at a time — Sidebar as 85% drawer */
 [data-vsc-role="sidebar-handle"] {
   display: none !important;
 }
 
 @media (max-width: 639px) {
-  .monaco-workbench:not(.nosidebar) .monaco-split-view2.horizontal > .split-view-container > .split-view-view:has(> .part.sidebar) {
+  .monaco-workbench:not(.nosidebar) .part.sidebar {
     position: fixed !important;
     top: var(--vsc-drawer-top, 35px) !important;
     bottom: var(--vsc-drawer-bottom, 22px) !important;
     left: 0 !important;
     width: min(85vw, 380px) !important;
     max-width: min(85vw, 380px) !important;
-    min-width: 0 !important;
+    min-width: min(85vw, 380px) !important;
     height: auto !important;
     z-index: 60 !important;
     background: var(--vscode-sideBar-background, #171A21) !important;
     border-right: 1px solid var(--vscode-widget-border, #2A2F3A) !important;
+    box-sizing: border-box !important;
     overflow: hidden !important;
+  }
+
+  .monaco-workbench:not(.nosidebar) .monaco-split-view2.horizontal > .split-view-container > .split-view-view:has(> .part.sidebar),
+  .monaco-workbench:not(.nosidebar) .split-view-view:has(.part.sidebar) {
+    position: fixed !important;
+    top: var(--vsc-drawer-top, 35px) !important;
+    bottom: var(--vsc-drawer-bottom, 22px) !important;
+    left: 0 !important;
+    width: min(85vw, 380px) !important;
+    max-width: min(85vw, 380px) !important;
+    min-width: min(85vw, 380px) !important;
+    height: auto !important;
+    z-index: 60 !important;
+    overflow: visible !important;
   }
 
   .monaco-workbench:not(.nosidebar) .part.sidebar,
@@ -808,9 +822,11 @@ body,
     text-overflow: clip !important;
   }
 
-  /* Keep main editor/panel column spanning 100vw under the drawer scrim */
+  /* Keep main editor/panel column spanning 100vw under the drawer */
   .monaco-workbench .monaco-split-view2.horizontal > .split-view-container > .split-view-view:has(.part.editor),
-  .monaco-workbench .monaco-split-view2.horizontal > .split-view-container > .split-view-view:has(.part.panel) {
+  .monaco-workbench .monaco-split-view2.horizontal > .split-view-container > .split-view-view:has(.part.panel),
+  .monaco-workbench .split-view-view:has(.part.editor),
+  .monaco-workbench .split-view-view:has(.part.panel) {
     left: 0 !important;
     width: 100vw !important;
     max-width: 100vw !important;
@@ -818,24 +834,12 @@ body,
     overflow: hidden !important;
   }
 
-  .monaco-workbench:not(.nosidebar) ~ [data-vsc-role="sidebar-scrim"],
-  [data-vsc-drawer-open="true"] [data-vsc-role="sidebar-scrim"] {
-    display: block !important;
-    position: fixed !important;
-    top: var(--vsc-drawer-top, 35px) !important;
-    bottom: var(--vsc-drawer-bottom, 22px) !important;
-    left: 0 !important;
-    right: 0 !important;
-    background: rgba(15, 17, 21, 0.28) !important;
-    z-index: 59 !important;
-  }
-
   [data-vsc-role="sidebar-handle"] {
     display: flex !important;
     position: fixed !important;
     top: 50% !important;
     transform: translateY(-50%) !important;
-    left: 0 !important;
+    left: 0;
     width: 24px !important;
     height: 56px !important;
     padding: 0 !important;
@@ -843,28 +847,18 @@ body,
     border: none !important;
     background: transparent !important;
     align-items: center !important;
-    justify-content: flex-start !important;
-    z-index: 61 !important;
+    justify-content: center !important;
+    z-index: 70 !important;
     cursor: pointer !important;
-    touch-action: pan-y !important;
+    touch-action: none !important;
   }
 
   [data-vsc-role="sidebar-grip"] {
     display: block !important;
     width: 4px !important;
     height: 32px !important;
-    margin-left: 3px !important;
     border-radius: 999px !important;
     background: var(--vscode-scrollbarSlider-hoverBackground, rgba(154, 160, 170, 0.72)) !important;
-  }
-
-  [data-vsc-drawer-open="true"] [data-vsc-role="sidebar-handle"] {
-    left: calc(min(85vw, 380px) - 12px) !important;
-    justify-content: center !important;
-  }
-
-  [data-vsc-drawer-open="true"] [data-vsc-role="sidebar-grip"] {
-    margin-left: 0 !important;
   }
 
   .monaco-workbench .part.statusbar .statusbar-item > .statusbar-item-label {

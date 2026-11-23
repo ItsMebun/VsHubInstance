@@ -87,19 +87,57 @@
     scheduleSync(450);
   }
 
+  var sidebarObserver = null;
+  function observeSidebar() {
+    if (typeof ResizeObserver === 'undefined') return;
+    var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
+    if (sidebar && !sidebarObserver) {
+      sidebarObserver = new ResizeObserver(function() {
+        updateHandlePosition();
+      });
+      sidebarObserver.observe(sidebar);
+    }
+  }
+
+  function updateHandlePosition(overrideRight) {
+    var handle = document.querySelector('[data-vsc-role="sidebar-handle"]');
+    if (!handle) return;
+    if (window.innerWidth >= 640) {
+      handle.style.display = 'none';
+      return;
+    }
+    handle.style.display = 'flex';
+
+    if (typeof overrideRight === 'number') {
+      handle.style.left = Math.max(0, Math.round(overrideRight - 12)) + 'px';
+      return;
+    }
+
+    var wb = document.querySelector('.monaco-workbench');
+    var isClosed = !wb || wb.classList.contains('nosidebar');
+    if (isClosed) {
+      handle.style.left = '0px';
+      return;
+    }
+
+    var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
+    if (sidebar) {
+      var sRect = sidebar.getBoundingClientRect();
+      if (sRect.width > 20 && sRect.right > 0) {
+        handle.style.left = Math.max(0, Math.round(sRect.right - 12)) + 'px';
+      } else {
+        handle.style.left = '0px';
+      }
+    } else {
+      handle.style.left = '0px';
+    }
+  }
+
   function ensureDrawerChrome() {
     if (!document.body) return;
-    var scrim = document.querySelector('[data-vsc-role="sidebar-scrim"]');
-    if (!scrim) {
-      scrim = document.createElement('div');
-      scrim.setAttribute('data-vsc-role', 'sidebar-scrim');
-      scrim.setAttribute('aria-hidden', 'true');
-      scrim.addEventListener('click', function(e) {
-        e.preventDefault();
-        e.stopPropagation();
-        closeSidebarDrawer();
-      });
-      document.body.appendChild(scrim);
+    var staleScrim = document.querySelector('[data-vsc-role="sidebar-scrim"]');
+    if (staleScrim) {
+      try { staleScrim.remove(); } catch (_) {}
     }
 
     var handle = document.querySelector('[data-vsc-role="sidebar-handle"]');
@@ -112,13 +150,9 @@
       grip.setAttribute('data-vsc-role', 'sidebar-grip');
       grip.setAttribute('aria-hidden', 'true');
       handle.appendChild(grip);
-      handle.addEventListener('click', function(e) {
-        e.preventDefault();
-        e.stopPropagation();
-        toggleSidebarVisibility();
-      });
       document.body.appendChild(handle);
     }
+    observeSidebar();
   }
 
   function ensureEmptyEditorTouchActions() {
@@ -163,7 +197,7 @@
     var root = document.documentElement;
     var wb = document.querySelector('.monaco-workbench');
     var narrow = window.innerWidth < 640;
-    var sidebarVisible = !!(wb && !wb.classList.contains('nosidebar'));
+    var sidebarVisible = !wb || !wb.classList.contains('nosidebar');
     var drawerOpen = narrow && sidebarVisible;
 
     if (root) {
@@ -176,20 +210,7 @@
       root.style.setProperty('--vsc-drawer-bottom', bottomPx + 'px');
     }
 
-    var handle = document.querySelector('[data-vsc-role="sidebar-handle"]');
-    var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
-    if (handle) {
-      if (drawerOpen && sidebar) {
-        var sRect = sidebar.getBoundingClientRect();
-        if (sRect.width > 40) {
-          handle.style.left = Math.max(0, Math.round(sRect.right - 12)) + 'px';
-        } else {
-          handle.style.left = '';
-        }
-      } else {
-        handle.style.left = '';
-      }
-    }
+    updateHandlePosition();
 
     if (lastReportedDrawerOpen !== drawerOpen) {
       lastReportedDrawerOpen = drawerOpen;
@@ -256,11 +277,11 @@
 
   // Event-driven touch gestures:
   // 1) Statusbar right-items horizontal pan
-  // 2) Left-edge swipe right to open sidebar drawer, swipe left on open drawer/scrim to close
+  // 2) Left-edge swipe right to open sidebar drawer, drag handle to slide/snap, tap handle to toggle
   var activeStrip = null;
   var stripStartX = 0;
   var stripStartLeft = 0;
-  var swipeTrack = null;
+  var dragSession = null;
 
   window.addEventListener('touchstart', function(e) {
     if (!e.touches || e.touches.length !== 1) return;
@@ -277,24 +298,42 @@
 
     if (window.innerWidth < 640) {
       var wb = document.querySelector('.monaco-workbench');
-      var closed = !wb || wb.classList.contains('nosidebar');
-      if (closed && t.clientX <= 28) {
-        swipeTrack = { mode: 'open', startX: t.clientX, startY: t.clientY, triggered: false };
-      } else if (!closed && target && target.closest &&
-        (target.closest('.part.sidebar') || target.closest('[data-vsc-role="sidebar-scrim"]') || target.closest('[data-vsc-role="sidebar-handle"]'))) {
-        swipeTrack = { mode: 'close', startX: t.clientX, startY: t.clientY, triggered: false };
+      var isClosed = !wb || wb.classList.contains('nosidebar');
+      var drawerWidth = Math.min(window.innerWidth * 0.85, 380);
+
+      var handleEl = target && target.closest ? target.closest('[data-vsc-role="sidebar-handle"]') : null;
+      if (handleEl) {
+        dragSession = {
+          type: 'handle',
+          startX: t.clientX,
+          startY: t.clientY,
+          startTime: Date.now(),
+          isClosed: isClosed,
+          drawerWidth: drawerWidth,
+          dragging: false
+        };
+      } else if (isClosed && t.clientX <= 24) {
+        dragSession = {
+          type: 'edge',
+          startX: t.clientX,
+          startY: t.clientY,
+          startTime: Date.now(),
+          isClosed: true,
+          drawerWidth: drawerWidth,
+          dragging: false
+        };
       } else {
-        swipeTrack = null;
+        dragSession = null;
       }
     } else {
-      swipeTrack = null;
+      dragSession = null;
     }
   }, { capture: true, passive: true });
 
   window.addEventListener('touchmove', function(e) {
     if (!e.touches || e.touches.length !== 1) {
       activeStrip = null;
-      swipeTrack = null;
+      dragSession = null;
       return;
     }
     var t = e.touches[0];
@@ -304,22 +343,105 @@
         activeStrip.scrollLeft = Math.max(-overflow, Math.min(overflow, stripStartLeft - (t.clientX - stripStartX)));
       }
     }
-    if (swipeTrack && !swipeTrack.triggered) {
-      var dx = t.clientX - swipeTrack.startX;
-      var dy = t.clientY - swipeTrack.startY;
-      if (swipeTrack.mode === 'open' && dx > 48 && Math.abs(dx) > Math.abs(dy) * 1.3) {
-        swipeTrack.triggered = true;
-        openSidebarDrawer();
-      } else if (swipeTrack.mode === 'close' && dx < -48 && Math.abs(dx) > Math.abs(dy) * 1.3) {
-        swipeTrack.triggered = true;
-        closeSidebarDrawer();
+    if (dragSession) {
+      var dx = t.clientX - dragSession.startX;
+      var dy = t.clientY - dragSession.startY;
+      if (!dragSession.dragging) {
+        if (Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy)) {
+          dragSession.dragging = true;
+          if (dragSession.isClosed) {
+            openSidebarDrawer();
+          }
+        }
+      }
+      if (dragSession.dragging) {
+        var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
+        if (sidebar) {
+          sidebar.style.transition = 'none';
+          if (dragSession.isClosed) {
+            var offset = Math.max(0, Math.min(dragSession.drawerWidth, dx));
+            var curX = -dragSession.drawerWidth + offset;
+            sidebar.style.transform = 'translate3d(' + curX + 'px, 0, 0)';
+            updateHandlePosition(offset);
+          } else {
+            var curX = Math.min(0, Math.max(-dragSession.drawerWidth, dx));
+            sidebar.style.transform = 'translate3d(' + curX + 'px, 0, 0)';
+            updateHandlePosition(dragSession.drawerWidth + curX);
+          }
+        }
       }
     }
   }, { capture: true, passive: true });
 
-  var endTouch = function() {
+  var endTouch = function(e) {
     activeStrip = null;
-    swipeTrack = null;
+    if (dragSession) {
+      var s = dragSession;
+      dragSession = null;
+      if (!s.dragging) {
+        if (s.type === 'handle') {
+          toggleSidebarVisibility();
+        }
+      } else {
+        var endX = (e && e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0].clientX : s.startX;
+        var dx = endX - s.startX;
+        var dt = Math.max(1, Date.now() - s.startTime);
+        var vx = dx / dt;
+        var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
+
+        if (s.isClosed) {
+          if (dx > s.drawerWidth * 0.35 || vx > 0.3) {
+            if (sidebar) {
+              sidebar.style.transition = 'transform 160ms cubic-bezier(0, 0, 0.2, 1)';
+              sidebar.style.transform = 'translate3d(0, 0, 0)';
+              setTimeout(function() {
+                sidebar.style.transition = '';
+                sidebar.style.transform = '';
+                updateHandlePosition();
+              }, 170);
+            }
+          } else {
+            if (sidebar) {
+              sidebar.style.transition = 'transform 160ms cubic-bezier(0, 0, 0.2, 1)';
+              sidebar.style.transform = 'translate3d(-100%, 0, 0)';
+              setTimeout(function() {
+                sidebar.style.transition = '';
+                sidebar.style.transform = '';
+                closeSidebarDrawer();
+                updateHandlePosition();
+              }, 170);
+            } else {
+              closeSidebarDrawer();
+            }
+          }
+        } else {
+          if (dx < -s.drawerWidth * 0.35 || vx < -0.3) {
+            if (sidebar) {
+              sidebar.style.transition = 'transform 160ms cubic-bezier(0, 0, 0.2, 1)';
+              sidebar.style.transform = 'translate3d(-100%, 0, 0)';
+              setTimeout(function() {
+                sidebar.style.transition = '';
+                sidebar.style.transform = '';
+                closeSidebarDrawer();
+                updateHandlePosition();
+              }, 170);
+            } else {
+              closeSidebarDrawer();
+            }
+          } else {
+            if (sidebar) {
+              sidebar.style.transition = 'transform 160ms cubic-bezier(0, 0, 0.2, 1)';
+              sidebar.style.transform = 'translate3d(0, 0, 0)';
+              setTimeout(function() {
+                sidebar.style.transition = '';
+                sidebar.style.transform = '';
+                updateHandlePosition();
+              }, 170);
+            }
+          }
+        }
+      }
+    }
     scheduleSync(120);
   };
   window.addEventListener('touchend', endTouch, { capture: true, passive: true });
