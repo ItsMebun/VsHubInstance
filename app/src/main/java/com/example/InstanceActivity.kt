@@ -810,7 +810,8 @@ class InstanceActivity : ComponentActivity(),
 
     private fun installPortDocumentScripts(wv: WebView, port: Int) {
         if (bridgesInstalledForPort == port || port <= 0) return
-        WebViewConfigurator.installResponsiveDocumentStartScript(wv, port, sessionBridgeToken)
+        val id = if (::instanceRecord.isInitialized) instanceRecord.id else ""
+        WebViewConfigurator.installResponsiveDocumentStartScript(wv, port, sessionBridgeToken, id)
         WebViewConfigurator.installClipboardPolyfill(wv, port, sessionBridgeToken)
         WebViewConfigurator.installThemeAndPreconnectScript(wv, port, sessionBridgeToken)
         keyInjector.installDocumentStartScript(wv, port)
@@ -893,7 +894,8 @@ class InstanceActivity : ComponentActivity(),
         if (WebViewCrashGuard.isLoopbackUriString(url)) {
             webView?.let { wv ->
                 wv.clearHistory()
-                WebViewConfigurator.ensureMobileAssetsInjected(wv, sessionBridgeToken)
+                val id = if (::instanceRecord.isInitialized) instanceRecord.id else ""
+                WebViewConfigurator.ensureMobileAssetsInjected(wv, sessionBridgeToken, id)
                 wv.postDelayed({ WebViewConfigurator.logMobileUiProbe(wv) }, 750L)
             }
         }

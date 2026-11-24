@@ -1192,5 +1192,46 @@ class VSCodiumImprovementsTest {
         // Debug flag exposed from FLAG_DEBUGGABLE
         assertTrue(script.contains("__vscodiumDebugInput"))
     }
+
+    @Test
+    fun testPhase2SidebarRailWidthsPersistenceAndEdgeTab() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        val scriptInstA = WebViewConfigurator.buildResponsiveDocumentStartScript(
+            context = context,
+            bridgeToken = "tok-a",
+            instanceId = "inst-alpha-123"
+        )
+        assertTrue("Instance ID must be injected for per-instance persistence", scriptInstA.contains("window.__vscodiumInstanceId"))
+        assertTrue(scriptInstA.contains("inst-alpha-123"))
+
+        val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+        val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+
+        // E1/E3/E4: Full-height rail, grip, closed edge tab, active/pressed/dragging token states
+        assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-rail"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-grip"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-edge-tab"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-rail-state="pressed"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-rail-state="dragging"]"""))
+        assertFalse(mobileCss.contains("height: 72px !important;"))
+
+        // E1: Extension descriptions must wrap cleanly instead of nowrap truncation
+        assertFalse(
+            "Single-line extension description truncation must be removed",
+            mobileCss.contains(".extension-list-item .description {\n  white-space: nowrap !important;")
+        )
+        assertTrue(mobileCss.contains(".part.sidebar .extension-list-item > .details > .description"))
+        assertTrue(mobileCss.contains("-webkit-line-clamp: 2"))
+
+        // JS sizing math, versioned per-instance storage key (no legacy 100% toggle), double-tap close
+        assertTrue(mobileJs.contains("vscodium_sidebar_v2_"))
+        assertTrue(mobileJs.contains("getInstanceStorageScope"))
+        assertTrue(mobileJs.contains("getHalfSidebarWidthPx"))
+        assertTrue(mobileJs.contains("getWideSidebarWidthPx"))
+        assertTrue(mobileJs.contains("rail-double-tap"))
+        assertTrue(mobileJs.contains("edge-tab-tap"))
+        assertFalse("Old 60/100 single-tap fullscreen toggle must be removed", mobileJs.contains("SIDEBAR_PCT_KEY_PREFIX"))
+    }
 }
 

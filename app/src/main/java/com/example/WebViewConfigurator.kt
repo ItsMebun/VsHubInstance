@@ -565,10 +565,15 @@ object WebViewConfigurator {
         }
     }
 
-    fun installResponsiveDocumentStartScript(webView: WebView, port: Int = 0, bridgeToken: String = "") {
+    fun installResponsiveDocumentStartScript(
+        webView: WebView,
+        port: Int = 0,
+        bridgeToken: String = "",
+        instanceId: String = ""
+    ) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
 
-        val script = buildResponsiveDocumentStartScript(webView.context, bridgeToken)
+        val script = buildResponsiveDocumentStartScript(webView.context, bridgeToken, instanceId)
         val allowedOrigins = responsiveAllowedOriginsForPort(port)
         try {
             WebViewCompat.addDocumentStartJavaScript(webView, script, allowedOrigins)
@@ -581,8 +586,12 @@ object WebViewConfigurator {
      * Fallback injection on page finish if neither server-side HTML injection nor
      * document-start script ran (for example older WebView versions).
      */
-    fun ensureMobileAssetsInjected(webView: WebView, bridgeToken: String = "") {
-        val script = buildResponsiveDocumentStartScript(webView.context, bridgeToken)
+    fun ensureMobileAssetsInjected(
+        webView: WebView,
+        bridgeToken: String = "",
+        instanceId: String = ""
+    ) {
+        val script = buildResponsiveDocumentStartScript(webView.context, bridgeToken, instanceId)
         webView.evaluateJavascript(script, null)
     }
 
@@ -671,7 +680,8 @@ object WebViewConfigurator {
 
     internal fun buildResponsiveDocumentStartScript(
         context: android.content.Context? = null,
-        bridgeToken: String = ""
+        bridgeToken: String = "",
+        instanceId: String = ""
     ): String {
         // Single-source assets shared with scripts/playwright-harness
         val mobileCss = loadShimAsset(context, "shim/workbench-mobile.css")
@@ -680,6 +690,7 @@ object WebViewConfigurator {
         val quotedCss = JSONObject.quote(mobileCss)
         val quotedHash = JSONObject.quote(assetHash)
         val quotedToken = JSONObject.quote(bridgeToken)
+        val quotedInstanceId = JSONObject.quote(instanceId)
         val isDebuggable = context != null && (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         return """
             (function() {
@@ -688,6 +699,7 @@ object WebViewConfigurator {
                 window.__vscodiumDebugInput = $isDebuggable;
                 window.__vscodiumMobileUiHash = $quotedHash;
                 if ($quotedToken) { window.__vscodiumDrawerToken = $quotedToken; }
+                if ($quotedInstanceId) { window.__vscodiumInstanceId = $quotedInstanceId; }
                 if (window.__vscodiumLayoutCssInstalled && document.getElementById('vscodium-mobile-css')) return;
                 window.__vscodiumLayoutCssInstalled = true;
 
