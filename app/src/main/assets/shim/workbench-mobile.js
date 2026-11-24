@@ -593,7 +593,7 @@
   }
 
   function ensureBannerToggle() {
-    var banners = document.querySelectorAll('.editor-banner');
+    var banners = document.querySelectorAll('.part.banner, .editor-banner');
     for (var i = 0; i < banners.length; i++) {
       var banner = banners[i];
       if (banner.querySelector('[data-vsc-role="banner-toggle"]')) continue;
@@ -612,11 +612,18 @@
           b.setAttribute('data-vsc-banner-expanded', next ? 'true' : 'false');
           btn.setAttribute('aria-expanded', next ? 'true' : 'false');
           btn.textContent = next ? '\u25B4' : '\u25BE';
+          try {
+            if (typeof window.__vscodiumForceLayout === 'function') {
+              window.__vscodiumForceLayout();
+            } else {
+              window.dispatchEvent(new Event('resize'));
+            }
+          } catch (_) {}
         });
       })(banner, toggle);
-      var actionsBar = banner.querySelector('.monaco-action-bar');
-      if (actionsBar && actionsBar.parentNode === banner) {
-        banner.insertBefore(toggle, actionsBar);
+      var anchor = banner.querySelector('.action-container') || banner.querySelector('.monaco-action-bar');
+      if (anchor && anchor.parentNode === banner) {
+        banner.insertBefore(toggle, anchor);
       } else {
         banner.appendChild(toggle);
       }

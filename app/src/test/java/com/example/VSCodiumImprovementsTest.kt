@@ -1264,5 +1264,32 @@ class VSCodiumImprovementsTest {
         assertTrue(mobileJs.contains(".xterm-helper-textarea"))
         assertTrue(mobileJs.contains("terminal-focus"))
     }
+
+    @Test
+    fun testPhase4MainScreenBannerTitlebarAndEditorContainment() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+        val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+
+        // E9: Banner support for top-level workbench banner (.part.banner) and expand/collapse styling
+        assertTrue(mobileCss.contains(".part.banner"))
+        assertTrue(mobileCss.contains(".part.banner[data-vsc-banner-expanded=\"true\"]"))
+        assertTrue(mobileCss.contains(".part.banner .message-container"))
+        assertTrue(mobileCss.contains(".part.banner .message-actions-container"))
+        assertTrue(mobileJs.contains(".part.banner, .editor-banner"))
+        assertTrue(mobileJs.contains(".action-container"))
+
+        // E9: Titlebar window title single-line ellipsis & command-center containment
+        assertTrue(mobileCss.contains(".monaco-workbench .part.titlebar > .titlebar-container > .titlebar-center > .window-title"))
+        assertTrue(mobileCss.contains("text-overflow: ellipsis !important;"))
+        assertTrue(mobileCss.contains(".monaco-workbench .part.titlebar .command-center"))
+        assertTrue(mobileCss.contains(".monaco-workbench .part.titlebar .command-center .action-item.command-center-center"))
+
+        // E9: Editor part and watermark containment
+        assertTrue(mobileCss.contains(".monaco-workbench .part.editor,"))
+        assertTrue(mobileCss.contains(".monaco-workbench .part.editor > .content,"))
+        assertTrue(mobileCss.contains(".editor-group-watermark > .watermark-container"))
+        assertTrue(mobileCss.contains("padding: 16px 12px 28px 12px !important;"))
+    }
 }
 

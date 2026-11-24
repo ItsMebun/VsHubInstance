@@ -21,6 +21,8 @@ body,
 
 /* Core flex/grid shrink safety so narrow splits never push containers past 100vw */
 .monaco-workbench .part,
+.monaco-workbench .part.editor,
+.monaco-workbench .part.editor > .content,
 .monaco-pane-view .pane,
 .monaco-pane-view .pane > .pane-header,
 .monaco-pane-view .pane > .pane-body,
@@ -49,7 +51,7 @@ body,
 }
 
 .monaco-workbench .part.titlebar > .titlebar-container.has-center > .titlebar-left {
-  flex: 0 1 auto !important;
+  flex: 0 0 auto !important;
   width: auto !important;
   min-width: 0 !important;
 }
@@ -75,6 +77,22 @@ body,
   margin-left: 0 !important;
   margin-right: 0 !important;
   max-width: 100% !important;
+  min-width: 0 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+
+.monaco-workbench .part.titlebar .command-center {
+  max-width: 100% !important;
+  min-width: 0 !important;
+  overflow: hidden !important;
+}
+
+.monaco-workbench .part.titlebar .command-center .action-item.command-center-center {
+  max-width: 100% !important;
+  min-width: 0 !important;
+  width: auto !important;
 }
 
 /* View headers stay flexible for actions; pane section headers stay synced to SplitView collapsed row height so labels (A_PSPFILE, OUTLINE, TIMELINE, INSTALLED, POPULAR) never clip */
@@ -199,6 +217,7 @@ body,
 }
 
 /* Restricted Mode & editor banners: compact single line with chevron toggle to expand/collapse full text */
+.part.banner,
 .editor-banner {
   max-width: 100% !important;
   box-sizing: border-box !important;
@@ -206,11 +225,13 @@ body,
   padding-right: 4px !important;
 }
 
+.part.banner .message-container,
 .editor-banner .message-container {
   flex: 1 1 0% !important;
   min-width: 0 !important;
 }
 
+.part.banner .message-actions-container,
 .editor-banner .message-actions-container {
   flex: 0 1 auto !important;
   display: flex !important;
@@ -218,11 +239,13 @@ body,
   flex-wrap: nowrap !important;
 }
 
+.part.banner .action-container .action-label,
 .editor-banner .action-container .action-label {
   min-width: 32px !important;
   min-height: 26px !important;
 }
 
+.part.banner[data-vsc-banner-expanded="true"],
 .editor-banner[data-vsc-banner-expanded="true"] {
   height: auto !important;
   min-height: 26px !important;
@@ -233,6 +256,7 @@ body,
   z-index: 30 !important;
 }
 
+.part.banner[data-vsc-banner-expanded="true"] .message-container,
 .editor-banner[data-vsc-banner-expanded="true"] .message-container {
   flex: 1 1 200px !important;
   white-space: normal !important;
@@ -241,6 +265,7 @@ body,
   text-overflow: clip !important;
 }
 
+.part.banner[data-vsc-banner-expanded="true"] .message-actions-container,
 .editor-banner[data-vsc-banner-expanded="true"] .message-actions-container {
   flex: 1 1 100% !important;
   flex-wrap: wrap !important;
@@ -876,6 +901,17 @@ body,
   box-sizing: border-box !important;
   overflow-x: hidden !important;
   overflow-y: auto !important;
+  padding-bottom: 24px !important;
+}
+
+.editor-group-watermark > .watermark-container {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: center !important;
+  box-sizing: border-box !important;
+  min-height: 100% !important;
+  padding: 16px 12px 28px 12px !important;
 }
 
 @media (max-height: 520px) {

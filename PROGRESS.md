@@ -108,5 +108,17 @@ Workspace note: No `.git` repository is initialized in `/app/applet` (GitHub pus
 - **Verification**: `node --check app/src/main/assets/shim/workbench-mobile.js` (PASS), `node scripts/playwright-harness/verify-single-source.mjs` (`SINGLE_SOURCE_SYNC_OK`), `VSCODIUM_SERVER_DIR=/tmp/vsc_ref node scripts/verify-ci-guards.mjs` (`CI_GUARDS_PASS`: 33 settings, 198 CSS classes), Node headless DOM behavioral test (`PHASE3_JS_BEHAVIOR_PASS`), `compile_applet` (BUILD SUCCESSFUL), `gradle :app:testDebugUnitTest --tests com.example.VSCodiumImprovementsTest.testPhase3TerminalHeadersSeparatorMenusAndTouchScroll` (BUILD SUCCESSFUL, exit 0).
 - **Device Runtime `UNVERIFIED`**: Physical phone verification of terminal `...` outside-tap dismissal, absence of dark-grey square separator, suppression of duplicate terminal header, xterm custom touch scrollbar thumb drag, and tap-to-focus on soft keyboard.
 
-
-
+## Device Feedback Redesign — Phase 4: Main Screen Layout & Banner (E9) (`DONE` — JVM/Node verified; device runtime `UNVERIFIED`)
+- **E9 Top-Level Restricted Mode Banner Truncation (`workbench-mobile.css`, `workbench-mobile.js`)**:
+  - Broadened banner rules and DOM injection from `.editor-banner` to `.part.banner, .editor-banner`.
+  - Added chevron toggle button `[data-vsc-role="banner-toggle"]` inside `.part.banner` anchored before `.action-container` (or `.monaco-action-bar`).
+  - Supports `.part.banner[data-vsc-banner-expanded="true"]` wrapping message text and actions (`Manage`, `Learn More`, `X`) with full visibility, and dispatches forced layout recomputation on expand/collapse.
+- **E9 Titlebar Window Title Ellipsis & Action Protection (`workbench-mobile.css`)**:
+  - Added single-line ellipsis truncation (`min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;`) to `.monaco-workbench .part.titlebar > .titlebar-container > .titlebar-center > .window-title`.
+  - Contained `.monaco-workbench .part.titlebar .command-center` and `.action-item.command-center-center`.
+  - Pinned `.titlebar-left` (`flex: 0 0 auto`) and `.titlebar-right` (`flex: 0 0 auto; min-width: max-content`) so hamburger, accounts, and settings icons are never squished or pushed offscreen.
+- **E9 Editor Group Shrink Safety & Empty Watermark Polish (`workbench-mobile.css`)**:
+  - Constrained `.monaco-workbench .part.editor` and `.monaco-workbench .part.editor > .content` in core flex/grid shrink safety (`min-width: 0; max-width: 100%`).
+  - Added `padding-bottom: 24px` to `.editor-group-watermark` and `padding: 16px 12px 28px 12px` + flexible vertical centering to `.editor-group-watermark > .watermark-container` to guarantee the "Command Palette" button is never cut off when panels or terminals are open below.
+- **Verification**: `node --check app/src/main/assets/shim/workbench-mobile.js` (PASS), `node scripts/playwright-harness/verify-single-source.mjs` (`SINGLE_SOURCE_SYNC_OK`), `VSCODIUM_SERVER_DIR=/tmp/vsc_ref node scripts/verify-ci-guards.mjs` (`CI_GUARDS_PASS`: 33 settings, 200 CSS classes), Node headless DOM behavioral test (`PHASE4_BEHAVIORAL_TEST_PASS`), `compile_applet` (BUILD SUCCESSFUL), `gradle :app:testDebugUnitTest --tests com.example.VSCodiumImprovementsTest.testPhase4MainScreenBannerTitlebarAndEditorContainment` (BUILD SUCCESSFUL, exit 0).
+- **Device Runtime `UNVERIFIED`**: Physical device verification of Restricted Mode banner chevron expand/collapse, titlebar window title ellipsis, and watermark touch action button visibility when panel is open.
