@@ -87,10 +87,28 @@ body,
   max-width: 100% !important;
   min-width: 0 !important;
   box-sizing: border-box !important;
+}
+
+.monaco-workbench .part.sidebar > .composite.title {
   overflow: hidden !important;
 }
 
-.monaco-pane-view .pane > .pane-header {
+.monaco-workbench .part.panel > .composite.title {
+  overflow: visible !important;
+  padding-left: 6px !important;
+  padding-right: 6px !important;
+}
+
+.monaco-workbench .part.panel > .composite.title > .composite-bar-container {
+  flex: 1 1 auto !important;
+}
+
+.monaco-workbench .part.panel > .composite.title > .global-actions {
+  margin-left: auto !important;
+  flex: 0 0 auto !important;
+}
+
+.monaco-pane-view .pane > .pane-header:not(.hidden) {
   height: calc(var(--vscode-workbench-sidebar-font-size, 15px) * 1.692308) !important;
   min-height: 24px !important;
   line-height: 1.25 !important;
@@ -104,6 +122,10 @@ body,
   min-width: 0 !important;
   box-sizing: border-box !important;
   overflow: hidden !important;
+}
+
+.monaco-pane-view .pane > .pane-header.hidden {
+  display: none !important;
 }
 
 .monaco-pane-view .pane > .pane-header > h3.title,
@@ -1024,6 +1046,20 @@ body,
   max-width: 100% !important;
 }
 
+.xterm[data-vsc-has-touch-sb="true"] .xterm-scrollable-element > .xterm-scrollbar {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-wrapper:not(.fixed-dims) .xterm[data-vsc-has-touch-sb="true"] .xterm-viewport {
+  right: 0 !important;
+}
+
+.xterm[data-vsc-has-touch-sb="true"] > [data-vsc-role="touch-scrollbar"] {
+  z-index: 34 !important;
+  right: 1px !important;
+}
+
 /* Narrow / Portrait viewports: hide Settings split ToC & keep touch targets >= 44px on primary controls */
 @media (max-width: 720px), (orientation: portrait) {
   .settings-editor > .settings-body .split-view-view:has(> .settings-toc-container),
@@ -1364,22 +1400,30 @@ body,
   background: var(--vscode-scrollbarSlider-activeBackground, rgba(136, 146, 164, 0.88)) !important;
 }
 
-/* Touch devices: 44px+ hit areas on primary chrome action buttons (never inflate pane-header height!), horizontal statusbar */
+/* Touch devices: 44px+ hit areas on primary chrome action buttons (exclude .separator hairlines and never inflate pane-header height!), horizontal statusbar */
 @media (pointer: coarse), (max-width: 1024px) {
-  .monaco-workbench .part.activitybar .action-item .action-label,
-  .monaco-workbench .part.sidebar > .composite.title .action-label,
-  .monaco-workbench .part.panel > .composite.title .action-label,
-  .monaco-workbench .part.editor > .content .editor-group-container > .title .action-label {
+  .monaco-workbench .part.activitybar .action-item .action-label:not(.separator),
+  .monaco-workbench .part.sidebar > .composite.title .action-label:not(.separator),
+  .monaco-workbench .part.panel > .composite.title .action-label:not(.separator),
+  .monaco-workbench .part.editor > .content .editor-group-container > .title .action-label:not(.separator) {
     min-width: 40px !important;
     min-height: 36px !important;
   }
 
-  .monaco-pane-view .pane > .pane-header .actions .action-label {
+  .monaco-workbench .monaco-action-bar .action-item .action-label.separator {
+    width: 1px !important;
+    min-width: 1px !important;
+    max-width: 1px !important;
+    padding-left: 0 !important;
+    padding-right: 0 !important;
+  }
+
+  .monaco-pane-view .pane > .pane-header .actions .action-label:not(.separator) {
     min-width: 32px !important;
     min-height: 24px !important;
   }
 
-  .monaco-workbench .part.titlebar .action-label {
+  .monaco-workbench .part.titlebar .action-label:not(.separator) {
     min-width: 32px !important;
     min-height: 30px !important;
   }

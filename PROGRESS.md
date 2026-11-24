@@ -90,4 +90,23 @@ Workspace note: No `.git` repository is initialized in `/app/applet` (GitHub pus
 - **Verification**: `node --check workbench-mobile.js` (PASS), `node scripts/playwright-harness/verify-single-source.mjs` (`SINGLE_SOURCE_SYNC_OK`), `VSCODIUM_SERVER_DIR=/tmp/vsc_ref node scripts/verify-ci-guards.mjs` (`CI_GUARDS_PASS`: 33 settings, 190 CSS classes), Node headless DOM behavioral test across `360x800`/`390x844`/`412x915`/`844x390`/`915x412` (`PHASE2_JS_BEHAVIOR_PASS`), `gradle --no-daemon testDebugUnitTest` (`BUILD SUCCESSFUL`, 59/59 unit/Robolectric tests passing including `testPhase2SidebarRailWidthsPersistenceAndEdgeTab`).
 - **Device Runtime `UNVERIFIED`**: Real phone rendering of full-height vertical rail + left-edge reopen tab in portrait & landscape, Explorer/Extensions narrow-width text readability, soft IME + split-screen + display cutout behavior, and real Playwright Chromium snapshots (Playwright Chromium not installed locally).
 
+## Device Feedback Redesign — Phase 3: Terminal (E5, E6, E7) (`DONE` — JVM/Node verified; device runtime `UNVERIFIED`)
+- **E5 Dropdown / Context-View Outside-Tap Dismissal & Fallthrough Root Cause (`workbench-mobile.css`, `workbench-mobile.js`)**:
+  - `findOpenContextViews()` previously matched hidden containers (such as closed `monaco-select-box-dropdown-container`), keeping an invisible full-screen overlay active. Added `isElementVisiblyShown()` and `findVisiblePopupInView()` filtering.
+  - Allowed `.part.panel > .composite.title` to have `overflow: visible !important` so dropdowns inside panel title (such as `SwitchTerminal` `SelectBox`) are never clipped.
+  - Proactively wired `.context-view-block` on `pointerup`, `mousedown`, `focusin`, `click`, and `touchend` with scheduled retries at `0ms`, `40ms`, and `140ms`.
+  - Strengthened dismissal: blurs popup, focused elements, and activeElement in Document/ShadowRoot; dispatches `mousedown` and `mouseup` to `.monaco-workbench` to trigger upstream `ContextViewHandler` bubble-down listener; and dispatches targeted `Escape` key event after 16ms fallback if the menu remains open.
+- **E6 Duplicate Terminal Headers & Dark-Grey Square Separator Root Cause (`workbench-mobile.css`)**:
+  - Excluded `.action-label.separator` from the `40px` min-width and `36px` min-height coarse-pointer touch targets (`:not(.separator)`), explicitly pinning separators to `1px` width and removing extra padding, preventing the 1px vertical hairline next to Maximize from turning into a solid 40x36px dark-grey block.
+  - Scoped `.monaco-pane-view .pane > .pane-header` to `:not(.hidden)` and added explicit `.monaco-pane-view .pane > .pane-header.hidden { display: none !important; }`, preventing the redundant pane header from displaying below the panel composite title when merged.
+  - Clean flex distribution for `.composite-bar-container` (`flex: 1 1 auto`) and `.global-actions` (`margin-left: auto; flex: 0 0 auto`).
+- **E7 Custom Right-Edge Touch Scrollbar & Terminal Touch Scrolling / Tap-to-Focus (`workbench-mobile.css`, `workbench-mobile.js`)**:
+  - Extended touch scrollbars to include `.terminal-wrapper .xterm-scrollable-element` (`.xterm-scrollbar` and `.xterm-slider`).
+  - Mounted touch scrollbar overlay directly onto `.xterm` at `z-index: 34` (above `.xterm-screen` at `31`), hidden native `.xterm-scrollbar`, and aligned `.xterm-viewport` to `right: 0 !important` when attached.
+  - Extended `makeSyntheticPointerEvent` with `pageX` and `pageY` coordinates for xterm's `AbstractScrollbar` `_sliderPointerPosition` tracking, supporting track jump, drag scroll, and `buttons: 1` active forwarding.
+  - Added document body touch handlers firing before xterm Gesture `stopPropagation`: clean tap inside `.terminal-wrapper` (<=10px movement, no active menu or drag) focuses `.xterm-helper-textarea` without scrolling, and vertical swipe outside `.xterm-screen` dispatches `WheelEvent` to `.xterm-scrollable-element`.
+- **Verification**: `node --check app/src/main/assets/shim/workbench-mobile.js` (PASS), `node scripts/playwright-harness/verify-single-source.mjs` (`SINGLE_SOURCE_SYNC_OK`), `VSCODIUM_SERVER_DIR=/tmp/vsc_ref node scripts/verify-ci-guards.mjs` (`CI_GUARDS_PASS`: 33 settings, 198 CSS classes), Node headless DOM behavioral test (`PHASE3_JS_BEHAVIOR_PASS`), `compile_applet` (BUILD SUCCESSFUL), `gradle :app:testDebugUnitTest --tests com.example.VSCodiumImprovementsTest.testPhase3TerminalHeadersSeparatorMenusAndTouchScroll` (BUILD SUCCESSFUL, exit 0).
+- **Device Runtime `UNVERIFIED`**: Physical phone verification of terminal `...` outside-tap dismissal, absence of dark-grey square separator, suppression of duplicate terminal header, xterm custom touch scrollbar thumb drag, and tap-to-focus on soft keyboard.
+
+
 

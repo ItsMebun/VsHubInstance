@@ -1233,5 +1233,36 @@ class VSCodiumImprovementsTest {
         assertTrue(mobileJs.contains("edge-tab-tap"))
         assertFalse("Old 60/100 single-tap fullscreen toggle must be removed", mobileJs.contains("SIDEBAR_PCT_KEY_PREFIX"))
     }
+
+    @Test
+    fun testPhase3TerminalHeadersSeparatorMenusAndTouchScroll() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+        val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+
+        // E6: Duplicate terminal header suppression (.pane-header.hidden must remain hidden)
+        assertTrue(mobileCss.contains(".monaco-pane-view .pane > .pane-header:not(.hidden)"))
+        assertTrue(mobileCss.contains(".monaco-pane-view .pane > .pane-header.hidden"))
+
+        // E6: Panel separator must not inherit 40x36 touch-target square sizing
+        assertTrue(mobileCss.contains(".part.panel > .composite.title .action-label:not(.separator)"))
+        assertTrue(mobileCss.contains(".action-label.separator"))
+        assertTrue(mobileCss.contains(".part.panel > .composite.title"))
+        assertTrue(mobileCss.contains("overflow: visible !important;"))
+
+        // E5: Context views must filter out display:none containers and schedule delayed block wiring
+        assertTrue(mobileJs.contains("isElementVisiblyShown"))
+        assertTrue(mobileJs.contains("findVisiblePopupInView"))
+        assertTrue(mobileJs.contains("scheduleContextViewWire"))
+
+        // E7: xterm touch scrollbar support + pageX/pageY forwarding + tap-to-focus helper textarea
+        assertTrue(mobileCss.contains(".terminal-wrapper"))
+        assertTrue(mobileCss.contains(".xterm[data-vsc-has-touch-sb=\"true\"]"))
+        assertTrue(mobileJs.contains(".terminal-wrapper .xterm-scrollable-element"))
+        assertTrue(mobileJs.contains("getScrollbarParts"))
+        assertTrue(mobileJs.contains("getTouchScrollbarHost"))
+        assertTrue(mobileJs.contains(".xterm-helper-textarea"))
+        assertTrue(mobileJs.contains("terminal-focus"))
+    }
 }
 
