@@ -76,11 +76,11 @@
     {
       "tier": "T1",
       "package": "libandroid-selinux",
-      "version": "14.0.0.11-1",
-      "filename": "libandroid-selinux_14.0.0.11-1_aarch64.deb",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/liba/libandroid-selinux/libandroid-selinux_14.0.0.11-1_aarch64.deb",
-      "sha256": "00afd8c34087c2864737b51fd9d104dc5e955f6ec3c0f50c0c7ef5b4a56866b9",
-      "size_bytes": 59624,
+      "version": "14.0.0.11-2",
+      "filename": "libandroid-selinux_14.0.0.11-2_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/liba/libandroid-selinux/libandroid-selinux_14.0.0.11-2_aarch64.deb",
+      "sha256": "bd12262a7adbad8b827a9ac9d43576e9eb5ecf419abb5ba4cc4ba48a20b6b7b7",
+      "size_bytes": 59252,
       "license": "Apache-2.0",
       "elf_mappings": {
         "./data/data/com.termux/files/usr/lib/libandroid-selinux.so": "libt_selinux.so"
@@ -89,11 +89,11 @@
     {
       "tier": "T1",
       "package": "ripgrep",
-      "version": "15.2.0",
-      "filename": "ripgrep_15.2.0_aarch64.deb",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/r/ripgrep/ripgrep_15.2.0_aarch64.deb",
-      "sha256": "38e28bc297000517b24702568a483eca7dc3323eb6bdccc9033f031776bdcc6c",
-      "size_bytes": 1216572,
+      "version": "16.0.0",
+      "filename": "ripgrep_16.0.0_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/r/ripgrep/ripgrep_16.0.0_aarch64.deb",
+      "sha256": "b24d44fd66baf62aeee78c12fabe9dcac6424add0daa271645312d4276be9f59",
+      "size_bytes": 1244464,
       "license": "MIT OR Unlicense",
       "elf_mappings": {
         "./data/data/com.termux/files/usr/bin/rg": "librg.so"

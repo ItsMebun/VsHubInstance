@@ -1171,5 +1171,26 @@ class VSCodiumImprovementsTest {
         val defaultsJson = org.json.JSONObject(File(context.filesDir, "mobile-defaults.json").readText())
         assertEquals("down", defaultsJson.optString("workbench.editor.openSideBySideDirection"))
     }
+
+    @Test
+    fun testPhase1InputHandlingNoScrimPassiveListenersAndMenuBlockDismiss() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val script = WebViewConfigurator.buildResponsiveDocumentStartScript(context, "tok-phase1")
+
+        // E2: No sidebar-scrim overlay and no swipe-close from inside .part.sidebar
+        assertFalse("Must completely remove sidebar-scrim overlay", script.contains("sidebar-scrim"))
+        assertFalse("Must not track swipe-close inside .part.sidebar", script.contains("swipe-close"))
+        assertFalse("Must not call canSwipeCloseFromSidebarTarget", script.contains("canSwipeCloseFromSidebarTarget"))
+
+        // Global touch listeners must be passive + non-capturing at rest
+        val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+        assertTrue(mobileJs.contains("wireContextViewBlocks"))
+        assertTrue(mobileJs.contains("dismissContextView"))
+        assertTrue(mobileJs.contains("__vscodiumInputTrace"))
+        assertTrue(mobileJs.contains("}, { capture: false, passive: true });"))
+
+        // Debug flag exposed from FLAG_DEBUGGABLE
+        assertTrue(script.contains("__vscodiumDebugInput"))
+    }
 }
 

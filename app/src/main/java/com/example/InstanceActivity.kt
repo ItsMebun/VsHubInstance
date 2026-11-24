@@ -393,7 +393,7 @@ class InstanceActivity : ComponentActivity(),
                     InstanceBackPolicy.Action.CLOSE_SIDEBAR_DRAWER -> {
                         isSidebarDrawerOpen = false
                         webView?.evaluateJavascript(
-                            "window.__vscodiumCloseSidebarDrawer && window.__vscodiumCloseSidebarDrawer();",
+                            "window.__vscodiumCloseSidebarDrawer && window.__vscodiumCloseSidebarDrawer('android-back');",
                             null
                         )
                     }

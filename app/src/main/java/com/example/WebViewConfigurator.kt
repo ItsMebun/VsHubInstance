@@ -680,10 +680,12 @@ object WebViewConfigurator {
         val quotedCss = JSONObject.quote(mobileCss)
         val quotedHash = JSONObject.quote(assetHash)
         val quotedToken = JSONObject.quote(bridgeToken)
+        val isDebuggable = context != null && (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         return """
             (function() {
                 if (window.top !== window) return;
                 if (location.hostname && location.hostname !== '127.0.0.1' && location.hostname !== 'localhost' && location.hostname !== '0.0.0.0') return;
+                window.__vscodiumDebugInput = $isDebuggable;
                 window.__vscodiumMobileUiHash = $quotedHash;
                 if ($quotedToken) { window.__vscodiumDrawerToken = $quotedToken; }
                 if (window.__vscodiumLayoutCssInstalled && document.getElementById('vscodium-mobile-css')) return;

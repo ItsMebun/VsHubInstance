@@ -11,8 +11,32 @@
   var FORCE_LAYOUT_GUARD = false;
   var lastReportedDrawerOpen = null;
   var lastOrientationKey = null;
+  var pendingSidebarReason = null;
 
   var SIDEBAR_PCT_KEY_PREFIX = 'vscodium_sidebar_pct_';
+  var INPUT_TRACE_MAX = 100;
+
+  function traceInput(eventName, reason, detail) {
+    if (!window.__vscodiumDebugInput) return;
+    try {
+      if (!Array.isArray(window.__vscodiumInputTrace)) {
+        window.__vscodiumInputTrace = [];
+      }
+      var entry = {
+        ts: Date.now(),
+        event: String(eventName || ''),
+        reason: String(reason || ''),
+        detail: detail || undefined
+      };
+      window.__vscodiumInputTrace.push(entry);
+      if (window.__vscodiumInputTrace.length > INPUT_TRACE_MAX) {
+        window.__vscodiumInputTrace.shift();
+      }
+      if (typeof console !== 'undefined' && console.debug) {
+        console.debug('[VSC-InputTrace] ' + JSON.stringify(entry));
+      }
+    } catch (_) {}
+  }
 
   function applyMobileUiProbe() {
     var root = document.documentElement;
@@ -112,25 +136,28 @@
     target.dispatchEvent(ev);
   }
 
-  function toggleSidebarVisibility() {
+  function toggleSidebarVisibility(reason) {
+    pendingSidebarReason = reason || 'key-toggle';
     dispatchWorkbenchKey({ key: 'b', code: 'KeyB', keyCode: 66, ctrlKey: true });
     scheduleSync(60);
     scheduleSync(280);
   }
 
-  function closeSidebarDrawer() {
+  function closeSidebarDrawer(reason) {
     var wb = document.querySelector('.monaco-workbench');
     if (wb && !wb.classList.contains('nosidebar')) {
-      toggleSidebarVisibility();
+      pendingSidebarReason = reason || 'api-close';
+      toggleSidebarVisibility(pendingSidebarReason);
     }
     forceLayoutRecompute();
   }
 
-  function openSidebarDrawer() {
+  function openSidebarDrawer(reason) {
     applySidebarWidthPx(resolveSidebarWidthPx(getOrientationKey()));
     var wb = document.querySelector('.monaco-workbench');
     if (wb && wb.classList.contains('nosidebar')) {
-      toggleSidebarVisibility();
+      pendingSidebarReason = reason || 'api-open';
+      toggleSidebarVisibility(pendingSidebarReason);
     }
     forceLayoutRecompute();
   }
@@ -224,19 +251,6 @@
 
   function ensureDrawerChrome() {
     if (!document.body) return;
-    var scrim = document.querySelector('[data-vsc-role="sidebar-scrim"]');
-    if (!scrim) {
-      scrim = document.createElement('div');
-      scrim.setAttribute('data-vsc-role', 'sidebar-scrim');
-      scrim.setAttribute('aria-hidden', 'true');
-      scrim.addEventListener('click', function(e) {
-        if (e.target === scrim) {
-          closeSidebarDrawer();
-        }
-      });
-      document.body.appendChild(scrim);
-    }
-
     var handle = document.querySelector('[data-vsc-role="sidebar-handle"]');
     if (!handle) {
       handle = document.createElement('button');
@@ -250,6 +264,166 @@
       document.body.appendChild(handle);
     }
     observeSidebar();
+  }
+
+  /* Fix outside-tap dismissal on VS Code context menus / dropdowns / action widgets without fallthrough */
+  var MENU_POPUP_SELECTOR = '.monaco-menu, .monaco-submenu, .action-widget, .monaco-select-box-dropdown-container';
+
+  function findOpenContextViews() {
+    var result = [];
+    var seen = [];
+    function collectFromRoot(root) {
+      if (!root || !root.querySelectorAll) return;
+      var views = root.querySelectorAll('.context-view');
+      for (var i = 0; i < views.length; i++) {
+        var v = views[i];
+        if (!v || !v.isConnected || v.inert) continue;
+        if (seen.indexOf(v) !== -1) continue;
+        if (v.querySelector(MENU_POPUP_SELECTOR)) {
+          seen.push(v);
+          result.push(v);
+        }
+      }
+    }
+    collectFromRoot(document);
+    var hosts = document.querySelectorAll('.shadow-root-host');
+    for (var h = 0; h < hosts.length; h++) {
+      if (hosts[h] && hosts[h].shadowRoot) {
+        collectFromRoot(hosts[h].shadowRoot);
+      }
+    }
+    return result;
+  }
+
+  function isTargetInsideMenuPopup(target) {
+    if (!target || !target.closest) return false;
+    return !!target.closest(MENU_POPUP_SELECTOR);
+  }
+
+  function dismissContextView(reason, view) {
+    traceInput('menu-dismiss', reason || 'outside-tap', view ? { classes: view.className } : undefined);
+    try {
+      var active = document.activeElement;
+      if (view && view.getRootNode) {
+        var root = view.getRootNode();
+        if (root && root.activeElement && root.activeElement.blur) {
+          root.activeElement.blur();
+        }
+      }
+      if (active && active !== document.body && active.blur) {
+        active.blur();
+      }
+    } catch (_) {}
+
+    try {
+      if (document.body) {
+        document.body.dispatchEvent(new MouseEvent('mousedown', {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          button: 0,
+          buttons: 1
+        }));
+        document.body.dispatchEvent(new MouseEvent('mouseup', {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          button: 0,
+          buttons: 0
+        }));
+      }
+    } catch (_) {}
+
+    // If non-JFi context view (e.g. SelectBox dropdown / ActionWidget) remains open after outside mousedown,
+    // send targeted Escape keydown ONLY while that view is still open.
+    setTimeout(function() {
+      var openNow = findOpenContextViews();
+      var stillOpen = view ? (openNow.indexOf(view) !== -1) : (openNow.length > 0);
+      if (!stillOpen) return;
+      var targetView = view || openNow[0];
+      var popup = targetView.querySelector(MENU_POPUP_SELECTOR) || targetView;
+      traceInput('menu-dismiss-escape-fallback', reason || 'outside-tap', { classes: targetView.className });
+      try {
+        popup.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Escape',
+          code: 'Escape',
+          keyCode: 27,
+          which: 27,
+          bubbles: true,
+          cancelable: true
+        }));
+      } catch (_) {}
+    }, 16);
+  }
+
+  function wireContextViewBlocks() {
+    var openViews = findOpenContextViews();
+    for (var i = 0; i < openViews.length; i++) {
+      (function(view) {
+        if (!view.__vscTracedOpen) {
+          view.__vscTracedOpen = true;
+          traceInput('menu-open', 'context-view-shown', { classes: view.className });
+        }
+        try {
+          view.style.overflow = 'visible';
+        } catch (_) {}
+        var block = view.querySelector('.context-view-block');
+        if (!block) {
+          block = document.createElement('div');
+          block.className = 'context-view-block';
+          block.setAttribute('data-vsc-role', 'context-view-block');
+          view.insertBefore(block, view.firstChild);
+        }
+        try {
+          block.style.position = 'fixed';
+          block.style.top = '0px';
+          block.style.left = '0px';
+          block.style.width = '100vw';
+          block.style.height = '100vh';
+          block.style.zIndex = '-1';
+          block.style.pointerEvents = 'auto';
+          block.style.touchAction = 'none';
+        } catch (_) {}
+        if (block.__vscDismissWired) return;
+        block.__vscDismissWired = true;
+
+        block.addEventListener('touchstart', function(e) {
+          if (e.cancelable) e.preventDefault();
+          e.stopPropagation();
+        }, { passive: false });
+        block.addEventListener('touchmove', function(e) {
+          if (e.cancelable) e.preventDefault();
+          e.stopPropagation();
+        }, { passive: false });
+        block.addEventListener('touchend', function(e) {
+          if (e.cancelable) e.preventDefault();
+          e.stopPropagation();
+          dismissContextView('context-block-touchend', view);
+        }, { passive: false });
+        block.addEventListener('touchcancel', function(e) {
+          e.stopPropagation();
+        }, { passive: true });
+        block.addEventListener('pointerdown', function(e) {
+          if (e.pointerType === 'touch') {
+            if (e.cancelable) e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
+          if (e.cancelable) e.preventDefault();
+          e.stopPropagation();
+          dismissContextView('context-block-pointerdown', view);
+        }, { passive: false });
+        block.addEventListener('mousedown', function(e) {
+          if (e.cancelable) e.preventDefault();
+          e.stopPropagation();
+          dismissContextView('context-block-mousedown', view);
+        }, { passive: false });
+        block.addEventListener('click', function(e) {
+          if (e.cancelable) e.preventDefault();
+          e.stopPropagation();
+        }, { passive: false });
+      })(openViews[i]);
+    }
   }
 
   function ensureBannerToggle() {
@@ -609,9 +783,16 @@
     }
 
     updateHandlePosition();
+    wireContextViewBlocks();
     attachAllTouchScrollbars();
 
     if (lastReportedDrawerOpen !== drawerOpen) {
+      var changeReason = pendingSidebarReason || (lastReportedDrawerOpen === null ? 'initial-sync' : 'workbench-sync');
+      pendingSidebarReason = null;
+      traceInput(drawerOpen ? 'sidebar-open' : 'sidebar-close', changeReason, {
+        orient: getOrientationKey(),
+        drawerMode: drawerMode
+      });
       lastReportedDrawerOpen = drawerOpen;
       try {
         if (window.VSCodiumDrawerBridge &&
@@ -650,10 +831,20 @@
   window.addEventListener('orientationchange', function() {
     setTimeout(forceLayoutRecompute, 150);
   }, { passive: true });
-  window.addEventListener('click', function() { scheduleSync(120); }, { capture: true, passive: true });
-  window.addEventListener('keyup', function() { scheduleSync(150); }, { capture: true, passive: true });
-  window.addEventListener('focusin', function() { scheduleSync(150); }, { capture: true, passive: true });
-  window.addEventListener('transitionend', function() { scheduleSync(80); }, { capture: true, passive: true });
+  window.addEventListener('click', function() {
+    wireContextViewBlocks();
+    setTimeout(wireContextViewBlocks, 0);
+    scheduleSync(120);
+  }, { capture: false, passive: true });
+  window.addEventListener('keyup', function() {
+    wireContextViewBlocks();
+    scheduleSync(150);
+  }, { capture: false, passive: true });
+  window.addEventListener('focusin', function() {
+    wireContextViewBlocks();
+    scheduleSync(150);
+  }, { capture: false, passive: true });
+  window.addEventListener('transitionend', function() { scheduleSync(80); }, { capture: false, passive: true });
 
   // Route external window.open() calls through an anchor click on top window so
   // Android WebView shouldOverrideUrlLoading opens external URLs in the system browser.
@@ -684,20 +875,40 @@
   // Event-driven touch gestures:
   // 1) Statusbar right-items horizontal pan
   // 2) Sidebar handle smooth resize + snap points (hidden / 60% / full width) + per-orientation persistence
-  // 3) Left-edge swipe right to open sidebar, swipe-left to close sidebar
+  // 3) Left-edge swipe right to open sidebar (taps/swipes inside .part.sidebar NEVER close sidebar)
+  // Idle global listeners are strictly non-capturing & passive; capture is used ONLY during active rail drag.
   var activeStrip = null;
   var stripStartX = 0;
   var stripStartLeft = 0;
   var dragSession = null;
+  var activeDragCaptureAttached = false;
+  var hadOpenContextMenuAtTouchStart = false;
 
-  function canSwipeCloseFromSidebarTarget(target) {
-    if (!target || !target.closest) return false;
-    if (target.closest('[data-vsc-role="touch-scrollbar"]')) return false;
-    if (target.closest('.tabs-container, .monaco-breadcrumbs, .monaco-inputbox')) return false;
-    return !!target.closest('.part.sidebar');
+  function onActiveDragTouchMove(e) {
+    if (!dragSession || !dragSession.dragging) return;
+    if (e.cancelable) e.preventDefault();
+    handleTouchMove(e);
+  }
+
+  function attachActiveDragCaptureListeners() {
+    if (activeDragCaptureAttached) return;
+    activeDragCaptureAttached = true;
+    window.addEventListener('touchmove', onActiveDragTouchMove, { capture: true, passive: false });
+    window.addEventListener('touchend', endTouch, { capture: true, passive: true });
+    window.addEventListener('touchcancel', endTouch, { capture: true, passive: true });
+  }
+
+  function detachActiveDragCaptureListeners() {
+    if (!activeDragCaptureAttached) return;
+    activeDragCaptureAttached = false;
+    window.removeEventListener('touchmove', onActiveDragTouchMove, { capture: true });
+    window.removeEventListener('touchend', endTouch, { capture: true });
+    window.removeEventListener('touchcancel', endTouch, { capture: true });
   }
 
   window.addEventListener('touchstart', function(e) {
+    wireContextViewBlocks();
+    hadOpenContextMenuAtTouchStart = findOpenContextViews().length > 0;
     if (!e.touches || e.touches.length !== 1) return;
     var t = e.touches[0];
     var target = e.target;
@@ -744,26 +955,17 @@
         isClosed: true,
         dragging: false
       };
-    } else if (!isClosed && (canSwipeCloseFromSidebarTarget(target) || (target && target.closest && target.closest('[data-vsc-role="sidebar-scrim"]')))) {
-      dragSession = {
-        type: 'swipe-close',
-        startX: t.clientX,
-        startY: t.clientY,
-        startTime: Date.now(),
-        startW: currentW,
-        curW: currentW,
-        isClosed: false,
-        dragging: false
-      };
     } else {
+      // Never start a close/drag session from inside .part.sidebar or elsewhere on the page.
       dragSession = null;
     }
-  }, { capture: true, passive: true });
+  }, { capture: false, passive: true });
 
-  window.addEventListener('touchmove', function(e) {
+  function handleTouchMove(e) {
     if (!e.touches || e.touches.length !== 1) {
       activeStrip = null;
       dragSession = null;
+      detachActiveDragCaptureListeners();
       return;
     }
     var t = e.touches[0];
@@ -779,26 +981,14 @@
     var dy = t.clientY - dragSession.startY;
     var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
 
-    if (dragSession.type === 'swipe-close') {
-      if (!dragSession.dragging && dx < -18 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-        dragSession.dragging = true;
-      }
-      if (dragSession.dragging && sidebar) {
-        var slideX = Math.min(0, dx);
-        sidebar.style.transition = 'none';
-        sidebar.style.transform = 'translate3d(' + slideX + 'px, 0, 0)';
-        updateHandlePosition(Math.max(0, dragSession.startW + slideX));
-      }
-      return;
-    }
-
     if (!dragSession.dragging) {
       if (Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy)) {
         dragSession.dragging = true;
+        attachActiveDragCaptureListeners();
         if (dragSession.isClosed) {
           var wb = document.querySelector('.monaco-workbench');
           if (wb && wb.classList.contains('nosidebar')) {
-            toggleSidebarVisibility();
+            toggleSidebarVisibility('edge-swipe');
           }
         }
       }
@@ -836,9 +1026,15 @@
         updateHandlePosition(rawW);
       }
     }
-  }, { capture: true, passive: true });
+  }
 
-  var endTouch = function(e) {
+  window.addEventListener('touchmove', function(e) {
+    if (activeDragCaptureAttached) return;
+    handleTouchMove(e);
+  }, { capture: false, passive: true });
+
+  function endTouch(e) {
+    detachActiveDragCaptureListeners();
     activeStrip = null;
     if (dragSession) {
       var s = dragSession;
@@ -858,7 +1054,6 @@
 
       if (s.type === 'handle') {
         if (!s.dragging) {
-          // Tap on handle cycles 60% <-> 100%
           var curPct = getSavedSidebarPct(orient);
           var nextPct = curPct >= 90 ? 60 : 100;
           saveSidebarPct(orient, nextPct);
@@ -867,7 +1062,7 @@
         } else {
           var finalW = s.curW;
           if (finalW < vw * 0.34 || vx < -0.45) {
-            closeSidebarDrawer();
+            closeSidebarDrawer('rail-drag');
           } else if (finalW >= vw * 0.80 || (vx > 0.35 && finalW > vw * 0.50)) {
             saveSidebarPct(orient, 100);
             applySidebarWidthPx(vw);
@@ -883,18 +1078,22 @@
           applySidebarWidthPx(resolveSidebarWidthPx(orient));
           forceLayoutRecompute();
         } else {
-          closeSidebarDrawer();
-        }
-      } else if (s.type === 'swipe-close' && s.dragging) {
-        if (dx < -48 || vx < -0.35) {
-          closeSidebarDrawer();
-        } else {
-          updateHandlePosition();
+          closeSidebarDrawer('edge-swipe-cancel');
         }
       }
+    } else if (e && e.type === 'touchend' && hadOpenContextMenuAtTouchStart) {
+      // Belt-and-suspenders outside-tap menu dismissal fallback if menu sits inside a container
+      // not covered by a wired .context-view-block.
+      var openMenus = findOpenContextViews();
+      if (openMenus.length > 0 && !isTargetInsideMenuPopup(e.target) &&
+          !(e.target && e.target.closest && (e.target.closest('.context-view-block') || e.target.closest('.monaco-dropdown.active')))) {
+        dismissContextView('outside-tap-fallback', openMenus[0]);
+      }
     }
+    hadOpenContextMenuAtTouchStart = false;
+    setTimeout(wireContextViewBlocks, 0);
     scheduleSync(120);
-  };
-  window.addEventListener('touchend', endTouch, { capture: true, passive: true });
-  window.addEventListener('touchcancel', endTouch, { capture: true, passive: true });
+  }
+  window.addEventListener('touchend', endTouch, { capture: false, passive: true });
+  window.addEventListener('touchcancel', endTouch, { capture: false, passive: true });
 })();
