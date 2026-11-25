@@ -352,7 +352,8 @@ body,
   min-width: 92px !important;
   max-width: 210px !important;
   padding-left: 8px !important;
-  padding-right: 4px !important;
+  padding-right: 30px !important;
+  position: relative !important;
   gap: 4px !important;
   overflow: hidden !important;
   box-sizing: border-box !important;
@@ -361,6 +362,7 @@ body,
 .monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab > .tab-label {
   flex: 1 1 0% !important;
   min-width: 0 !important;
+  max-width: calc(100% - 4px) !important;
   width: auto !important;
   overflow: hidden !important;
   padding-right: 4px !important;
@@ -379,10 +381,14 @@ body,
 }
 
 .monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab > .tab-actions {
+  position: absolute !important;
+  right: 2px !important;
+  top: 0 !important;
+  bottom: 0 !important;
   flex: 0 0 auto !important;
   width: 28px !important;
   min-width: 28px !important;
-  margin-left: 2px !important;
+  margin-left: 0 !important;
   display: flex !important;
   align-items: center !important;
   justify-content: center !important;
@@ -1339,6 +1345,11 @@ body,
     overflow: visible !important;
   }
 
+  /* Elevate webview overlay roots that host sidebar webview content above the sidebar (z-index: 60) */
+  .monaco-workbench > div:has(> .webview-overlay-content[style*="z-index"]) {
+    z-index: 61 !important;
+  }
+
   .monaco-workbench:not(.nosidebar) .part.sidebar,
   .monaco-workbench:not(.nosidebar) .part.sidebar > .composite.title,
   .monaco-workbench:not(.nosidebar) .part.sidebar > .content,
@@ -1469,12 +1480,12 @@ body,
     background: var(--vscode-focusBorder, #5B9DFF) !important;
   }
 
-  /* Slim unobtrusive lower-left edge reopen tab when drawer is closed (portrait + landscape) */
+  /* Slim unobtrusive left-edge reopen tab when drawer is closed (portrait + landscape) */
   html[data-vsc-drawer-mode="true"][data-vsc-drawer-open="false"] [data-vsc-role="sidebar-edge-tab"] {
     display: flex !important;
     position: fixed !important;
     left: env(safe-area-inset-left, 0px) !important;
-    top: 76% !important;
+    top: 50% !important;
     transform: translateY(-50%) !important;
     width: 24px !important;
     min-width: 24px !important;
@@ -1498,8 +1509,8 @@ body,
     width: 6px !important;
     height: 38px !important;
     border-radius: 0 999px 999px 0 !important;
-    background: var(--vscode-sideBar-background, #171A21) !important;
-    border: 1px solid var(--vscode-sideBar-border, var(--vscode-widget-border, rgba(136, 146, 164, 0.45))) !important;
+    background: var(--vscode-activityBar-background, var(--vscode-sideBar-background, #171A21)) !important;
+    border: 1px solid var(--vscode-widget-border, var(--vscode-sideBar-border, rgba(128, 128, 128, 0.45))) !important;
     border-left: none !important;
     opacity: 0.72 !important;
     box-sizing: border-box !important;
@@ -1513,7 +1524,7 @@ body,
     width: 3px !important;
     height: 22px !important;
     border-radius: 999px !important;
-    background: var(--vscode-scrollbarSlider-hoverBackground, rgba(154, 160, 170, 0.85)) !important;
+    background: var(--vscode-scrollbarSlider-background, var(--vscode-descriptionForeground, rgba(154, 160, 170, 0.85))) !important;
     pointer-events: none !important;
   }
 
@@ -1641,10 +1652,22 @@ body,
   }
 
   .monaco-workbench .part.statusbar > .right-items {
+    flex: 0 0 auto !important;
     flex-direction: row !important;
     flex-wrap: nowrap !important;
     overflow-x: auto !important;
+    max-width: 65vw !important;
     min-width: 0 !important;
+  }
+
+  @media (max-width: 480px) {
+    [id="status.editor.encoding"],
+    [id="status.editor.eol"],
+    [id="status.editor.indentation"],
+    [id="status.notifications"],
+    [id="status.editor.tabFocusMode"] {
+      display: none !important;
+    }
   }
 
   [id="status.workbench.keyboardLayout"] {

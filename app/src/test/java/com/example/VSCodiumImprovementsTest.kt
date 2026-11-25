@@ -1391,10 +1391,17 @@ class VSCodiumImprovementsTest {
         assertTrue(mobileCss.contains(".notification-list-item-message"))
         assertTrue(mobileCss.contains("overflow-wrap: anywhere !important;"))
         assertTrue(mobileCss.contains(".tab > .tab-actions"))
-        assertTrue(mobileCss.contains("top: 76% !important;"))
+        assertTrue(mobileCss.contains("top: 50% !important;"))
         assertTrue(mobileCss.contains("max-width: 50vw !important;"))
+        assertTrue(mobileCss.contains(".monaco-workbench > div:has(> .webview-overlay-content[style*=\"z-index\"])"))
+        assertTrue(mobileCss.contains("padding-right: 30px !important;"))
+        assertTrue(mobileCss.contains("[id=\"status.editor.encoding\"]"))
         assertTrue(mobileJs.contains("targetRight - 16"))
         assertTrue(mobileJs.contains("window.visualViewport"))
+
+        val preloadShim = context.assets.open("shim/preload-platform-shim.js").bufferedReader().use { it.readText() }
+        assertTrue(preloadShim.contains("Server connection failed: Unable to connect to background CLI service."))
+        assertTrue(preloadShim.contains("data-vsc-webview-split"))
     }
 }
 

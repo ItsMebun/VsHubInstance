@@ -143,3 +143,35 @@ Workspace note: No `.git` repository is initialized in `/app/applet` (GitHub pus
   - `gradle :app:testDebugUnitTest` (`BUILD SUCCESSFUL`: **62/62** unit/Robolectric tests passing, 0 failures/errors)
 - **Device Runtime `UNVERIFIED`**: Physical Android phone behavior (no ADB/emulator in build environment). Note: third-party VSIX native ELFs (`kilo`, `pet`) extracted under `/data/user/0/.../files/` will still hit kernel `EACCES` on non-rooted Android 10+ (`targetSdk 34` `app_data_file` W^X + missing glibc `/lib/ld-linux-aarch64.so.1`) unless built as Bionic `lib*.so` in `jniLibs/arm64-v8a` or pure Node/WASM; the app now surfaces this root cause clearly rather than hanging or masking it.
 
+## Device Feedback — Phase 1: WebViews & UI (E3–E9) (`DONE` — Node/CI/JVM verified; device runtime `UNVERIFIED`)
+- **E3 — Kilo in Sidebar Blank Body Root Cause & Fix (`workbench-mobile.css`)**:
+  - `OverlayWebview` sets `clipPath = "content-box"` on root wrapper `this._root` appended to `.monaco-workbench`, creating a new stacking context at `z-index: 0`. `.part.sidebar` is at `z-index: 60`, which painted over the webview body with solid background.
+  - Fix: Added `.monaco-workbench > div:has(> .webview-overlay-content[style*="z-index"]) { z-index: 61 !important; }` in `workbench-mobile.css`, elevating sidebar-hosted overlay webviews above `.part.sidebar` while keeping editor tab webviews below the drawer.
+- **E4 — Kilo Settings Broken Split & Mid-Screen Floating Search (`preload-platform-shim.js`)**:
+  - Broadened nav candidate detection to `r0.height > 60 && r0.width >= 32` with nav class heuristics to catch compact icon-only sidebars on narrow mobile viewports.
+  - Pinned `[data-vsc-webview-split="true"]` to `height: 100% !important; min-height: 0 !important; align-items: stretch !important; justify-content: flex-start !important;`.
+  - Pinned `[data-vsc-webview-nav="true"]` to `height: auto !important; min-height: 0 !important; max-height: max-content !important; flex: 0 0 auto !important; align-items: center !important; justify-content: flex-start !important;` (prevents mid-screen vertical centering void).
+  - Pinned `[data-vsc-webview-main="true"]` to `width: 100% !important; min-width: 0 !important; flex: 1 1 auto !important; overflow-y: auto !important; height: auto !important; min-height: 0 !important;` (eliminates two-column horizontal squeezing/truncation).
+- **E5 — "null" Error String & Duplicate/Overlapping Copy Buttons (`preload-platform-shim.js`)**:
+  - Sanitized `null` and `Server connection failed: null` text nodes to `Server connection failed: Unable to connect to background CLI service.` and `<pre>` body `null` to `CLI service is starting or unavailable. Check output logs for details.`.
+  - Filtered error elements: targets only outermost error banner/container (`.startup-error-banner, [role="alert"]`), skips `<pre>`, `<code>`, `<button>`, and child elements inside already-wired containers, and limits to a single copy button per container view positioned cleanly outside code text.
+- **E6 — Status Bar Overlap & Mid-Word Clipping (`workbench-mobile.css`)**:
+  - On narrow phones (`@media (max-width: 480px)`), hidden low-priority verbose status items: `status.editor.encoding`, `status.editor.eol`, `status.editor.indentation`, `status.notifications`, and `status.editor.tabFocusMode`.
+  - Pinned `.monaco-workbench .part.statusbar > .right-items` to `flex: 0 0 auto !important; flex-direction: row !important; flex-wrap: nowrap !important; max-width: 65vw !important; min-width: 0 !important;`.
+  - Added `overflow: hidden !important; text-overflow: ellipsis !important; white-space: nowrap !important;` to `.statusbar-item-label`.
+- **E7 — Tab Close "x" Overlapping Tab Title (`workbench-mobile.css`)**:
+  - Added `padding-right: 30px !important; position: relative !important;` to `.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab`.
+  - Positioned `.tab > .tab-actions` with `position: absolute !important; right: 2px !important; top: 0 !important; bottom: 0 !important; width: 28px !important;`.
+  - Clamped `.tab > .tab-label` to `max-width: calc(100% - 4px) !important;` with text ellipsis, guaranteeing the title never overlaps the close button.
+- **E9 — Left Sidebar Reopen Tab Vertical Position & Theme Background (`workbench-mobile.css`, `VSCodiumImprovementsTest.kt`)**:
+  - Re-anchored `[data-vsc-role="sidebar-edge-tab"]` to `top: 50% !important; transform: translateY(-50%) !important;` (was `top: 76%`, which overlapped terminal text).
+  - Styled `[data-vsc-role="sidebar-edge-grip"]` with theme-token `var(--vscode-activityBar-background, var(--vscode-sideBar-background, #171A21))` and `var(--vscode-scrollbarSlider-background)` for clean appearance in light and dark themes.
+  - Updated unit test assertion in `VSCodiumImprovementsTest.kt:1394` to `top: 50% !important;` and added Phase 1 assertions.
+- **Verification**:
+  - `node --check app/src/main/assets/shim/preload-platform-shim.js && node --check app/src/main/assets/shim/workbench-mobile.js` (`PASS`, exit 0)
+  - `node scripts/playwright-harness/verify-single-source.mjs` (`SINGLE_SOURCE_SYNC_OK`)
+  - `node scripts/verify-ci-guards.mjs` (`CI_GUARDS_PASS`: 36 settings, 218 CSS classes)
+  - `gradle :app:testDebugUnitTest` (`BUILD SUCCESSFUL`: 62/62 unit/Robolectric tests passing)
+  - `compile_applet` (`Build succeeded`)
+- **Device Runtime `UNVERIFIED`**: Physical Android phone rendering of Kilo sidebar webview, Kilo settings split nav, tab close button clearance, status bar item hiding, and centered left-edge reopen tab.
+

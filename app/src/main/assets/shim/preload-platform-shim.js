@@ -1151,20 +1151,25 @@
           '  [data-vsc-webview-split="true"] {',
           '    display: flex !important; flex-direction: column !important;',
           '    width: 100% !important; max-width: 100% !important;',
-          '    min-width: 0 !important; height: auto !important;',
+          '    min-width: 0 !important; height: 100% !important; min-height: 0 !important;',
+          '    align-items: stretch !important; justify-content: flex-start !important;',
           '  }',
           '  [data-vsc-webview-nav="true"] {',
           '    display: flex !important; flex-direction: row !important; flex-wrap: nowrap !important;',
           '    overflow-x: auto !important; overflow-y: hidden !important;',
           '    width: 100% !important; max-width: 100% !important; min-width: 0 !important;',
+          '    height: auto !important; min-height: 0 !important; max-height: max-content !important;',
           '    flex: 0 0 auto !important; gap: 6px !important;',
           '    padding: 6px 4px !important; border-right: none !important;',
           '    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.25)) !important;',
+          '    align-items: center !important; justify-content: flex-start !important;',
           '  }',
           '  [data-vsc-webview-nav="true"] > * { flex: 0 0 auto !important; width: auto !important; white-space: nowrap !important; }',
           '  [data-vsc-webview-main="true"] {',
           '    width: 100% !important; max-width: 100% !important;',
           '    min-width: 0 !important; flex: 1 1 auto !important;',
+          '    overflow-y: auto !important; overflow-x: hidden !important;',
+          '    height: auto !important; min-height: 0 !important;',
           '  }',
           '  [data-vsc-compact-btn="true"] { white-space: nowrap !important; flex-shrink: 0 !important; }',
           '}',
@@ -1206,15 +1211,15 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           for (var i = 0; i < candidates.length; i++) {
             var parent = candidates[i];
             if (!parent.children || parent.children.length < 2 || parent.children.length > 3) continue;
-            var cs = win.getComputedStyle(parent);
+            var cs = win ? win.getComputedStyle(parent) : null;
             if (!cs || (cs.display !== 'flex' && cs.display !== 'grid')) continue;
             if (cs.display === 'flex' && cs.flexDirection && cs.flexDirection.indexOf('column') === 0) continue;
             var c0 = parent.children[0];
             var c1 = parent.children[1];
             var r0 = c0.getBoundingClientRect();
             var r1 = c1.getBoundingClientRect();
-            if (r0.height > 120 && r0.width > vw * 0.25 && r0.width < vw * 0.85 && Math.abs(r0.top - r1.top) < 40 && r1.left >= r0.right - 8) {
-              var hasNavSignal = !!(c0.querySelector('[role="tab"], [role="tablist"], button, a, nav') || c0.tagName === 'ASIDE' || c0.tagName === 'NAV');
+            if (r0.height > 60 && r0.width >= 32 && r0.width < vw * 0.85 && Math.abs(r0.top - r1.top) < 60 && r1.left >= r0.right - 8) {
+              var hasNavSignal = !!(c0.querySelector('[role="tab"], [role="tablist"], button, a, nav, [class*="nav" i], [class*="tab" i], [class*="sidebar" i], [class*="menu" i]') || c0.tagName === 'ASIDE' || c0.tagName === 'NAV');
               if (hasNavSignal) {
                 parent.setAttribute('data-vsc-webview-split', 'true');
                 c0.setAttribute('data-vsc-webview-nav', 'true');
@@ -1231,12 +1236,37 @@ function __vscodiumAdaptMobileWebview(doc, win) {
             }
           }
         }
-        var errBlocks = doc.querySelectorAll('pre, [role="alert"], [class*="error" i]');
-        for (var e = 0; e < errBlocks.length; e++) {
-          var blk = errBlocks[e];
+        // Sanitize "null" error headers/details (E5)
+        var errTitles = doc.querySelectorAll('.startup-error-firstline, .startup-error-title, [class*="error-title" i]');
+        for (var tIdx = 0; tIdx < errTitles.length; tIdx++) {
+          var titleEl = errTitles[tIdx];
+          var rawTitle = (titleEl.textContent || '').trim();
+          if (rawTitle === 'null' || rawTitle === 'Server connection failed: null') {
+            titleEl.textContent = 'Server connection failed: Unable to connect to background CLI service.';
+          }
+        }
+        var preElements = doc.querySelectorAll('pre');
+        for (var pIdx = 0; pIdx < preElements.length; pIdx++) {
+          var preEl = preElements[pIdx];
+          if ((preEl.textContent || '').trim() === 'null') {
+            preEl.textContent = 'CLI service is starting or unavailable. Check output logs for details.';
+          }
+        }
+        // Single copy button injection on the outermost error container (E5)
+        var errCards = doc.querySelectorAll('.startup-error-banner, [role="alert"], [class*="error-banner" i], [class*="error-card" i]');
+        if (errCards.length === 0) {
+          errCards = doc.querySelectorAll('[class*="error" i]');
+        }
+        for (var e = 0; e < errCards.length; e++) {
+          var blk = errCards[e];
+          if (blk.tagName === 'PRE' || blk.tagName === 'CODE' || blk.tagName === 'BUTTON' || blk.tagName === 'SPAN' || blk.tagName === 'A') continue;
           if (blk.querySelector('[data-vsc-copy-err-btn="true"]') || blk.getAttribute('data-vsc-err-wired') === 'true') continue;
+          var parentWired = blk.parentElement ? blk.parentElement.closest('[data-vsc-err-wired="true"]') : null;
+          if (parentWired) continue;
+
           var text = (blk.innerText || blk.textContent || '').trim();
-          if (text.length < 24 || (!text.includes('EACCES') && !text.includes('spawn ') && !text.includes('Server connection failed'))) continue;
+          if (text.length < 24 || (!text.includes('EACCES') && !text.includes('spawn ') && !text.includes('Server connection failed') && !text.includes('errno -13'))) continue;
+
           blk.setAttribute('data-vsc-err-wired', 'true');
           blk.setAttribute('data-vsc-error-box', 'true');
           var copyBtn = doc.createElement('button');
@@ -1255,6 +1285,7 @@ function __vscodiumAdaptMobileWebview(doc, win) {
             });
           })(text, copyBtn);
           blk.appendChild(copyBtn);
+          break;
         }
       } catch (_) {}
     };
