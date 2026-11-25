@@ -95,35 +95,64 @@ body,
   width: auto !important;
 }
 
-/* View headers stay flexible for actions; pane section headers stay synced to SplitView collapsed row height so labels (A_PSPFILE, OUTLINE, TIMELINE, INSTALLED, POPULAR) never clip */
-.monaco-workbench .part.sidebar > .composite.title,
-.monaco-workbench .part.panel > .composite.title {
-  height: auto !important;
+/* View headers stay single-row; panel composite title stays compact on 1 row on mobile */
+.monaco-workbench .part.sidebar > .composite.title {
+  height: 36px !important;
   min-height: 36px !important;
-  flex-wrap: wrap !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
   gap: 4px !important;
   max-width: 100% !important;
   min-width: 0 !important;
   box-sizing: border-box !important;
-}
-
-.monaco-workbench .part.sidebar > .composite.title {
   overflow: hidden !important;
 }
 
 .monaco-workbench .part.panel > .composite.title {
+  height: 38px !important;
+  min-height: 38px !important;
+  max-height: 38px !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  gap: 2px !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
   overflow: visible !important;
-  padding-left: 6px !important;
-  padding-right: 6px !important;
+  padding-left: 4px !important;
+  padding-right: 4px !important;
 }
 
 .monaco-workbench .part.panel > .composite.title > .composite-bar-container {
+  flex: 0 1 auto !important;
+  min-width: 0 !important;
+  overflow: hidden !important;
+}
+
+.monaco-workbench .part.panel > .composite.title > .title-actions {
   flex: 1 1 auto !important;
+  min-width: 0 !important;
+  display: flex !important;
+  align-items: center !important;
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
 }
 
 .monaco-workbench .part.panel > .composite.title > .global-actions {
   margin-left: auto !important;
   flex: 0 0 auto !important;
+  display: flex !important;
+  align-items: center !important;
+}
+
+.monaco-workbench .part.panel > .composite.title .monaco-select-box {
+  min-width: 68px !important;
+  max-width: 112px !important;
+  width: auto !important;
+  height: 26px !important;
+  line-height: 24px !important;
+  font-size: 12px !important;
+  padding: 0 18px 0 6px !important;
 }
 
 .monaco-pane-view .pane > .pane-header:not(.hidden) {
@@ -201,12 +230,22 @@ body,
 }
 
 .monaco-workbench .part.sidebar > .composite.title .title-actions,
-.monaco-workbench .part.sidebar > .composite.title .actions-container,
+.monaco-workbench .part.sidebar > .composite.title .actions-container {
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
 .monaco-workbench .part.panel > .composite.title .global-actions .actions-container,
 .monaco-workbench .part.panel > .composite.title .composite-bar-container .actions-container,
+.monaco-workbench .part.panel > .composite.title .title-actions .actions-container,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .editor-actions .actions-container,
 .monaco-workbench .part.editor > .content .editor-group-container > .title .title-actions .actions-container {
-  flex-wrap: wrap !important;
-  max-width: 100% !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  gap: 2px !important;
+  max-width: none !important;
   min-width: 0 !important;
 }
 
@@ -290,11 +329,79 @@ body,
   cursor: pointer !important;
 }
 
-/* Horizontal scrolling for single-row editor tabs & breadcrumbs */
+/* Horizontal scrolling & clean title truncation for single-row editor tabs (D4, D5) */
+.monaco-workbench .part.editor > .content .editor-group-container > .title > .tabs-and-actions-container {
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  overflow: hidden !important;
+}
+
 .monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container {
+  flex: 1 1 0% !important;
+  min-width: 0 !important;
+  flex-wrap: nowrap !important;
   overflow-x: auto !important;
   overflow-y: hidden !important;
   -webkit-overflow-scrolling: touch !important;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab {
+  flex: 0 0 auto !important;
+  width: auto !important;
+  min-width: 92px !important;
+  max-width: 210px !important;
+  padding-left: 8px !important;
+  padding-right: 4px !important;
+  gap: 4px !important;
+  overflow: hidden !important;
+  box-sizing: border-box !important;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab > .tab-label {
+  flex: 1 1 0% !important;
+  min-width: 0 !important;
+  width: auto !important;
+  overflow: hidden !important;
+  padding-right: 4px !important;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.sizing-fit .monaco-icon-label,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.sizing-fit .monaco-icon-label > .monaco-icon-label-container,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab .monaco-icon-label,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab .monaco-icon-label > .monaco-icon-label-container {
+  flex: 1 1 0% !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab > .tab-actions {
+  flex: 0 0 auto !important;
+  width: 28px !important;
+  min-width: 28px !important;
+  margin-left: 2px !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab > .tab-actions .action-label {
+  min-width: 28px !important;
+  min-height: 28px !important;
+  height: 28px !important;
+  padding: 0 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title .editor-actions {
+  flex: 0 0 auto !important;
+  min-width: max-content !important;
+  padding-left: 2px !important;
 }
 
 .monaco-breadcrumbs {
@@ -411,10 +518,49 @@ body,
   overflow-wrap: anywhere !important;
 }
 
-.notifications-toasts {
-  right: 8px !important;
-  left: 8px !important;
+.monaco-workbench > .notifications-toasts {
+  top: auto !important;
+  bottom: 28px !important;
+  right: 6px !important;
+  left: 6px !important;
   width: auto !important;
+  max-width: calc(100vw - 12px) !important;
+  max-height: calc(100vh - 72px) !important;
+  overflow-y: auto !important;
+}
+
+.notification-toast {
+  width: 100% !important;
+  max-width: 100% !important;
+  height: auto !important;
+}
+
+.notification-list-item {
+  padding: 8px 10px !important;
+  box-sizing: border-box !important;
+}
+
+.notification-list-item-main-row {
+  align-items: flex-start !important;
+  gap: 6px !important;
+  min-width: 0 !important;
+}
+
+.notification-list-item-message {
+  flex: 1 1 0% !important;
+  min-width: 0 !important;
+  white-space: normal !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  overflow-wrap: anywhere !important;
+  word-break: break-word !important;
+  max-height: 36vh !important;
+  overflow-y: auto !important;
+  line-height: 1.35 !important;
+}
+
+.notification-list-item-toolbar-container {
+  flex: 0 0 auto !important;
 }
 
 .notification-list-item-details-row,
@@ -446,7 +592,7 @@ body,
 }
 
 .part.sidebar .extension-list-item {
-  padding: 4px 10px 4px 8px !important;
+  padding: 4px 16px 4px 8px !important;
   gap: 8px !important;
 }
 
@@ -1224,17 +1370,15 @@ body,
 
   .monaco-workbench:not(.nosidebar) .part.sidebar > .composite.title .title-label > h2 {
     max-width: 100% !important;
-    white-space: normal !important;
-    overflow-wrap: anywhere !important;
-    word-break: break-word !important;
+    white-space: nowrap !important;
     line-height: 1.25 !important;
     overflow: hidden !important;
-    text-overflow: clip !important;
+    text-overflow: ellipsis !important;
   }
 
   .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-pane-view .pane > .pane-header {
     padding-left: 4px !important;
-    padding-right: 4px !important;
+    padding-right: 12px !important;
   }
 
   .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-pane-view .pane > .pane-header > h3.title {
@@ -1325,16 +1469,16 @@ body,
     background: var(--vscode-focusBorder, #5B9DFF) !important;
   }
 
-  /* Slim left-edge reopen tab visible when drawer is closed (portrait + landscape, >= 32px touch target) */
+  /* Slim unobtrusive lower-left edge reopen tab when drawer is closed (portrait + landscape) */
   html[data-vsc-drawer-mode="true"][data-vsc-drawer-open="false"] [data-vsc-role="sidebar-edge-tab"] {
     display: flex !important;
     position: fixed !important;
     left: env(safe-area-inset-left, 0px) !important;
-    top: 50% !important;
+    top: 76% !important;
     transform: translateY(-50%) !important;
-    width: 32px !important;
-    min-width: 32px !important;
-    height: 76px !important;
+    width: 24px !important;
+    min-width: 24px !important;
+    height: 56px !important;
     padding: 0 !important;
     margin: 0 !important;
     border: none !important;
@@ -1351,21 +1495,23 @@ body,
     display: flex !important;
     align-items: center !important;
     justify-content: center !important;
-    width: 10px !important;
-    height: 52px !important;
+    width: 6px !important;
+    height: 38px !important;
     border-radius: 0 999px 999px 0 !important;
     background: var(--vscode-sideBar-background, #171A21) !important;
     border: 1px solid var(--vscode-sideBar-border, var(--vscode-widget-border, rgba(136, 146, 164, 0.45))) !important;
     border-left: none !important;
+    opacity: 0.72 !important;
     box-sizing: border-box !important;
     box-shadow: none !important;
     pointer-events: none !important;
+    transition: width 120ms ease, opacity 120ms ease !important;
   }
 
   [data-vsc-role="sidebar-edge-indicator"] {
     display: block !important;
-    width: 4px !important;
-    height: 28px !important;
+    width: 3px !important;
+    height: 22px !important;
     border-radius: 999px !important;
     background: var(--vscode-scrollbarSlider-hoverBackground, rgba(154, 160, 170, 0.85)) !important;
     pointer-events: none !important;
@@ -1373,6 +1519,8 @@ body,
 
   [data-vsc-role="sidebar-edge-tab"][data-vsc-rail-state="pressed"] > [data-vsc-role="sidebar-edge-grip"],
   [data-vsc-role="sidebar-edge-tab"][data-vsc-rail-state="dragging"] > [data-vsc-role="sidebar-edge-grip"] {
+    width: 9px !important;
+    opacity: 1 !important;
     border-color: var(--vscode-focusBorder, #5B9DFF) !important;
   }
 
@@ -1383,6 +1531,23 @@ body,
 
   .part.sidebar [data-vsc-role="touch-scrollbar"] {
     right: 10px !important;
+  }
+
+  .monaco-workbench .part.statusbar {
+    padding-left: max(4px, env(safe-area-inset-left, 4px)) !important;
+    padding-right: max(4px, env(safe-area-inset-right, 4px)) !important;
+    box-sizing: border-box !important;
+  }
+
+  .monaco-workbench .part.statusbar > .left-items {
+    flex: 1 1 auto !important;
+    min-width: 0 !important;
+    overflow: hidden !important;
+  }
+
+  .monaco-workbench .part.statusbar > .left-items > .statusbar-item {
+    max-width: 50vw !important;
+    overflow: hidden !important;
   }
 
   .monaco-workbench .part.statusbar .statusbar-item > .statusbar-item-label {
@@ -1439,11 +1604,22 @@ body,
 /* Touch devices: 44px+ hit areas on primary chrome action buttons (exclude .separator hairlines and never inflate pane-header height!), horizontal statusbar */
 @media (pointer: coarse), (max-width: 1024px) {
   .monaco-workbench .part.activitybar .action-item .action-label:not(.separator),
+  .monaco-workbench .part.editor > .content .editor-group-container > .title .editor-actions .action-label:not(.separator) {
+    min-width: 34px !important;
+    min-height: 32px !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+  }
+
   .monaco-workbench .part.sidebar > .composite.title .action-label:not(.separator),
-  .monaco-workbench .part.panel > .composite.title .action-label:not(.separator),
-  .monaco-workbench .part.editor > .content .editor-group-container > .title .action-label:not(.separator) {
-    min-width: 40px !important;
-    min-height: 36px !important;
+  .monaco-workbench .part.panel > .composite.title .action-label:not(.separator) {
+    min-width: 32px !important;
+    min-height: 32px !important;
+    padding: 0 4px !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
   }
 
   .monaco-workbench .monaco-action-bar .action-item .action-label.separator {

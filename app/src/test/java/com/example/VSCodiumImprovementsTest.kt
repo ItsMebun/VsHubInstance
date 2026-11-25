@@ -1291,5 +1291,111 @@ class VSCodiumImprovementsTest {
         assertTrue(mobileCss.contains(".editor-group-watermark > .watermark-container"))
         assertTrue(mobileCss.contains("padding: 16px 12px 28px 12px !important;"))
     }
+
+    @Test
+    fun testIssuesABExtensionExecCurlDnsAndMobileUiFixes() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // A: ensureExtensionsExecutable sets +x on non-executable files under extension bin dirs without creating 0777
+        val tmpRoot = File(context.cacheDir, "ext-exec-test-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val ext1Bin = File(tmpRoot, "kilocode.kilo-code-7.8.32-linux-arm64/bin").apply { mkdirs() }
+            val ext2Bin = File(tmpRoot, "ms-python.vscode-python-envs-1.44.0-linux-arm64/python-env-tools/bin").apply { mkdirs() }
+            val ext3Bin = File(tmpRoot, "sample.ext/node_modules/.bin").apply { mkdirs() }
+            val f1 = File(ext1Bin, "kilo").apply { writeText("stub"); setExecutable(false, false) }
+            val f2 = File(ext2Bin, "pet").apply { writeText("stub"); setExecutable(false, false) }
+            val f3 = File(ext3Bin, "cli").apply { writeText("#!/usr/bin/env node\n"); setExecutable(false, false) }
+            val updated = ServerInstaller.ensureExtensionsExecutable(tmpRoot)
+            assertEquals(3, updated)
+            assertTrue(f1.canExecute())
+            assertTrue(f2.canExecute())
+            assertTrue(f3.canExecute())
+
+            // C1: Managed .curlrc sets cacert, dns-servers, connect-timeout and respects custom user .curlrc
+            val homeDir = File(tmpRoot, "home").apply { mkdirs() }
+            val caFile = File(tmpRoot, "cert.pem").apply { writeText("-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n") }
+            ServerProcess.writeManagedCurlConfig(homeDir, caFile, "8.8.8.8,1.1.1.1")
+            val curlrc = File(homeDir, ".curlrc")
+            assertTrue(curlrc.exists())
+            val curlText = curlrc.readText()
+            assertTrue(curlText.contains("# Managed by VSCodium runtime"))
+            assertTrue(curlText.contains("cacert = "))
+            assertTrue(curlText.contains("dns-servers = \"8.8.8.8,1.1.1.1\""))
+            assertTrue(curlText.contains("connect-timeout = 15"))
+
+            curlrc.writeText("# User custom config\nconnect-timeout = 5\n")
+            ServerProcess.writeManagedCurlConfig(homeDir, caFile, "9.9.9.9")
+            assertTrue(curlrc.readText().startsWith("# User custom config"))
+
+            // C1 & C2: ServerProcess environment sets CURL_HOME and BASH_ENV; seedInstanceHomeFiles writes curl wrapper
+            val toolsDir = File(tmpRoot, "tools").apply { mkdirs() }
+            val etcDir = File(toolsDir, "etc").apply { mkdirs() }
+            File(etcDir, "vscodium-env.sh").writeText("export LANG=en_US.UTF-8\n")
+            ServerInstaller.seedInstanceHomeFiles(toolsDir, homeDir)
+            val vscEnvFile = File(homeDir, ".vscodium-env.sh")
+            assertTrue(vscEnvFile.exists())
+            assertTrue(vscEnvFile.readText().contains("--dns-servers"))
+
+            val serverDir = File(tmpRoot, "server").apply { mkdirs() }
+            val dirs = ServerInstaller.ServerDirs(
+                serverDir = serverDir,
+                homeDir = homeDir,
+                tmpDir = File(tmpRoot, "tmp").apply { mkdirs() },
+                userDataDir = File(tmpRoot, "user-data").apply { mkdirs() },
+                extensionsDir = File(tmpRoot, "extensions").apply { mkdirs() },
+                serverDataDir = File(tmpRoot, "server-data").apply { mkdirs() },
+                workspaceDir = File(tmpRoot, "workspace").apply { mkdirs() },
+                shimFile = File(tmpRoot, "preload-platform-shim.js"),
+                caCertFile = caFile,
+                toolsDir = toolsDir,
+                symlinksExecutable = false
+            )
+            val env = mutableMapOf<String, String>()
+            ServerProcess.applyInstanceEnvironment(
+                env = env,
+                context = context,
+                nativeLibDir = context.applicationInfo.nativeLibraryDir ?: "",
+                nodeExecutable = File("/system/bin/true"),
+                dirs = dirs,
+                maxOldSpaceMb = 256,
+                isDebuggable = true,
+                instance = null
+            )
+            assertEquals(homeDir.absolutePath, env["CURL_HOME"])
+            assertEquals(vscEnvFile.absolutePath, env["BASH_ENV"])
+            assertEquals("1", env["VSCODIUM_FALLBACK_FUNCS"])
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+
+        val shimJs = context.assets.open("shim/preload-platform-shim.js").bufferedReader().use { it.readText() }
+        assertTrue(shimJs.contains("resolveSpawnInvocation"))
+        assertTrue(shimJs.contains("injectShellEnvForDashC"))
+        assertTrue(shimJs.contains("patchWebviewPreIndexHtml"))
+        assertTrue(shimJs.contains("__vscodiumAdaptMobileWebview"))
+        assertTrue(shimJs.contains("SELinux app_data_file"))
+        assertTrue(shimJs.contains("PT_INTERP") || shimJs.contains("elf.interp"))
+
+        // D9: Editor wordWrap indent and top/bottom padding defaults
+        val defaultsJson = org.json.JSONObject(
+            context.assets.open("shim/mobile-defaults.json").bufferedReader().use { it.readText() }
+        )
+        assertEquals("indent", defaultsJson.optString("editor.wrappingIndent"))
+        assertTrue(defaultsJson.optInt("editor.padding.top", 0) >= 8)
+        assertTrue(defaultsJson.optInt("editor.padding.bottom", 0) >= 16)
+
+        // C3, D1, D4, D5, D6, D7, D8, F in CSS/JS
+        val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+        val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+        assertTrue(mobileCss.contains("height: 38px !important;"))
+        assertTrue(mobileCss.contains(".notification-list-item-message"))
+        assertTrue(mobileCss.contains("overflow-wrap: anywhere !important;"))
+        assertTrue(mobileCss.contains(".tab > .tab-actions"))
+        assertTrue(mobileCss.contains("top: 76% !important;"))
+        assertTrue(mobileCss.contains("max-width: 50vw !important;"))
+        assertTrue(mobileJs.contains("targetRight - 16"))
+        assertTrue(mobileJs.contains("window.visualViewport"))
+    }
 }
+
 

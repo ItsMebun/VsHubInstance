@@ -95,6 +95,53 @@ class ServerProcess(
             return cmd
         }
 
+        internal fun resolveSystemDnsServers(context: Context): String? {
+            return try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                    ?: return null
+                val active = cm.activeNetwork ?: return null
+                val props = cm.getLinkProperties(active) ?: return null
+                val addrs = props.dnsServers.mapNotNull { addr ->
+                    val host = addr.hostAddress?.substringBefore('%')?.trim()
+                    if (!host.isNullOrEmpty()) host else null
+                }.distinct()
+                addrs.takeIf { it.isNotEmpty() }?.joinToString(",")
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        internal fun writeManagedCurlConfig(
+            homeDir: File,
+            caCertFile: File?,
+            dnsServers: String?
+        ) {
+            try {
+                val curlrc = File(homeDir, ".curlrc")
+                val managedHeader = "# Managed by VSCodium runtime"
+                if (curlrc.exists() && curlrc.isFile) {
+                    val existing = try { curlrc.readText() } catch (_: Exception) { "" }
+                    if (existing.isNotEmpty() && !existing.startsWith(managedHeader)) {
+                        return
+                    }
+                }
+                val lines = buildList {
+                    add(managedHeader)
+                    if (caCertFile != null && caCertFile.exists() && caCertFile.length() > 0L) {
+                        add("cacert = \"${caCertFile.absolutePath.replace("\"", "\\\"")}\"")
+                    }
+                    if (!dnsServers.isNullOrBlank()) {
+                        add("dns-servers = \"$dnsServers\"")
+                    }
+                    add("connect-timeout = 15")
+                }
+                val nextText = lines.joinToString("\n") + "\n"
+                if (!curlrc.exists() || curlrc.readText() != nextText) {
+                    curlrc.writeText(nextText)
+                }
+            } catch (_: Exception) {}
+        }
+
         internal fun applyInstanceEnvironment(
             env: MutableMap<String, String>,
             context: Context,
@@ -113,6 +160,8 @@ class ServerProcess(
                 }
             }
 
+            ServerInstaller.ensureExtensionsExecutable(dirs.extensionsDir)
+
             val xdgConfigDir = File(dirs.homeDir, ".config").apply { mkdirs() }
             val xdgDataDir = File(dirs.homeDir, ".local/share").apply { mkdirs() }
 
@@ -125,6 +174,8 @@ class ServerProcess(
             }
             val effectiveCaCert = listOf(dirs.toolsCaCertFile, dirs.caCertFile)
                 .firstOrNull { it.exists() && it.length() > 0L }
+            val dnsServers = resolveSystemDnsServers(context)
+            writeManagedCurlConfig(dirs.homeDir, effectiveCaCert, dnsServers)
 
             val pathEntries = buildList {
                 if (dirs.symlinksExecutable && dirs.toolsBinDir.exists()) {
@@ -137,6 +188,7 @@ class ServerProcess(
             }
 
             env["HOME"] = dirs.homeDir.absolutePath
+            env.putIfAbsent("CURL_HOME", dirs.homeDir.absolutePath)
             env["TMPDIR"] = dirs.tmpDir.absolutePath
             env["XDG_CONFIG_HOME"] = xdgConfigDir.absolutePath
             env["XDG_DATA_HOME"] = xdgDataDir.absolutePath
@@ -159,12 +211,18 @@ class ServerProcess(
                 env["GIT_SSL_CAINFO"] = effectiveCaCert.absolutePath
                 env["NODE_EXTRA_CA_CERTS"] = effectiveCaCert.absolutePath
             }
+            if (!dnsServers.isNullOrBlank()) {
+                env["VSCODIUM_DNS_SERVERS"] = dnsServers
+            }
             env["VSCODIUM_NATIVE_LIB_DIR"] = nativeLibDir
             env["VSCODIUM_TOOLS_DIR"] = dirs.toolsDir.absolutePath
             env["VSCODIUM_TOOLS_BIN"] = dirs.toolsBinDir.absolutePath
+            val vscEnvFile = File(dirs.homeDir, ".vscodium-env.sh")
+            if (vscEnvFile.exists()) {
+                env["BASH_ENV"] = vscEnvFile.absolutePath
+            }
             if (!dirs.symlinksExecutable) {
                 env["VSCODIUM_FALLBACK_FUNCS"] = "1"
-                val vscEnvFile = File(dirs.homeDir, ".vscodium-env.sh")
                 if (vscEnvFile.exists()) {
                     env["ENV"] = vscEnvFile.absolutePath
                 }

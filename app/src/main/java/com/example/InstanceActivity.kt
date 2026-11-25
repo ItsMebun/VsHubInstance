@@ -876,11 +876,13 @@ class InstanceActivity : ComponentActivity(),
 
     override fun onThemeColorChanged(cssColor: String) {
         val parsedColor = ThemeColorHelper.parseCssColor(cssColor) ?: return
+        val isDark = !ThemeColorHelper.isLightColor(parsedColor)
         runOnUiThread {
             ThemeColorHelper.saveLastPageColor(this, parsedColor)
             window.decorView.setBackgroundColor(parsedColor)
             container?.setBackgroundColor(parsedColor)
             webView?.setBackgroundColor(parsedColor)
+            touchAccessoryBar?.applyTheme(isDark)
             ThemeColorHelper.applyEdgeToEdgeBarContrast(this, parsedColor)
         }
     }

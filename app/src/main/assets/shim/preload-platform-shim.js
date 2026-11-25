@@ -420,9 +420,372 @@
 
       Object.defineProperty(childProcess, '__vscodiumForkPatched', { value: true });
     }
+
+    // 5b. Wrap child_process spawn/execFile/exec/sync to:
+    //  - Map bundled Bionic CLI tools (bash, sh, rg, git, curl, ssh, node) from VSCODIUM_NATIVE_LIB_DIR
+    //  - Default shell:true to /system/bin/sh (since /bin/sh does not exist on Android)
+    //  - Safely ensure 0755 execute bits (never 0777) & interpret #! scripts directly (bypasses app_data_file EACCES)
+    //  - Preserve real EACCES (-13) on app-data native ELFs while adding clear SELinux W^X + PT_INTERP diagnostics
+    function parseElfDiagnostic(filePath) {
+      let fd = -1;
+      try {
+        fd = fs.openSync(filePath, 'r');
+        const buf = Buffer.alloc(4096);
+        const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+        if (bytesRead < 64) return null;
+        if (buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) return null;
+        const eiClass = buf[4];
+        const eiData = buf[5];
+        if (eiData !== 1) return { isElf: true, eiClass, machine: 0, interp: null };
+        const machine = buf.readUInt16LE(18);
+        let interp = null;
+        if (eiClass === 2) {
+          const phoff = Number(buf.readBigUInt64LE(32));
+          const phentsize = buf.readUInt16LE(54);
+          const phnum = buf.readUInt16LE(56);
+          for (let i = 0; i < phnum; i++) {
+            const off = phoff + i * phentsize;
+            if (off + phentsize > bytesRead) break;
+            const pType = buf.readUInt32LE(off);
+            if (pType === 3) {
+              const pOffset = Number(buf.readBigUInt64LE(off + 8));
+              const pFilesz = Number(buf.readBigUInt64LE(off + 32));
+              if (pOffset + pFilesz <= bytesRead) {
+                interp = buf.slice(pOffset, pOffset + pFilesz).toString('utf8').replace(/\0.*$/, '');
+              } else if (pFilesz > 0 && pFilesz < 512) {
+                const ibuf = Buffer.alloc(pFilesz);
+                const r = fs.readSync(fd, ibuf, 0, pFilesz, pOffset);
+                interp = ibuf.slice(0, r).toString('utf8').replace(/\0.*$/, '');
+              }
+              break;
+            }
+          }
+        }
+        return { isElf: true, eiClass, machine, interp };
+      } catch (_) {
+        return null;
+      } finally {
+        if (fd !== -1) {
+          try { fs.closeSync(fd); } catch (_) {}
+        }
+      }
+    }
+
+    function inspectBinaryFile(filePath) {
+      let fd = -1;
+      try {
+        const st = fs.lstatSync(filePath);
+        if (!st.isFile()) return null;
+        fd = fs.openSync(filePath, 'r');
+        const head = Buffer.alloc(512);
+        const n = fs.readSync(fd, head, 0, head.length, 0);
+        fs.closeSync(fd);
+        fd = -1;
+        if (n >= 4 && head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) {
+          return { kind: 'elf', mode: st.mode, elf: parseElfDiagnostic(filePath) };
+        }
+        if (n >= 2 && head[0] === 0x23 && head[1] === 0x21) {
+          const line = head.slice(0, n).toString('utf8').split(/\r?\n/)[0].slice(2).trim();
+          const parts = line.split(/\s+/).filter(Boolean);
+          let interp = parts[0] || '';
+          let interpArg = parts.length > 1 ? parts.slice(1).join(' ') : '';
+          if ((interp === '/usr/bin/env' || interp === '/bin/env' || interp === 'env') && parts.length > 1) {
+            let idx = 1;
+            if (parts[idx] === '-S' && idx + 1 < parts.length) idx++;
+            interp = parts[idx];
+            interpArg = parts.slice(idx + 1).join(' ');
+          }
+          return { kind: 'shebang', mode: st.mode, interp, interpArg };
+        }
+        return { kind: 'other', mode: st.mode };
+      } catch (_) {
+        return null;
+      } finally {
+        if (fd !== -1) {
+          try { fs.closeSync(fd); } catch (_) {}
+        }
+      }
+    }
+
+    function ensureSafeExecutableMode(filePath, mode) {
+      try {
+        const curMode = typeof mode === 'number' ? mode : fs.statSync(filePath).mode;
+        if ((curMode & 0o111) === 0o111) return false;
+        const safeMode = ((curMode & 0o777) | 0o111) & 0o755;
+        fs.chmodSync(filePath, safeMode);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function mapBundledBinary(file) {
+      if (typeof file !== 'string' || !file) return null;
+      const nativeDir = process.env.VSCODIUM_NATIVE_LIB_DIR || '';
+      const base = path.basename(file);
+      if (file === 'bash' || file === '/bin/bash' || file.endsWith('/tools/bin/bash')) {
+        return resolveAndroidShell(file);
+      }
+      if (file === 'sh' || file === '/bin/sh' || file.endsWith('/tools/bin/sh')) {
+        return resolveAndroidShell(file);
+      }
+      if (file === 'node' && process.execPath && fs.existsSync(process.execPath)) {
+        return process.execPath;
+      }
+      if (!nativeDir) return null;
+      const candidateMap = {
+        rg: 'librg.so',
+        git: 'libt_git.so',
+        curl: 'libt_curl.so',
+        ssh: 'libt_ssh.so',
+        scp: 'libt_scp.so',
+        sftp: 'libt_sftp.so',
+        'ssh-keygen': 'libt_sshkeygen.so',
+        'ssh-agent': 'libt_sshagent.so',
+        'ssh-add': 'libt_sshadd.so',
+        'ssh-keyscan': 'libt_sshkeyscan.so',
+        less: 'libt_less.so'
+      };
+      const mappedName = candidateMap[base];
+      if (!mappedName) return null;
+      if (file === base || file.startsWith('/bin/') || file.startsWith('/usr/bin/') ||
+          (base === 'rg' && file.includes('ripgrep'))) {
+        const full = path.join(nativeDir, mappedName);
+        if (fs.existsSync(full)) return full;
+      }
+      return null;
+    }
+
+    function injectShellEnvForDashC(args, envObj) {
+      if (!Array.isArray(args)) return args;
+      const envMap = envObj || process.env;
+      if (envMap.VSCODIUM_FALLBACK_FUNCS !== '1') return args;
+      const home = envMap.HOME || process.env.HOME;
+      if (!home) return args;
+      const envScript = path.join(home, '.vscodium-env.sh');
+      if (!fs.existsSync(envScript)) return args;
+      const out = args.slice();
+      for (let i = 0; i < out.length - 1; i++) {
+        if (out[i] === '-c' && typeof out[i + 1] === 'string' && !out[i + 1].includes('.vscodium-env.sh')) {
+          out[i + 1] = '. "$HOME/.vscodium-env.sh" 2>/dev/null; ' + out[i + 1];
+          break;
+        }
+      }
+      return out;
+    }
+
+    function resolveSpawnInvocation(file, args, options) {
+      const origFile = typeof file === 'string' ? file : '';
+      let nextFile = origFile;
+      let nextArgs = Array.isArray(args) ? args.slice() : [];
+      const nextOpts = options && typeof options === 'object' ? Object.assign({}, options) : {};
+      let diag = null;
+
+      if (nextOpts.shell === true) {
+        nextOpts.shell = resolveAndroidShell('sh');
+      } else if (typeof nextOpts.shell === 'string') {
+        nextOpts.shell = resolveAndroidShell(nextOpts.shell);
+      }
+
+      if (!nextOpts.shell && origFile) {
+        const mapped = mapBundledBinary(origFile);
+        if (mapped) {
+          nextFile = mapped;
+          if (mapped.endsWith('libt_curl.so') && process.env.VSCODIUM_DNS_SERVERS && !nextArgs.includes('--dns-servers')) {
+            nextArgs = ['--dns-servers', process.env.VSCODIUM_DNS_SERVERS, '--connect-timeout', '15'].concat(nextArgs);
+          }
+        } else if (origFile.includes('/') || path.isAbsolute(origFile)) {
+          const info = inspectBinaryFile(origFile);
+          if (info) {
+            const hadExecBit = (info.mode & 0o111) !== 0;
+            ensureSafeExecutableMode(origFile, info.mode);
+            if (info.kind === 'shebang' && info.interp) {
+              const interpBase = path.basename(info.interp);
+              let resolvedInterp = null;
+              if (interpBase === 'node' || interpBase === 'nodejs') {
+                resolvedInterp = process.execPath;
+              } else if (interpBase === 'sh' || interpBase === 'bash' || interpBase === 'ash' || interpBase === 'dash') {
+                resolvedInterp = resolveAndroidShell(interpBase);
+              } else {
+                resolvedInterp = mapBundledBinary(interpBase);
+              }
+              if (resolvedInterp && fs.existsSync(resolvedInterp)) {
+                const extra = info.interpArg ? [info.interpArg] : [];
+                nextArgs = extra.concat([origFile], nextArgs);
+                nextFile = resolvedInterp;
+              }
+            } else if (info.kind === 'elf') {
+              diag = { kind: 'elf', origFile, hadExecBit, elf: info.elf };
+            }
+          }
+        }
+      }
+
+      const fileBase = path.basename(nextFile);
+      if (fileBase === 'sh' || fileBase === 'bash' || fileBase === 'libt_bash.so' || nextFile === ANDROID_SHELL) {
+        nextArgs = injectShellEnvForDashC(nextArgs, nextOpts.env);
+      }
+
+      return { file: nextFile, args: nextArgs, options: nextOpts, diag };
+    }
+
+    function isAppDataPath(p) {
+      if (typeof p !== 'string') return false;
+      if (p.includes('/data/user/') || p.includes('/data/data/')) return true;
+      const home = process.env.HOME;
+      if (home && p.startsWith(path.dirname(home))) return true;
+      return false;
+    }
+
+    function enrichSpawnError(err, diag, origFile) {
+      if (!err || typeof err !== 'object') return err;
+      const code = err.code;
+      const errno = err.errno;
+      if (code !== 'EACCES' && errno !== -13 && code !== 'ENOENT') return err;
+      const targetPath = (diag && diag.origFile) || err.path || origFile || '';
+      if (!diag || diag.kind !== 'elf') return err;
+
+      const reasons = [];
+      if ((code === 'EACCES' || errno === -13) && isAppDataPath(targetPath)) {
+        reasons.push('Android (targetSdk 34) SELinux app_data_file W^X blocks executing native binaries under writable app data');
+      }
+      if (diag.elf && diag.elf.interp && diag.elf.interp !== '/system/bin/linker64') {
+        reasons.push('binary requires dynamic loader ' + diag.elf.interp + ' (missing on Android Bionic)');
+      }
+      if (!diag.hadExecBit) {
+        reasons.push('extracted file lacked +x mode (repaired to 0755)');
+      }
+      if (reasons.length > 0 && !String(err.message || '').includes('SELinux')) {
+        err.message = String(err.message || (code + ' ' + targetPath)) +
+          ' — Root cause: ' + reasons.join('; ') +
+          '. Ship Android Bionic arm64 lib*.so in nativeLibDir or run via Node/WASM.';
+        if (typeof console !== 'undefined' && console.error) {
+          console.error('[platform-shim] Native spawn failed (' + code + '): ' + targetPath + ' | ' + reasons.join('; '));
+        }
+      }
+      return err;
+    }
+
+    if (!childProcess.__vscodiumSpawnPatched) {
+      const origSpawn = childProcess.spawn;
+      const origExecFile = childProcess.execFile;
+      const origSpawnSync = childProcess.spawnSync;
+      const origExecFileSync = childProcess.execFileSync;
+      const origExec = childProcess.exec;
+      const origExecSync = childProcess.execSync;
+
+      childProcess.spawn = function patchedSpawn(file, args, options) {
+        let resolvedArgs = args;
+        let resolvedOptions = options;
+        if (!Array.isArray(args)) {
+          resolvedOptions = args;
+          resolvedArgs = [];
+        }
+        const res = resolveSpawnInvocation(file, resolvedArgs, resolvedOptions);
+        const child = origSpawn.call(this, res.file, res.args, res.options);
+        if (child && res.diag && typeof child.emit === 'function') {
+          const origEmit = child.emit;
+          child.emit = function patchedEmit(evName, arg0) {
+            if (evName === 'error' && arg0) {
+              arg0 = enrichSpawnError(arg0, res.diag, file);
+            }
+            return origEmit.apply(this, arguments);
+          };
+        }
+        return child;
+      };
+
+      childProcess.execFile = function patchedExecFile(file, args, options, callback) {
+        let a = args;
+        let o = options;
+        let cb = callback;
+        if (typeof a === 'function') {
+          cb = a;
+          o = undefined;
+          a = [];
+        } else if (!Array.isArray(a)) {
+          cb = typeof o === 'function' ? o : undefined;
+          o = a;
+          a = [];
+        } else if (typeof o === 'function') {
+          cb = o;
+          o = undefined;
+        }
+        const res = resolveSpawnInvocation(file, a, o);
+        const wrappedCb = typeof cb === 'function'
+          ? function(err, stdout, stderr) {
+              if (err && res.diag) err = enrichSpawnError(err, res.diag, file);
+              return cb.call(this, err, stdout, stderr);
+            }
+          : undefined;
+        if (wrappedCb) {
+          return origExecFile.call(this, res.file, res.args, res.options, wrappedCb);
+        }
+        return origExecFile.call(this, res.file, res.args, res.options);
+      };
+
+      childProcess.spawnSync = function patchedSpawnSync(file, args, options) {
+        let a = args;
+        let o = options;
+        if (!Array.isArray(a)) {
+          o = a;
+          a = [];
+        }
+        const res = resolveSpawnInvocation(file, a, o);
+        const out = origSpawnSync.call(this, res.file, res.args, res.options);
+        if (out && out.error && res.diag) {
+          out.error = enrichSpawnError(out.error, res.diag, file);
+        }
+        return out;
+      };
+
+      childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
+        let a = args;
+        let o = options;
+        if (!Array.isArray(a)) {
+          o = a;
+          a = [];
+        }
+        const res = resolveSpawnInvocation(file, a, o);
+        try {
+          return origExecFileSync.call(this, res.file, res.args, res.options);
+        } catch (err) {
+          if (res.diag) enrichSpawnError(err, res.diag, file);
+          throw err;
+        }
+      };
+
+      childProcess.exec = function patchedExec(command, options, callback) {
+        let opts = options;
+        let cb = callback;
+        if (typeof opts === 'function') {
+          cb = opts;
+          opts = {};
+        }
+        const nextOpts = Object.assign({}, opts || {});
+        nextOpts.shell = nextOpts.shell ? resolveAndroidShell(String(nextOpts.shell)) : resolveAndroidShell('sh');
+        return cb ? origExec.call(this, command, nextOpts, cb) : origExec.call(this, command, nextOpts);
+      };
+
+      childProcess.execSync = function patchedExecSync(command, options) {
+        const nextOpts = Object.assign({}, options || {});
+        nextOpts.shell = nextOpts.shell ? resolveAndroidShell(String(nextOpts.shell)) : resolveAndroidShell('sh');
+        return origExecSync.call(this, command, nextOpts);
+      };
+
+      Object.defineProperty(childProcess, '__vscodiumSpawnPatched', { value: true });
+      Object.defineProperty(childProcess, '__vscodiumOrigExecFileSync', { value: origExecFileSync });
+      if (typeof globalThis !== 'undefined') {
+        globalThis.__vscodiumSpawnHelpers = {
+          inspectBinaryFile,
+          resolveSpawnInvocation,
+          enrichSpawnError
+        };
+      }
+    }
   } catch (err) {
     if (typeof console !== 'undefined' && console.error) {
-      console.error('[platform-shim] Warning: Could not patch child_process.fork:', err);
+      console.error('[platform-shim] Warning: Could not patch child_process:', err);
     }
   }
 
@@ -486,7 +849,8 @@
             (request === 'node-pty' || request.endsWith('/node-pty') || request.endsWith('/node-pty/lib/index.js')) &&
             exports && typeof exports.spawn === 'function' && !exports.__vscodiumSpawnPatched) {
           const origSpawn = exports.spawn;
-          const cpSync = require('child_process').execFileSync;
+          const cpMod = require('child_process');
+          const cpSync = cpMod.__vscodiumOrigExecFileSync || cpMod.execFileSync;
           const verifiedShellCache = new Map();
 
           function probeShellExecutable(shellPath, env) {
@@ -519,6 +883,7 @@
             }
             let safeFile = resolveAndroidShell(file);
             let safeArgs = Array.isArray(args) ? args.slice() : args;
+            const hasCommandFlag = Array.isArray(safeArgs) && safeArgs.includes('-c');
             if (!probeShellExecutable(safeFile, safeOpt.env)) {
               const fallbackCandidates = [getBundledBashPath(), ANDROID_SHELL].filter(Boolean);
               let picked = false;
@@ -526,7 +891,7 @@
                 if (fb !== safeFile && probeShellExecutable(fb, safeOpt.env)) {
                   console.warn('[platform-shim] Falling back terminal shell from ' + safeFile + ' to ' + fb);
                   safeFile = fb;
-                  if (fb === ANDROID_SHELL) {
+                  if (fb === ANDROID_SHELL && !hasCommandFlag) {
                     safeArgs = ['-i'];
                   }
                   picked = true;
@@ -535,11 +900,37 @@
               }
               if (!picked && fs.existsSync(ANDROID_SHELL)) {
                 safeFile = ANDROID_SHELL;
-                safeArgs = ['-i'];
+                if (!hasCommandFlag) {
+                  safeArgs = ['-i'];
+                }
               }
             }
             if (safeOpt.env) {
               safeOpt.env.SHELL = safeFile;
+              if (!safeOpt.env.CURL_HOME && (safeOpt.env.HOME || process.env.HOME)) {
+                safeOpt.env.CURL_HOME = safeOpt.env.HOME || process.env.HOME;
+              }
+              if (!safeOpt.env.VSCODIUM_DNS_SERVERS && process.env.VSCODIUM_DNS_SERVERS) {
+                safeOpt.env.VSCODIUM_DNS_SERVERS = process.env.VSCODIUM_DNS_SERVERS;
+              }
+            }
+            if (hasCommandFlag) {
+              try {
+                const envMap = safeOpt.env || process.env;
+                if (envMap.VSCODIUM_FALLBACK_FUNCS === '1') {
+                  const home = envMap.HOME || process.env.HOME;
+                  if (home && fs.existsSync(path.join(home, '.vscodium-env.sh'))) {
+                    const nextArgs = safeArgs.slice();
+                    for (let i = 0; i < nextArgs.length - 1; i++) {
+                      if (nextArgs[i] === '-c' && typeof nextArgs[i + 1] === 'string' && !nextArgs[i + 1].includes('.vscodium-env.sh')) {
+                        nextArgs[i + 1] = '. "$HOME/.vscodium-env.sh" 2>/dev/null; ' + nextArgs[i + 1];
+                        break;
+                      }
+                    }
+                    safeArgs = nextArgs;
+                  }
+                }
+              } catch (_) {}
             }
             const ptyProc = origSpawn.call(this, safeFile, safeArgs, safeOpt);
             if (ptyProc && typeof ptyProc.onExit === 'function') {
@@ -730,8 +1121,267 @@
           return patched;
         }
 
+        const WEBVIEW_MOBILE_CSS = [
+          '/* VSCodium mobile responsive extension webview styles (D2, D3, D10) */',
+          'html, body { max-width: 100%; overflow-x: hidden; box-sizing: border-box; }',
+          'pre, code, kbd, samp { max-width: 100%; }',
+          'pre { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-height: 45vh; overflow-y: auto; }',
+          '[role="alert"], .error, [class*="error" i], [data-vsc-error-box="true"] {',
+          '  max-width: 100% !important;',
+          '  box-sizing: border-box !important;',
+          '  overflow-wrap: anywhere !important;',
+          '  word-break: break-word !important;',
+          '}',
+          '[data-vsc-copy-err-btn="true"] {',
+          '  display: inline-flex; align-items: center; justify-content: center;',
+          '  min-height: 32px; min-width: 64px; margin-top: 8px; padding: 4px 10px;',
+          '  border-radius: 6px; border: 1px solid var(--vscode-button-border, var(--vscode-widget-border, rgba(128,128,128,0.4)));',
+          '  background: var(--vscode-button-secondaryBackground, rgba(128,128,128,0.22));',
+          '  color: var(--vscode-button-secondaryForeground, var(--vscode-editor-foreground));',
+          '  font-size: 12px; font-weight: 500; cursor: pointer;',
+          '}',
+          '#scroll-to-top {',
+          '  right: 8px !important; bottom: 8px !important;',
+          '  width: 28px !important; height: 28px !important;',
+          '  opacity: 0.72 !important;',
+          '}',
+          '@media (max-width: 640px) {',
+          '  body { padding-left: 12px !important; padding-right: 12px !important; }',
+          '  input, select, textarea, button { max-width: 100%; box-sizing: border-box; }',
+          '  [data-vsc-webview-split="true"] {',
+          '    display: flex !important; flex-direction: column !important;',
+          '    width: 100% !important; max-width: 100% !important;',
+          '    min-width: 0 !important; height: auto !important;',
+          '  }',
+          '  [data-vsc-webview-nav="true"] {',
+          '    display: flex !important; flex-direction: row !important; flex-wrap: nowrap !important;',
+          '    overflow-x: auto !important; overflow-y: hidden !important;',
+          '    width: 100% !important; max-width: 100% !important; min-width: 0 !important;',
+          '    flex: 0 0 auto !important; gap: 6px !important;',
+          '    padding: 6px 4px !important; border-right: none !important;',
+          '    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.25)) !important;',
+          '  }',
+          '  [data-vsc-webview-nav="true"] > * { flex: 0 0 auto !important; width: auto !important; white-space: nowrap !important; }',
+          '  [data-vsc-webview-main="true"] {',
+          '    width: 100% !important; max-width: 100% !important;',
+          '    min-width: 0 !important; flex: 1 1 auto !important;',
+          '  }',
+          '  [data-vsc-compact-btn="true"] { white-space: nowrap !important; flex-shrink: 0 !important; }',
+          '}',
+          '@media (pointer: coarse) and (max-width: 640px) {',
+          '  input ~ kbd, label kbd, button kbd, [class*="shortcut" i] kbd, [class*="keybind" i] kbd { display: none !important; }',
+          '}'
+        ].join('\n');
+
+        const WEBVIEW_MOBILE_HELPER_FN = `
+function __vscodiumAdaptMobileWebview(doc, win) {
+  try {
+    if (!doc || !doc.documentElement) return;
+    if (!doc.getElementById('_vscodiumMobileWebview')) {
+      var st = doc.createElement('style');
+      st.id = '_vscodiumMobileWebview';
+      var nonceEl = doc.querySelector('style[nonce], script[nonce]');
+      var nonceVal = nonceEl && nonceEl.getAttribute('nonce');
+      if (!nonceVal) {
+        var cspMeta = doc.querySelector('meta[http-equiv="Content-Security-Policy"]');
+        var cspStr = cspMeta ? (cspMeta.getAttribute('content') || '') : '';
+        var nm = cspStr.match(/nonce-([^'\\s;]+)/);
+        if (nm) nonceVal = nm[1];
+      }
+      if (nonceVal) st.setAttribute('nonce', nonceVal);
+      st.textContent = ${JSON.stringify(WEBVIEW_MOBILE_CSS)};
+      if (doc.head) doc.head.appendChild(st);
+    }
+    var runLayoutAdapt = function() {
+      try {
+        var vw = (win && win.innerWidth) || (doc.documentElement && doc.documentElement.clientWidth) || 0;
+        var prevNav = doc.querySelectorAll('[data-vsc-webview-split],[data-vsc-webview-nav],[data-vsc-webview-main]');
+        for (var k = 0; k < prevNav.length; k++) {
+          prevNav[k].removeAttribute('data-vsc-webview-split');
+          prevNav[k].removeAttribute('data-vsc-webview-nav');
+          prevNav[k].removeAttribute('data-vsc-webview-main');
+        }
+        if (vw > 0 && vw <= 640 && doc.body) {
+          var candidates = doc.querySelectorAll('div, section, main');
+          for (var i = 0; i < candidates.length; i++) {
+            var parent = candidates[i];
+            if (!parent.children || parent.children.length < 2 || parent.children.length > 3) continue;
+            var cs = win.getComputedStyle(parent);
+            if (!cs || (cs.display !== 'flex' && cs.display !== 'grid')) continue;
+            if (cs.display === 'flex' && cs.flexDirection && cs.flexDirection.indexOf('column') === 0) continue;
+            var c0 = parent.children[0];
+            var c1 = parent.children[1];
+            var r0 = c0.getBoundingClientRect();
+            var r1 = c1.getBoundingClientRect();
+            if (r0.height > 120 && r0.width > vw * 0.25 && r0.width < vw * 0.85 && Math.abs(r0.top - r1.top) < 40 && r1.left >= r0.right - 8) {
+              var hasNavSignal = !!(c0.querySelector('[role="tab"], [role="tablist"], button, a, nav') || c0.tagName === 'ASIDE' || c0.tagName === 'NAV');
+              if (hasNavSignal) {
+                parent.setAttribute('data-vsc-webview-split', 'true');
+                c0.setAttribute('data-vsc-webview-nav', 'true');
+                c1.setAttribute('data-vsc-webview-main', 'true');
+                break;
+              }
+            }
+          }
+          var btns = doc.querySelectorAll('button');
+          for (var b = 0; b < btns.length; b++) {
+            var txt = (btns[b].textContent || '').trim();
+            if (txt.length > 0 && txt.length <= 14) {
+              btns[b].setAttribute('data-vsc-compact-btn', 'true');
+            }
+          }
+        }
+        var errBlocks = doc.querySelectorAll('pre, [role="alert"], [class*="error" i]');
+        for (var e = 0; e < errBlocks.length; e++) {
+          var blk = errBlocks[e];
+          if (blk.querySelector('[data-vsc-copy-err-btn="true"]') || blk.getAttribute('data-vsc-err-wired') === 'true') continue;
+          var text = (blk.innerText || blk.textContent || '').trim();
+          if (text.length < 24 || (!text.includes('EACCES') && !text.includes('spawn ') && !text.includes('Server connection failed'))) continue;
+          blk.setAttribute('data-vsc-err-wired', 'true');
+          blk.setAttribute('data-vsc-error-box', 'true');
+          var copyBtn = doc.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.setAttribute('data-vsc-copy-err-btn', 'true');
+          copyBtn.textContent = 'Copy error';
+          (function(capturedText, btn) {
+            btn.addEventListener('click', function() {
+              try {
+                if (win.navigator && win.navigator.clipboard && win.navigator.clipboard.writeText) {
+                  win.navigator.clipboard.writeText(capturedText);
+                }
+                btn.textContent = 'Copied';
+                setTimeout(function() { btn.textContent = 'Copy error'; }, 1500);
+              } catch (_) {}
+            });
+          })(text, copyBtn);
+          blk.appendChild(copyBtn);
+        }
+      } catch (_) {}
+    };
+    runLayoutAdapt();
+    setTimeout(runLayoutAdapt, 180);
+    setTimeout(runLayoutAdapt, 600);
+    if (win && !win.__vscodiumWebviewResizeWired) {
+      win.__vscodiumWebviewResizeWired = true;
+      win.addEventListener('resize', function() { setTimeout(runLayoutAdapt, 60); }, { passive: true });
+    }
+  } catch (_) {}
+}
+`;
+
+        function patchWebviewPreIndexHtml(html) {
+          if (!html || !html.includes('toContentHtml(data)') || html.includes('__vscodiumAdaptMobileWebview')) {
+            return html;
+          }
+          const scriptMatch = html.match(/(<script\s+async\s+type="module">)([\s\S]*?)(<\/script>)/i);
+          if (!scriptMatch) return html;
+          let scriptBody = scriptMatch[2];
+          const toContentTarget = "return '<!DOCTYPE html>\\n' + newDocument.documentElement.outerHTML;";
+          const onLoadHookTarget = 'unloadMonitor.onIframeLoaded(newFrame);';
+          if (!scriptBody.includes(toContentTarget) || !scriptBody.includes(onLoadHookTarget)) {
+            return html;
+          }
+          scriptBody = scriptBody
+            .replace(toContentTarget, 'try { __vscodiumAdaptMobileWebview(newDocument, null); } catch (_) {}\n\t\t\t' + toContentTarget)
+            .replace(onLoadHookTarget, onLoadHookTarget + '\n\t\t\t\t\ttry { __vscodiumAdaptMobileWebview(newFrame.contentDocument, contentWindow); } catch (_) {}')
+            + '\n' + WEBVIEW_MOBILE_HELPER_FN;
+
+          const crypto = require('crypto');
+          const nextHash = crypto.createHash('sha256').update(scriptBody, 'utf8').digest('base64');
+          let nextHtml = html.replace(
+            /(<script\s+async\s+type="module">)([\s\S]*?)(<\/script>)/i,
+            function(_m, openTag, _oldBody, closeTag) {
+              return openTag + scriptBody + closeTag;
+            }
+          );
+          nextHtml = nextHtml.replace(
+            /(<meta\s+http-equiv="Content-Security-Policy"[^>]*script-src\s+['"])sha256-[A-Za-z0-9+/=]+(['"])/i,
+            '$1sha256-' + nextHash + '$2'
+          );
+          return nextHtml;
+        }
+
         const PRE_STATIC_RE = /^\/[^/]+\/static\/out\/vs\/workbench\/contrib\/webview\/browser\/pre\/.*$/;
         const WEBVIEW_HOST_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.localhost(?::\d+)?$/i;
+
+        function bufferAndPatchHtmlResponse(res, transformFn) {
+          const origSetHeader = res.setHeader.bind(res);
+          const origWriteHead = res.writeHead.bind(res);
+          const origWrite = res.write.bind(res);
+          const origEnd = res.end.bind(res);
+          let shouldBufferHtml = false;
+          let pendingWriteHeadArgs = null;
+          const chunks = [];
+
+          res.setHeader = function(name, value) {
+            if (typeof name === 'string' && name.toLowerCase() === 'content-security-policy') {
+              value = patchCspHeaderValue(value);
+            }
+            return origSetHeader(name, value);
+          };
+
+          res.writeHead = function(statusCode, statusMessage, headersObj) {
+            let msg = statusMessage;
+            let hdrs = headersObj;
+            if (typeof statusMessage === 'object' && statusMessage !== null) {
+              hdrs = statusMessage;
+              msg = undefined;
+            }
+            if (hdrs) {
+              for (const key of Object.keys(hdrs)) {
+                if (key.toLowerCase() === 'content-security-policy') {
+                  hdrs[key] = patchCspHeaderValue(hdrs[key]);
+                }
+              }
+            }
+            const ct = (hdrs && (hdrs['Content-Type'] || hdrs['content-type'])) ||
+              res.getHeader('content-type') || '';
+            if (statusCode === 200 && String(ct).toLowerCase().includes('text/html')) {
+              shouldBufferHtml = true;
+              if (hdrs) {
+                delete hdrs['Content-Length'];
+                delete hdrs['content-length'];
+              }
+              res.removeHeader('content-length');
+              pendingWriteHeadArgs = msg !== undefined
+                ? [statusCode, msg, hdrs]
+                : (hdrs ? [statusCode, hdrs] : [statusCode]);
+              return res;
+            }
+            return origWriteHead.apply(res, arguments);
+          };
+
+          res.write = function(chunk, encoding, cb) {
+            if (shouldBufferHtml) {
+              if (chunk) {
+                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof encoding === 'string' ? encoding : 'utf8'));
+              }
+              if (typeof encoding === 'function') encoding();
+              else if (typeof cb === 'function') cb();
+              return true;
+            }
+            return origWrite(chunk, encoding, cb);
+          };
+
+          res.end = function(chunk, encoding, cb) {
+            if (shouldBufferHtml) {
+              if (chunk && typeof chunk !== 'function') {
+                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof encoding === 'string' ? encoding : 'utf8'));
+              }
+              const html = Buffer.concat(chunks).toString('utf8');
+              const patched = transformFn(html);
+              const buf = Buffer.from(patched, 'utf8');
+              if (pendingWriteHeadArgs) {
+                origWriteHead.apply(res, pendingWriteHeadArgs);
+                pendingWriteHeadArgs = null;
+              }
+              if (typeof chunk === 'function') return origEnd(buf, chunk);
+              if (typeof encoding === 'function') return origEnd(buf, encoding);
+              return origEnd(buf, cb);
+            }
+            return origEnd(chunk, encoding, cb);
+          };
+        }
 
         function wrapRequestListener(listener) {
           if (typeof listener !== 'function') return listener;
@@ -751,6 +1401,9 @@
                   req.headers.cookie = existing ? existing + '; vscode-tkn=' + tok : 'vscode-tkn=' + tok;
                 }
               }
+              if (req.method === 'GET' && pathname.endsWith('/pre/index.html')) {
+                bufferAndPatchHtmlResponse(res, patchWebviewPreIndexHtml);
+              }
               return listener.call(this, req, res);
             }
 
@@ -760,84 +1413,31 @@
 
             const port = (req.socket && req.socket.localPort) ||
               parseInt(process.env.VSCODIUM_SERVER_PORT || '0', 10) || 0;
-
-            const origSetHeader = res.setHeader.bind(res);
-            const origWriteHead = res.writeHead.bind(res);
-            const origWrite = res.write.bind(res);
-            const origEnd = res.end.bind(res);
-
-            let shouldBufferHtml = false;
-            let pendingWriteHeadArgs = null;
-            const chunks = [];
-
-            res.setHeader = function(name, value) {
-              if (typeof name === 'string' && name.toLowerCase() === 'content-security-policy') {
-                value = patchCspHeaderValue(value);
-              }
-              return origSetHeader(name, value);
-            };
-
-            res.writeHead = function(statusCode, statusMessage, headersObj) {
-              let msg = statusMessage;
-              let hdrs = headersObj;
-              if (typeof statusMessage === 'object' && statusMessage !== null) {
-                hdrs = statusMessage;
-                msg = undefined;
-              }
-              if (hdrs) {
-                for (const key of Object.keys(hdrs)) {
-                  if (key.toLowerCase() === 'content-security-policy') {
-                    hdrs[key] = patchCspHeaderValue(hdrs[key]);
+            if (port > 0) {
+              bufferAndPatchHtmlResponse(res, function(html) {
+                return patchWorkbenchHtml(html, port);
+              });
+            } else {
+              const origSetHeader = res.setHeader.bind(res);
+              const origWriteHead = res.writeHead.bind(res);
+              res.setHeader = function(name, value) {
+                if (typeof name === 'string' && name.toLowerCase() === 'content-security-policy') {
+                  value = patchCspHeaderValue(value);
+                }
+                return origSetHeader(name, value);
+              };
+              res.writeHead = function(statusCode, statusMessage, headersObj) {
+                const hdrs = (typeof statusMessage === 'object' && statusMessage !== null) ? statusMessage : headersObj;
+                if (hdrs) {
+                  for (const key of Object.keys(hdrs)) {
+                    if (key.toLowerCase() === 'content-security-policy') {
+                      hdrs[key] = patchCspHeaderValue(hdrs[key]);
+                    }
                   }
                 }
-              }
-              const ct = (hdrs && (hdrs['Content-Type'] || hdrs['content-type'])) ||
-                res.getHeader('content-type') || '';
-              if (statusCode === 200 && String(ct).toLowerCase().includes('text/html') && port > 0) {
-                shouldBufferHtml = true;
-                if (hdrs) {
-                  delete hdrs['Content-Length'];
-                  delete hdrs['content-length'];
-                }
-                res.removeHeader('content-length');
-                pendingWriteHeadArgs = msg !== undefined
-                  ? [statusCode, msg, hdrs]
-                  : (hdrs ? [statusCode, hdrs] : [statusCode]);
-                return res;
-              }
-              return origWriteHead.apply(res, arguments);
-            };
-
-            res.write = function(chunk, encoding, cb) {
-              if (shouldBufferHtml) {
-                if (chunk) {
-                  chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof encoding === 'string' ? encoding : 'utf8'));
-                }
-                if (typeof encoding === 'function') encoding();
-                else if (typeof cb === 'function') cb();
-                return true;
-              }
-              return origWrite(chunk, encoding, cb);
-            };
-
-            res.end = function(chunk, encoding, cb) {
-              if (shouldBufferHtml) {
-                if (chunk && typeof chunk !== 'function') {
-                  chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof encoding === 'string' ? encoding : 'utf8'));
-                }
-                const html = Buffer.concat(chunks).toString('utf8');
-                const patched = patchWorkbenchHtml(html, port);
-                const buf = Buffer.from(patched, 'utf8');
-                if (pendingWriteHeadArgs) {
-                  origWriteHead.apply(res, pendingWriteHeadArgs);
-                  pendingWriteHeadArgs = null;
-                }
-                if (typeof chunk === 'function') return origEnd(buf, chunk);
-                if (typeof encoding === 'function') return origEnd(buf, encoding);
-                return origEnd(buf, cb);
-              }
-              return origEnd(chunk, encoding, cb);
-            };
+                return origWriteHead.apply(res, arguments);
+              };
+            }
 
             return listener.call(this, req, res);
           };
@@ -862,6 +1462,9 @@
           return server;
         };
         Object.defineProperty(http, '__vscodiumWebviewPatched', { value: true });
+        if (typeof globalThis !== 'undefined') {
+          globalThis.__vscodiumPatchWebviewPreIndexHtml = patchWebviewPreIndexHtml;
+        }
       }
     } catch (err) {
       if (typeof console !== 'undefined' && console.error) {
@@ -871,13 +1474,14 @@
   }
 
   if (typeof globalThis !== 'undefined') {
-    globalThis.__vscodiumPlatformShim = {
+    globalThis.__vscodiumPlatformShim = Object.assign({
       resolveAndroidShell,
       sanitizeWorkerExecArgv,
       buildWorkerEnv,
       findPtySoPath,
       WorkerAsChildProcess,
+      patchWebviewPreIndexHtml: globalThis.__vscodiumPatchWebviewPreIndexHtml || null,
       shimFile: __filename
-    };
+    }, globalThis.__vscodiumSpawnHelpers || {});
   }
 })();

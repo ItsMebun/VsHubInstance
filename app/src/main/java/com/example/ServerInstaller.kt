@@ -789,6 +789,31 @@ object ServerInstaller {
         }
     }
 
+    internal fun ensureExtensionsExecutable(extensionsDir: File): Int {
+        if (!extensionsDir.exists() || !extensionsDir.isDirectory) return 0
+        var updated = 0
+        val extDirs = extensionsDir.listFiles() ?: return 0
+        val relBinDirs = listOf("bin", "python-env-tools/bin", "node_modules/.bin", "dist/bin", "scripts")
+        for (extDir in extDirs) {
+            if (!extDir.isDirectory) continue
+            for (rel in relBinDirs) {
+                val binDir = File(extDir, rel)
+                if (!binDir.exists() || !binDir.isDirectory) continue
+                val children = binDir.listFiles() ?: continue
+                for (entry in children) {
+                    if (entry.isFile && !entry.canExecute()) {
+                        try {
+                            if (entry.setExecutable(true, false)) {
+                                updated++
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+        }
+        return updated
+    }
+
     internal fun seedInstanceHomeFiles(toolsDir: File, homeDir: File) {
         homeDir.mkdirs()
         val etcDir = File(toolsDir, "etc")
@@ -798,9 +823,13 @@ object ServerInstaller {
         val srcEnv = File(etcDir, "vscodium-env.sh")
         val destEnv = File(homeDir, ".vscodium-env.sh")
         if (srcEnv.exists() && srcEnv.isFile) {
-            val content = srcEnv.readBytes()
-            if (!destEnv.exists() || !destEnv.readBytes().contentEquals(content)) {
-                destEnv.writeBytes(content)
+            val baseContent = srcEnv.readText(Charsets.UTF_8)
+            val dnsWrapper = "\nif [ -n \"\${VSCODIUM_DNS_SERVERS:-}\" ] && [ -n \"\${VSCODIUM_FALLBACK_FUNCS:-}\" ] && [ -n \"\${VSCODIUM_NATIVE_LIB_DIR:-}\" ] && [ -x \"\${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so\" ]; then\n" +
+                "  curl() { \"\${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so\" --dns-servers \"\${VSCODIUM_DNS_SERVERS}\" --connect-timeout 15 \"\$@\"; }\n" +
+                "fi\n"
+            val desired = (baseContent.trimEnd() + "\n" + dnsWrapper).toByteArray(Charsets.UTF_8)
+            if (!destEnv.exists() || !destEnv.readBytes().contentEquals(desired)) {
+                destEnv.writeBytes(desired)
             }
         }
 

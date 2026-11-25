@@ -269,7 +269,13 @@ if [ -n "${VSCODIUM_FALLBACK_FUNCS:-}" ] && [ -n "${VSCODIUM_NATIVE_LIB_DIR:-}" 
     done
   fi
   [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_git.so" ] && git() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_git.so" "$@"; }
-  [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so" ] && curl() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so" "$@"; }
+  if [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so" ]; then
+    if [ -n "${VSCODIUM_DNS_SERVERS:-}" ]; then
+      curl() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so" --dns-servers "${VSCODIUM_DNS_SERVERS}" --connect-timeout 15 "$@"; }
+    else
+      curl() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so" --connect-timeout 15 "$@"; }
+    fi
+  fi
   [ -x "${VSCODIUM_NATIVE_LIB_DIR}/librg.so" ] && rg() { "${VSCODIUM_NATIVE_LIB_DIR}/librg.so" "$@"; }
   [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_ssh.so" ] && ssh() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_ssh.so" "$@"; }
   [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_scp.so" ] && scp() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_scp.so" "$@"; }

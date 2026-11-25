@@ -300,20 +300,19 @@
     }
     handle.style.display = 'flex';
 
+    var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
+    var sRect = sidebar ? sidebar.getBoundingClientRect() : null;
+    var baseLeft = (sRect && sRect.left > 0) ? sRect.left : 0;
     var targetRight;
     if (typeof overrideWidth === 'number') {
-      targetRight = overrideWidth;
+      targetRight = baseLeft + overrideWidth;
+    } else if (sRect && sRect.width > 20) {
+      targetRight = sRect.right;
     } else {
-      var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
-      if (sidebar) {
-        var sRect = sidebar.getBoundingClientRect();
-        targetRight = sRect.width > 20 ? sRect.right : resolveSidebarWidthPx(getOrientationKey());
-      } else {
-        targetRight = resolveSidebarWidthPx(getOrientationKey());
-      }
+      targetRight = baseLeft + resolveSidebarWidthPx(getOrientationKey());
     }
     var maxLeft = Math.max(0, window.innerWidth - 32);
-    var leftPx = Math.max(0, Math.min(maxLeft, Math.round(targetRight - 14)));
+    var leftPx = Math.max(0, Math.min(maxLeft, Math.round(targetRight - 16)));
     handle.style.left = leftPx + 'px';
   }
 
@@ -1072,6 +1071,17 @@
   window.addEventListener('orientationchange', function() {
     setTimeout(forceLayoutRecompute, 150);
   }, { passive: true });
+  if (window.visualViewport) {
+    var vpTimer = null;
+    window.visualViewport.addEventListener('resize', function() {
+      if (vpTimer) clearTimeout(vpTimer);
+      vpTimer = setTimeout(function() {
+        if (!FORCE_LAYOUT_GUARD) {
+          forceLayoutRecompute();
+        }
+      }, 100);
+    }, { passive: true });
+  }
   window.addEventListener('mousedown', function() {
     wireContextViewBlocks();
   }, { capture: false, passive: true });
