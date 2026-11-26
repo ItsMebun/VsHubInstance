@@ -64,21 +64,45 @@ if command -v readelf >/dev/null 2>&1; then
         # Check DT_NEEDED
         NEEDED_LIBS=$(readelf -d "${f}" | grep 'NEEDED' | sed -n 's/.*\[\(.*\)\]/\1/p' || true)
         for needed in ${NEEDED_LIBS}; do
-            # Check if needed is system lib or present in available libs
+            # Check if needed is system lib, present in available libs, or mapped glibc runtime lib for libg_*.so
             is_valid=false
-            for sys in ${SYSTEM_LIBS}; do
-                if [[ "${needed}" == "${sys}" ]]; then
-                    is_valid=true
-                    break
+            if [[ "${bname}" == libg_*.so ]]; then
+                case "${needed}" in
+                    ld-linux-aarch64.so.1) mapped="libg_ld.so" ;;
+                    libc.so.6) mapped="libg_c.so" ;;
+                    libm.so.6) mapped="libg_m.so" ;;
+                    libpthread.so.0) mapped="libg_pthread.so" ;;
+                    libdl.so.2) mapped="libg_dl.so" ;;
+                    librt.so.1) mapped="libg_rt.so" ;;
+                    libresolv.so.2) mapped="libg_resolv.so" ;;
+                    libutil.so.1) mapped="libg_util.so" ;;
+                    libnss_files.so.2) mapped="libg_nss_files.so" ;;
+                    libnss_dns.so.2) mapped="libg_nss_dns.so" ;;
+                    *) mapped="" ;;
+                esac
+                if [[ -n "${mapped}" ]]; then
+                    for av in ${AVAILABLE_LIBS}; do
+                        if [[ "${mapped}" == "${av}" ]]; then
+                            is_valid=true
+                            break
+                        fi
+                    done
                 fi
-            done
-            if [[ "${is_valid}" != "true" ]]; then
-                for av in ${AVAILABLE_LIBS}; do
-                    if [[ "${needed}" == "${av}" ]]; then
+            else
+                for sys in ${SYSTEM_LIBS}; do
+                    if [[ "${needed}" == "${sys}" ]]; then
                         is_valid=true
                         break
                     fi
                 done
+                if [[ "${is_valid}" != "true" ]]; then
+                    for av in ${AVAILABLE_LIBS}; do
+                        if [[ "${needed}" == "${av}" ]]; then
+                            is_valid=true
+                            break
+                        fi
+                    done
+                fi
             fi
 
             if [[ "${is_valid}" != "true" ]]; then

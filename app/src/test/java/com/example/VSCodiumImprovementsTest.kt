@@ -1403,6 +1403,88 @@ class VSCodiumImprovementsTest {
         assertTrue(preloadShim.contains("Server connection failed: Unable to connect to background CLI service."))
         assertTrue(preloadShim.contains("data-vsc-webview-split"))
     }
+
+    @Test
+    fun testPhase2GlibcSymlinkFarmEnvAndTrampolineHooks() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempRoot = File(context.cacheDir, "phase2-glibc-test-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val nativeDir = File(tempRoot, "native").apply { mkdirs() }
+            ServerInstaller.GLIBC_LIB_LINKS.values.distinct().forEach { soName ->
+                File(nativeDir, soName).writeText("ELF_GLIBC_$soName")
+            }
+            val fakeNode = File(nativeDir, "libnode.so").apply { writeText("ELF_NODE") }
+
+            val filesRoot = File(tempRoot, "files").apply { mkdirs() }
+            val homeDir = File(filesRoot, "home").apply { mkdirs() }
+
+            ServerInstaller.toolsExecTestOverride = { _, _ -> true }
+            val toolsDirs = ServerInstaller.ensureToolsInstalled(
+                context = context,
+                nativeLibDir = nativeDir.absolutePath,
+                homeDir = homeDir,
+                filesDir = filesRoot
+            )
+
+            assertTrue("tools/glibc-lib directory must be created", toolsDirs.glibcLibDir.exists())
+            assertEquals(10, ServerInstaller.GLIBC_LIB_LINKS.size)
+            for ((soname, soName) in ServerInstaller.GLIBC_LIB_LINKS) {
+                val linkFile = File(toolsDirs.glibcLibDir, soname)
+                assertTrue("Expected glibc symlink $soname", java.nio.file.Files.isSymbolicLink(linkFile.toPath()))
+                assertEquals(File(nativeDir, soName).canonicalPath, linkFile.canonicalPath)
+                assertTrue("Expected $soName to be marked executable", File(nativeDir, soName).canExecute())
+            }
+
+            val serverDirs = ServerInstaller.ServerDirs(
+                serverDir = File(filesRoot, "server").apply { mkdirs() },
+                homeDir = homeDir,
+                tmpDir = File(filesRoot, "tmp").apply { mkdirs() },
+                userDataDir = File(filesRoot, "user-data").apply { mkdirs() },
+                extensionsDir = File(filesRoot, "extensions").apply { mkdirs() },
+                serverDataDir = File(filesRoot, "server-data").apply { mkdirs() },
+                workspaceDir = File(filesRoot, "workspace").apply { mkdirs() },
+                shimFile = File(filesRoot, "preload-platform-shim.js").apply { writeText("") },
+                caCertFile = File(filesRoot, "ca.pem").apply { writeText("CA") },
+                toolsDir = toolsDirs.toolsDir,
+                toolsBinDir = toolsDirs.toolsBinDir,
+                gitExecDir = toolsDirs.gitExecDir,
+                terminfoDir = toolsDirs.terminfoDir,
+                gitTemplateDir = toolsDirs.gitTemplateDir,
+                toolsCaCertFile = toolsDirs.toolsCaCertFile,
+                glibcLibDir = toolsDirs.glibcLibDir,
+                symlinksExecutable = true
+            )
+
+            val env = linkedMapOf<String, String>()
+            ServerProcess.applyInstanceEnvironment(
+                env = env,
+                context = context,
+                nativeLibDir = nativeDir.absolutePath,
+                nodeExecutable = fakeNode,
+                dirs = serverDirs,
+                maxOldSpaceMb = 256,
+                isDebuggable = false,
+                instance = null
+            )
+
+            assertEquals(toolsDirs.glibcLibDir.absolutePath, env["VSCODIUM_GLIBC_LIB_DIR"])
+            assertEquals(File(nativeDir, "libg_ld.so").absolutePath, env["VSCODIUM_GLIBC_LD"])
+
+            val shimJs = context.assets.open("shim/preload-platform-shim.js").bufferedReader().use { it.readText() }
+            assertTrue(shimJs.contains("VSCODIUM_GLIBC_LIB_DIR"))
+            assertTrue(shimJs.contains("VSCODIUM_GLIBC_LD"))
+            assertTrue(shimJs.contains("resolveGlibcTrampolinePaths"))
+            assertTrue(shimJs.contains("resolveLinker64Path"))
+            assertTrue(shimJs.contains("--inhibit-cache"))
+            assertTrue(shimJs.contains("--library-path"))
+            assertTrue(shimJs.contains("--argv0"))
+            assertTrue(shimJs.contains("glibc-ld"))
+        } finally {
+            ServerInstaller.toolsExecTestOverride = null
+            tempRoot.deleteRecursively()
+        }
+    }
 }
+
 
 

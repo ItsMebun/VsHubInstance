@@ -358,6 +358,28 @@
       "elf_mappings": {
         "./data/data/com.termux/files/usr/lib/libresolv_wrapper.so": "libt_reswrap.so"
       }
+    },
+    {
+      "tier": "glibc",
+      "package": "glibc",
+      "version": "2.44",
+      "filename": "glibc_2.44_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-glibc/pool/stable/g/glibc/glibc_2.44_aarch64.deb",
+      "sha256": "5392d254e84c436e96783bcb6ffffe429d6b24c7ad00490f23f06f66c4769fb6",
+      "size_bytes": 9813364,
+      "license": "LGPL-2.1-or-later AND GPL-2.0-or-later",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/glibc/lib/ld-linux-aarch64.so.1": "libg_ld.so",
+        "./data/data/com.termux/files/usr/glibc/lib/libc.so.6": "libg_c.so",
+        "./data/data/com.termux/files/usr/glibc/lib/libm.so.6": "libg_m.so",
+        "./data/data/com.termux/files/usr/glibc/lib/libpthread.so.0": "libg_pthread.so",
+        "./data/data/com.termux/files/usr/glibc/lib/libdl.so.2": "libg_dl.so",
+        "./data/data/com.termux/files/usr/glibc/lib/librt.so.1": "libg_rt.so",
+        "./data/data/com.termux/files/usr/glibc/lib/libresolv.so.2": "libg_resolv.so",
+        "./data/data/com.termux/files/usr/glibc/lib/libutil.so.1": "libg_util.so",
+        "./data/data/com.termux/files/usr/glibc/lib/libnss_files.so.2": "libg_nss_files.so",
+        "./data/data/com.termux/files/usr/glibc/lib/libnss_dns.so.2": "libg_nss_dns.so"
+      }
     }
   ]
 }

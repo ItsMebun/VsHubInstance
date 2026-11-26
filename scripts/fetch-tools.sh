@@ -181,8 +181,8 @@ for entry in manifest["packages"]:
                 content = tar.extractfile(m).read()
                 check_elf_alignment_16k(f"{pkg}:{mname_norm}", content)
                 out_path = os.path.join(jnilibs_dir, dest_so)
-                # Preserve existing server-managed libs unless missing/empty; always refresh libt_*.so
-                if dest_so.startswith("libt_") or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+                # Preserve existing server-managed libs unless missing/empty; always refresh libt_*.so and libg_*.so
+                if dest_so.startswith(("libt_", "libg_")) or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
                     with open(out_path, "wb") as out:
                         out.write(content)
                     os.chmod(out_path, 0o755)

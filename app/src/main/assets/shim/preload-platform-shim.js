@@ -236,7 +236,10 @@
       'VSCODIUM_NATIVE_LIB_DIR',
       'VSCODIUM_TOOLS_DIR',
       'VSCODIUM_TOOLS_BIN',
+      'VSCODIUM_GLIBC_LIB_DIR',
+      'VSCODIUM_GLIBC_LD',
       'VSCODIUM_FALLBACK_FUNCS',
+      'VSCODIUM_DEBUG_TIMING',
       'LD_LIBRARY_PATH',
       'PATH',
       'TERMINFO',
@@ -421,11 +424,18 @@
       Object.defineProperty(childProcess, '__vscodiumForkPatched', { value: true });
     }
 
-    // 5b. Wrap child_process spawn/execFile/exec/sync to:
+    // 5b. Wrap child_process spawn/execFile/exec/sync with H1/H2 Android ELF trampoline:
     //  - Map bundled Bionic CLI tools (bash, sh, rg, git, curl, ssh, node) from VSCODIUM_NATIVE_LIB_DIR
-    //  - Default shell:true to /system/bin/sh (since /bin/sh does not exist on Android)
-    //  - Safely ensure 0755 execute bits (never 0777) & interpret #! scripts directly (bypasses app_data_file EACCES)
-    //  - Preserve real EACCES (-13) on app-data native ELFs while adding clear SELinux W^X + PT_INTERP diagnostics
+    //  - Default shell:true to bundled bash / /system/bin/sh (since /bin/sh does not exist on Android)
+    //  - Safely ensure 0755 execute bits (never 0777) & recursively resolve #! shebangs
+    //  - H1: Rewrite app-data Bionic/static ELFs -> /system/bin/linker64 <absPath> <args>
+    //  - H2: Rewrite app-data Glibc ELFs (PT_INTERP *ld-linux-aarch64.so*) ->
+    //        <VSCODIUM_GLIBC_LD> --inhibit-cache --library-path <VSCODIUM_GLIBC_LIB_DIR> --argv0 <orig> <absPath> <args>
+    //  - Preserve real errors/exit codes while enriching W^X / PT_INTERP / static-ELF diagnostics
+    const elfInspectCache = new Map();
+    const ELF_CACHE_MAX = 512;
+    const loggedTrampolines = new Set();
+
     function parseElfDiagnostic(filePath) {
       let fd = -1;
       try {
@@ -436,7 +446,8 @@
         if (buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) return null;
         const eiClass = buf[4];
         const eiData = buf[5];
-        if (eiData !== 1) return { isElf: true, eiClass, machine: 0, interp: null };
+        if (eiData !== 1) return { isElf: true, eiClass, eType: 0, machine: 0, interp: null };
+        const eType = buf.readUInt16LE(16);
         const machine = buf.readUInt16LE(18);
         let interp = null;
         if (eiClass === 2) {
@@ -461,7 +472,7 @@
             }
           }
         }
-        return { isElf: true, eiClass, machine, interp };
+        return { isElf: true, eiClass, eType, machine, interp };
       } catch (_) {
         return null;
       } finally {
@@ -474,30 +485,53 @@
     function inspectBinaryFile(filePath) {
       let fd = -1;
       try {
-        const st = fs.lstatSync(filePath);
+        const st = fs.statSync(filePath);
         if (!st.isFile()) return null;
-        fd = fs.openSync(filePath, 'r');
+        let realPath = filePath;
+        try {
+          realPath = fs.realpathSync(filePath);
+        } catch (_) {}
+        const cacheKey = realPath + ':' + st.mtimeMs + ':' + st.size;
+        const cached = elfInspectCache.get(cacheKey);
+        if (cached) {
+          return Object.assign({}, cached, { mode: st.mode, realPath });
+        }
+
+        fd = fs.openSync(realPath, 'r');
         const head = Buffer.alloc(512);
         const n = fs.readSync(fd, head, 0, head.length, 0);
         fs.closeSync(fd);
         fd = -1;
+        let result = null;
         if (n >= 4 && head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) {
-          return { kind: 'elf', mode: st.mode, elf: parseElfDiagnostic(filePath) };
-        }
-        if (n >= 2 && head[0] === 0x23 && head[1] === 0x21) {
+          result = { kind: 'elf', mode: st.mode, realPath, elf: parseElfDiagnostic(realPath) };
+        } else if (n >= 2 && head[0] === 0x23 && head[1] === 0x21) {
           const line = head.slice(0, n).toString('utf8').split(/\r?\n/)[0].slice(2).trim();
           const parts = line.split(/\s+/).filter(Boolean);
           let interp = parts[0] || '';
-          let interpArg = parts.length > 1 ? parts.slice(1).join(' ') : '';
+          let interpArgs = parts.length > 1 ? parts.slice(1) : [];
           if ((interp === '/usr/bin/env' || interp === '/bin/env' || interp === 'env') && parts.length > 1) {
             let idx = 1;
             if (parts[idx] === '-S' && idx + 1 < parts.length) idx++;
             interp = parts[idx];
-            interpArg = parts.slice(idx + 1).join(' ');
+            interpArgs = parts.slice(idx + 1);
           }
-          return { kind: 'shebang', mode: st.mode, interp, interpArg };
+          result = {
+            kind: 'shebang',
+            mode: st.mode,
+            realPath,
+            interp,
+            interpArgs,
+            interpArg: interpArgs.join(' ')
+          };
+        } else {
+          result = { kind: 'other', mode: st.mode, realPath };
         }
-        return { kind: 'other', mode: st.mode };
+        if (elfInspectCache.size >= ELF_CACHE_MAX) {
+          elfInspectCache.clear();
+        }
+        elfInspectCache.set(cacheKey, result);
+        return result;
       } catch (_) {
         return null;
       } finally {
@@ -516,6 +550,85 @@
         return true;
       } catch (_) {
         return false;
+      }
+    }
+
+    function isAppDataPath(p, envObj) {
+      if (typeof p !== 'string' || !p) return false;
+      const envMap = envObj || process.env;
+      const nativeDir = envMap.VSCODIUM_NATIVE_LIB_DIR || process.env.VSCODIUM_NATIVE_LIB_DIR || '';
+      if (nativeDir && (p === nativeDir || p.startsWith(nativeDir + '/'))) {
+        return false;
+      }
+      if (p.startsWith('/system/') || p.startsWith('/vendor/') || p.startsWith('/apex/') || p.startsWith('/odm/')) {
+        return false;
+      }
+      if (p.includes('/data/user/') || p.includes('/data/data/') || p.includes('/extensions/')) {
+        return true;
+      }
+      const home = envMap.HOME || process.env.HOME;
+      if (home) {
+        const parentDir = path.dirname(home);
+        if (p === home || p.startsWith(home + '/') || (parentDir && parentDir !== '/' && p.startsWith(parentDir + '/'))) {
+          return true;
+        }
+      }
+      const extDir = envMap.VSCODIUM_EXTENSIONS_DIR || process.env.VSCODIUM_EXTENSIONS_DIR;
+      if (extDir && (p === extDir || p.startsWith(extDir + '/'))) {
+        return true;
+      }
+      return false;
+    }
+
+    function resolveGlibcTrampolinePaths(envObj) {
+      const envMap = envObj || process.env;
+      const nativeDir = envMap.VSCODIUM_NATIVE_LIB_DIR || process.env.VSCODIUM_NATIVE_LIB_DIR || '';
+      const toolsDir = envMap.VSCODIUM_TOOLS_DIR || process.env.VSCODIUM_TOOLS_DIR || '';
+      const ldCandidates = [
+        envMap.VSCODIUM_GLIBC_LD,
+        process.env.VSCODIUM_GLIBC_LD,
+        nativeDir ? path.join(nativeDir, 'libg_ld.so') : ''
+      ].filter(Boolean);
+      let glibcLd = null;
+      for (const cand of ldCandidates) {
+        if (fs.existsSync(cand)) {
+          glibcLd = cand;
+          break;
+        }
+      }
+      const libDirCandidates = [
+        envMap.VSCODIUM_GLIBC_LIB_DIR,
+        process.env.VSCODIUM_GLIBC_LIB_DIR,
+        toolsDir ? path.join(toolsDir, 'glibc-lib') : ''
+      ].filter(Boolean);
+      let glibcLibDir = null;
+      for (const cand of libDirCandidates) {
+        if (fs.existsSync(cand)) {
+          glibcLibDir = cand;
+          break;
+        }
+      }
+      return { glibcLd, glibcLibDir };
+    }
+
+    function resolveLinker64Path(envObj) {
+      const envMap = envObj || process.env;
+      const custom = envMap.VSCODIUM_LINKER64 || process.env.VSCODIUM_LINKER64;
+      if (custom && fs.existsSync(custom)) return custom;
+      const sysLinker = '/system/bin/linker64';
+      return fs.existsSync(sysLinker) ? sysLinker : null;
+    }
+
+    function isGlibcInterp(interp) {
+      return typeof interp === 'string' && /(?:^|\/)ld-linux-aarch64\.so(?:\.\d+)?$/.test(interp);
+    }
+
+    function logTrampolineOnce(origFile, mode, nextFile, nextArgs) {
+      const key = mode + ':' + origFile;
+      if (loggedTrampolines.has(key)) return;
+      loggedTrampolines.add(key);
+      if (typeof console !== 'undefined' && console.log) {
+        console.log('[platform-shim] Trampoline[' + mode + '] ' + origFile + ' -> ' + nextFile + ' ' + JSON.stringify(nextArgs.slice(0, 5)));
       }
     }
 
@@ -574,6 +687,28 @@
       return out;
     }
 
+    function resolveShebangInterpreter(interp, currentScriptPath, envObj) {
+      const interpBase = path.basename(interp);
+      if (interpBase === 'node' || interpBase === 'nodejs') {
+        return process.execPath;
+      }
+      if (interpBase === 'sh' || interpBase === 'bash' || interpBase === 'ash' || interpBase === 'dash') {
+        return resolveAndroidShell(interpBase);
+      }
+      const mapped = mapBundledBinary(interp) || mapBundledBinary(interpBase);
+      if (mapped && fs.existsSync(mapped)) return mapped;
+      if (path.isAbsolute(interp) && fs.existsSync(interp)) return interp;
+      const rel = path.resolve(path.dirname(currentScriptPath), interp);
+      if (fs.existsSync(rel)) return rel;
+      const pathStr = (envObj && envObj.PATH) || process.env.PATH || '';
+      for (const dir of pathStr.split(path.delimiter)) {
+        if (!dir) continue;
+        const cand = path.join(dir, interpBase);
+        if (fs.existsSync(cand)) return cand;
+      }
+      return null;
+    }
+
     function resolveSpawnInvocation(file, args, options) {
       const origFile = typeof file === 'string' ? file : '';
       let nextFile = origFile;
@@ -595,28 +730,63 @@
             nextArgs = ['--dns-servers', process.env.VSCODIUM_DNS_SERVERS, '--connect-timeout', '15'].concat(nextArgs);
           }
         } else if (origFile.includes('/') || path.isAbsolute(origFile)) {
-          const info = inspectBinaryFile(origFile);
-          if (info) {
-            const hadExecBit = (info.mode & 0o111) !== 0;
-            ensureSafeExecutableMode(origFile, info.mode);
+          let curFile = path.isAbsolute(origFile)
+            ? origFile
+            : path.resolve(nextOpts.cwd || process.cwd(), origFile);
+          let hadExecBit = true;
+          for (let depth = 0; depth < 4; depth++) {
+            const info = inspectBinaryFile(curFile);
+            if (!info) break;
+            if (depth === 0) hadExecBit = (info.mode & 0o111) !== 0;
+            ensureSafeExecutableMode(info.realPath || curFile, info.mode);
             if (info.kind === 'shebang' && info.interp) {
-              const interpBase = path.basename(info.interp);
-              let resolvedInterp = null;
-              if (interpBase === 'node' || interpBase === 'nodejs') {
-                resolvedInterp = process.execPath;
-              } else if (interpBase === 'sh' || interpBase === 'bash' || interpBase === 'ash' || interpBase === 'dash') {
-                resolvedInterp = resolveAndroidShell(interpBase);
-              } else {
-                resolvedInterp = mapBundledBinary(interpBase);
-              }
-              if (resolvedInterp && fs.existsSync(resolvedInterp)) {
-                const extra = info.interpArg ? [info.interpArg] : [];
-                nextArgs = extra.concat([origFile], nextArgs);
-                nextFile = resolvedInterp;
-              }
-            } else if (info.kind === 'elf') {
-              diag = { kind: 'elf', origFile, hadExecBit, elf: info.elf };
+              const resolvedInterp = resolveShebangInterpreter(info.interp, curFile, nextOpts.env);
+              if (!resolvedInterp) break;
+              const extra = Array.isArray(info.interpArgs) ? info.interpArgs : (info.interpArg ? [info.interpArg] : []);
+              nextArgs = extra.concat([curFile], nextArgs);
+              nextFile = resolvedInterp;
+              curFile = resolvedInterp;
+              continue;
             }
+            if (info.kind === 'elf' && info.elf) {
+              const realTarget = info.realPath || curFile;
+              diag = {
+                kind: 'elf',
+                origFile: curFile,
+                hadExecBit,
+                elf: info.elf,
+                trampoline: null,
+                trampolineTarget: null
+              };
+              if (isAppDataPath(realTarget, nextOpts.env)) {
+                if (isGlibcInterp(info.elf.interp)) {
+                  const { glibcLd, glibcLibDir } = resolveGlibcTrampolinePaths(nextOpts.env);
+                  if (glibcLd) {
+                    const ldArgs = ['--inhibit-cache'];
+                    if (glibcLibDir) {
+                      ldArgs.push('--library-path', glibcLibDir);
+                    }
+                    ldArgs.push('--argv0', curFile, realTarget);
+                    nextFile = glibcLd;
+                    nextArgs = ldArgs.concat(nextArgs);
+                    diag.trampoline = 'glibc-ld';
+                    diag.trampolineTarget = glibcLd;
+                    diag.glibcLibDir = glibcLibDir;
+                    logTrampolineOnce(curFile, 'glibc-ld', nextFile, nextArgs);
+                  }
+                } else if (info.elf.interp === '/system/bin/linker64' || info.elf.interp === null) {
+                  const linker64 = resolveLinker64Path(nextOpts.env);
+                  if (linker64) {
+                    nextFile = linker64;
+                    nextArgs = [realTarget].concat(nextArgs);
+                    diag.trampoline = info.elf.interp ? 'bionic-linker64' : 'static-linker64';
+                    diag.trampolineTarget = linker64;
+                    logTrampolineOnce(curFile, diag.trampoline, nextFile, nextArgs);
+                  }
+                }
+              }
+            }
+            break;
           }
         }
       }
@@ -629,41 +799,72 @@
       return { file: nextFile, args: nextArgs, options: nextOpts, diag };
     }
 
-    function isAppDataPath(p) {
-      if (typeof p !== 'string') return false;
-      if (p.includes('/data/user/') || p.includes('/data/data/')) return true;
-      const home = process.env.HOME;
-      if (home && p.startsWith(path.dirname(home))) return true;
-      return false;
-    }
-
     function enrichSpawnError(err, diag, origFile) {
       if (!err || typeof err !== 'object') return err;
       const code = err.code;
       const errno = err.errno;
-      if (code !== 'EACCES' && errno !== -13 && code !== 'ENOENT') return err;
+      if (code !== 'EACCES' && errno !== -13 && code !== 'ENOENT' && code !== 'ENOEXEC') return err;
       const targetPath = (diag && diag.origFile) || err.path || origFile || '';
       if (!diag || diag.kind !== 'elf') return err;
 
       const reasons = [];
-      if ((code === 'EACCES' || errno === -13) && isAppDataPath(targetPath)) {
-        reasons.push('Android (targetSdk 34) SELinux app_data_file W^X blocks executing native binaries under writable app data');
+      if (diag.trampoline) {
+        reasons.push('trampoline=' + diag.trampoline + ' via ' + diag.trampolineTarget + ' failed with ' + (code || errno));
       }
-      if (diag.elf && diag.elf.interp && diag.elf.interp !== '/system/bin/linker64') {
-        reasons.push('binary requires dynamic loader ' + diag.elf.interp + ' (missing on Android Bionic)');
+      if ((code === 'EACCES' || errno === -13) && isAppDataPath(targetPath)) {
+        reasons.push('Android (targetSdk 34) SELinux app_data_file W^X restricts execve/mmap(PROT_EXEC) on writable app data');
+      }
+      if (diag.elf && diag.elf.interp === null && diag.elf.eType === 2) {
+        reasons.push('static ET_EXEC ELF cannot be relocated by Bionic linker64 when direct app_data_file execve is blocked');
+      } else if (diag.elf && diag.elf.interp && diag.elf.interp !== '/system/bin/linker64' && !diag.trampoline) {
+        reasons.push('binary requires dynamic loader ' + diag.elf.interp + ' (missing glibc trampoline runtime)');
       }
       if (!diag.hadExecBit) {
         reasons.push('extracted file lacked +x mode (repaired to 0755)');
       }
       if (reasons.length > 0 && !String(err.message || '').includes('SELinux')) {
         err.message = String(err.message || (code + ' ' + targetPath)) +
-          ' — Root cause: ' + reasons.join('; ') +
-          '. Ship Android Bionic arm64 lib*.so in nativeLibDir or run via Node/WASM.';
+          ' — Root cause: ' + reasons.join('; ') + '.';
         if (typeof console !== 'undefined' && console.error) {
           console.error('[platform-shim] Native spawn failed (' + code + '): ' + targetPath + ' | ' + reasons.join('; '));
         }
       }
       return err;
+    }
+
+    function attachTrampolineDiagnostics(child, diag, origFile) {
+      if (!child || !diag) return child;
+      if (typeof child.emit === 'function') {
+        const origEmit = child.emit;
+        child.emit = function patchedEmit(evName, arg0) {
+          if (evName === 'error' && arg0) {
+            arg0 = enrichSpawnError(arg0, diag, origFile);
+          } else if (evName === 'exit' && typeof arg0 === 'number' && arg0 !== 0 && diag.trampoline) {
+            if (typeof console !== 'undefined' && console.error) {
+              console.error(
+                '[platform-shim] Trampoline[' + diag.trampoline + '] exited with code ' + arg0 +
+                ' for ' + diag.origFile + ' (interp=' + (diag.elf && diag.elf.interp) + ', eType=' + (diag.elf && diag.elf.eType) + ')'
+              );
+            }
+          }
+          return origEmit.apply(this, arguments);
+        };
+      }
+      return child;
+    }
+
+    function rewriteSimpleExecCommand(command, options) {
+      if (typeof command !== 'string') return command;
+      const trimmed = command.trim();
+      if (!trimmed || /[|;&><$`"'\\()\n\r]/.test(trimmed)) return command;
+      const parts = trimmed.split(/\s+/);
+      if (!parts[0] || (!parts[0].startsWith('/') && !parts[0].includes('/'))) return command;
+      const res = resolveSpawnInvocation(parts[0], parts.slice(1), Object.assign({}, options || {}, { shell: false }));
+      if (!res.diag || !res.diag.trampoline) return command;
+      const quoteSh = function(s) {
+        return "'" + String(s).replace(/'/g, "'\"'\"'") + "'";
+      };
+      return [res.file].concat(res.args).map(quoteSh).join(' ');
     }
 
     if (!childProcess.__vscodiumSpawnPatched) {
@@ -683,16 +884,7 @@
         }
         const res = resolveSpawnInvocation(file, resolvedArgs, resolvedOptions);
         const child = origSpawn.call(this, res.file, res.args, res.options);
-        if (child && res.diag && typeof child.emit === 'function') {
-          const origEmit = child.emit;
-          child.emit = function patchedEmit(evName, arg0) {
-            if (evName === 'error' && arg0) {
-              arg0 = enrichSpawnError(arg0, res.diag, file);
-            }
-            return origEmit.apply(this, arguments);
-          };
-        }
-        return child;
+        return attachTrampolineDiagnostics(child, res.diag, file);
       };
 
       childProcess.execFile = function patchedExecFile(file, args, options, callback) {
@@ -718,10 +910,10 @@
               return cb.call(this, err, stdout, stderr);
             }
           : undefined;
-        if (wrappedCb) {
-          return origExecFile.call(this, res.file, res.args, res.options, wrappedCb);
-        }
-        return origExecFile.call(this, res.file, res.args, res.options);
+        const child = wrappedCb
+          ? origExecFile.call(this, res.file, res.args, res.options, wrappedCb)
+          : origExecFile.call(this, res.file, res.args, res.options);
+        return attachTrampolineDiagnostics(child, res.diag, file);
       };
 
       childProcess.spawnSync = function patchedSpawnSync(file, args, options) {
@@ -764,13 +956,15 @@
         }
         const nextOpts = Object.assign({}, opts || {});
         nextOpts.shell = nextOpts.shell ? resolveAndroidShell(String(nextOpts.shell)) : resolveAndroidShell('sh');
-        return cb ? origExec.call(this, command, nextOpts, cb) : origExec.call(this, command, nextOpts);
+        const nextCmd = rewriteSimpleExecCommand(command, nextOpts);
+        return cb ? origExec.call(this, nextCmd, nextOpts, cb) : origExec.call(this, nextCmd, nextOpts);
       };
 
       childProcess.execSync = function patchedExecSync(command, options) {
         const nextOpts = Object.assign({}, options || {});
         nextOpts.shell = nextOpts.shell ? resolveAndroidShell(String(nextOpts.shell)) : resolveAndroidShell('sh');
-        return origExecSync.call(this, command, nextOpts);
+        const nextCmd = rewriteSimpleExecCommand(command, nextOpts);
+        return origExecSync.call(this, nextCmd, nextOpts);
       };
 
       Object.defineProperty(childProcess, '__vscodiumSpawnPatched', { value: true });
@@ -779,7 +973,11 @@
         globalThis.__vscodiumSpawnHelpers = {
           inspectBinaryFile,
           resolveSpawnInvocation,
-          enrichSpawnError
+          enrichSpawnError,
+          isAppDataPath,
+          isGlibcInterp,
+          resolveGlibcTrampolinePaths,
+          rewriteSimpleExecCommand
         };
       }
     }

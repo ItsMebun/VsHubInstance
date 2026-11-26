@@ -63,6 +63,7 @@ object ServerInstaller {
         val terminfoDir: File,
         val gitTemplateDir: File,
         val toolsCaCertFile: File,
+        val glibcLibDir: File,
         val symlinksExecutable: Boolean
     )
 
@@ -83,6 +84,7 @@ object ServerInstaller {
         val terminfoDir: File = File(toolsDir, "share/terminfo"),
         val gitTemplateDir: File = File(toolsDir, "share/git-core/templates"),
         val toolsCaCertFile: File = File(toolsDir, "etc/tls/cert.pem"),
+        val glibcLibDir: File = File(toolsDir, "glibc-lib"),
         val symlinksExecutable: Boolean = true
     )
 
@@ -198,6 +200,7 @@ object ServerInstaller {
                             terminfoDir = toolsDirs.terminfoDir,
                             gitTemplateDir = toolsDirs.gitTemplateDir,
                             toolsCaCertFile = toolsDirs.toolsCaCertFile,
+                            glibcLibDir = toolsDirs.glibcLibDir,
                             symlinksExecutable = toolsDirs.symlinksExecutable
                         )
                     )
@@ -232,6 +235,7 @@ object ServerInstaller {
                                 terminfoDir = toolsDirs.terminfoDir,
                                 gitTemplateDir = toolsDirs.gitTemplateDir,
                                 toolsCaCertFile = toolsDirs.toolsCaCertFile,
+                                glibcLibDir = toolsDirs.glibcLibDir,
                                 symlinksExecutable = toolsDirs.symlinksExecutable
                             )
                         )
@@ -302,6 +306,7 @@ object ServerInstaller {
                         terminfoDir = toolsDirs.terminfoDir,
                         gitTemplateDir = toolsDirs.gitTemplateDir,
                         toolsCaCertFile = toolsDirs.toolsCaCertFile,
+                        glibcLibDir = toolsDirs.glibcLibDir,
                         symlinksExecutable = toolsDirs.symlinksExecutable
                     )
                 )
@@ -587,6 +592,19 @@ object ServerInstaller {
         "git-upload-archive" to "libt_git.so"
     )
 
+    internal val GLIBC_LIB_LINKS: Map<String, String> = mapOf(
+        "ld-linux-aarch64.so.1" to "libg_ld.so",
+        "libc.so.6" to "libg_c.so",
+        "libm.so.6" to "libg_m.so",
+        "libpthread.so.0" to "libg_pthread.so",
+        "libdl.so.2" to "libg_dl.so",
+        "librt.so.1" to "libg_rt.so",
+        "libresolv.so.2" to "libg_resolv.so",
+        "libutil.so.1" to "libg_util.so",
+        "libnss_files.so.2" to "libg_nss_files.so",
+        "libnss_dns.so.2" to "libg_nss_dns.so"
+    )
+
     internal val BUSYBOX_APPLETS: List<String> = listOf(
         "[", "[[", "ar", "arch", "arp", "arping", "ascii", "ash", "awk", "base32", "base64",
         "basename", "bbconfig", "bc", "blkdiscard", "blkid", "blockdev", "brctl", "bunzip2",
@@ -634,6 +652,7 @@ object ServerInstaller {
         val terminfoDir = File(toolsDir, "share/terminfo")
         val gitTemplateDir = File(toolsDir, "share/git-core/templates")
         val toolsCaCertFile = File(toolsDir, "etc/tls/cert.pem")
+        val glibcLibDir = File(toolsDir, "glibc-lib")
 
         try {
             val expectedSupportSha = readToolsSupportSha256(context)
@@ -681,8 +700,9 @@ object ServerInstaller {
         terminfoDir.mkdirs()
         gitTemplateDir.mkdirs()
         toolsCaCertFile.parentFile?.mkdirs()
+        glibcLibDir.mkdirs()
 
-        ensureToolBinSymlinks(nativeLibDir, toolsBinDir, gitExecDir)
+        ensureToolBinSymlinks(nativeLibDir, toolsBinDir, gitExecDir, glibcLibDir)
         val symlinksOk = testToolsBinExecutable(toolsBinDir, nativeLibDir)
         seedInstanceHomeFiles(toolsDir = toolsDir, homeDir = homeDir)
 
@@ -693,6 +713,7 @@ object ServerInstaller {
             terminfoDir = terminfoDir,
             gitTemplateDir = gitTemplateDir,
             toolsCaCertFile = toolsCaCertFile,
+            glibcLibDir = glibcLibDir,
             symlinksExecutable = symlinksOk
         )
     }
@@ -709,7 +730,8 @@ object ServerInstaller {
     internal fun ensureToolBinSymlinks(
         nativeLibDir: String,
         toolsBinDir: File,
-        gitExecDir: File
+        gitExecDir: File,
+        glibcLibDir: File? = null
     ) {
         if (nativeLibDir.isBlank()) return
         val nativeDir = File(nativeLibDir)
@@ -743,6 +765,18 @@ object ServerInstaller {
             val soFile = File(nativeDir, soName)
             if (soFile.exists()) {
                 replaceWithSymlink(soFile, File(gitExecDir, name))
+            }
+        }
+
+        // 4. glibc runtime symlink farm for dynamically linked linux-arm64 extension ELFs (H2)
+        if (glibcLibDir != null) {
+            glibcLibDir.mkdirs()
+            for ((soname, soName) in GLIBC_LIB_LINKS) {
+                val soFile = File(nativeDir, soName)
+                if (soFile.exists()) {
+                    soFile.setExecutable(true, false)
+                    replaceWithSymlink(soFile, File(glibcLibDir, soname))
+                }
             }
         }
     }

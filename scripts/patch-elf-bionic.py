@@ -92,6 +92,20 @@ LEGACY_ENOTDIR_PREFIX_BYTES = b"/dev/null/tmx_disable"
 NEUTRAL_PREFIX_BYTES = b"/system/etc/tmx_disab"
 assert len(TERMUX_PREFIX_BYTES) == len(NEUTRAL_PREFIX_BYTES) == len(LEGACY_ENOTDIR_PREFIX_BYTES)
 
+GLIBC_SONAME_TO_FILE = {
+    "ld-linux-aarch64.so.1": "libg_ld.so",
+    "libc.so.6": "libg_c.so",
+    "libm.so.6": "libg_m.so",
+    "libpthread.so.0": "libg_pthread.so",
+    "libdl.so.2": "libg_dl.so",
+    "librt.so.1": "libg_rt.so",
+    "libresolv.so.2": "libg_resolv.so",
+    "libutil.so.1": "libg_util.so",
+    "libnss_files.so.2": "libg_nss_files.so",
+    "libnss_dns.so.2": "libg_nss_dns.so",
+}
+GLIBC_FILE_TO_SONAME = {v: k for k, v in GLIBC_SONAME_TO_FILE.items()}
+
 ICU_SONAME_RE = re.compile(r"^(libicu(?:data|i18n|uc))\.so\.(\d+)$")
 
 
@@ -330,7 +344,7 @@ def neutralize_termux_strings_in_elf(elf: Elf64Info) -> bool:
     changed = False
     target_sections = [
         sec for name, sec in elf.sections.items()
-        if name.startswith(".rodata") or name in (".data", ".data.rel.ro")
+        if name.startswith(".rodata") or name.startswith(".debug_") or name in (".data", ".data.rel.ro", ".interp")
     ]
     # Fallback when section headers are stripped: still never touch .text; only patch if sections exist
     for _, _, sec_off, sec_sz, _ in target_sections:
@@ -350,17 +364,29 @@ def neutralize_termux_strings_in_elf(elf: Elf64Info) -> bool:
             changed = True
             pos = idx + len(old_ssh)
 
-        # 2) Redirect compiled-in _PATH_BSHELL (/data/data/com.termux/files/usr/bin/sh) -> /system/bin/sh
-        old_sh = b"/data/data/com.termux/files/usr/bin/sh\x00"
-        new_sh = b"/system/bin/sh" + b"\x00" * (len(old_sh) - 14)
+        # 2) Redirect compiled-in _PATH_BSHELL (Bionic & glibc) -> /system/bin/sh
+        for old_sh in (b"/data/data/com.termux/files/usr/bin/sh\x00", b"/data/data/com.termux/files/usr/glibc/bin/sh\x00"):
+            new_sh = b"/system/bin/sh" + b"\x00" * (len(old_sh) - 14)
+            pos = sec_off
+            while True:
+                idx = elf.data.find(old_sh, pos, sec_end)
+                if idx == -1:
+                    break
+                elf.data[idx : idx + len(old_sh)] = new_sh
+                changed = True
+                pos = idx + len(old_sh)
+
+        # 2b) Redirect glibc etc/hosts to Android /system/etc/hosts
+        old_hosts = b"/data/data/com.termux/files/usr/glibc/etc/hosts\x00"
+        new_hosts = b"/system/etc/hosts" + b"\x00" * (len(old_hosts) - 16)
         pos = sec_off
         while True:
-            idx = elf.data.find(old_sh, pos, sec_end)
+            idx = elf.data.find(old_hosts, pos, sec_end)
             if idx == -1:
                 break
-            elf.data[idx : idx + len(old_sh)] = new_sh
+            elf.data[idx : idx + len(old_hosts)] = new_hosts
             changed = True
-            pos = idx + len(old_sh)
+            pos = idx + len(old_hosts)
 
         # 3) Neutralize all remaining /data/data/com.termux (and legacy /dev/null/tmx_disable) substrings in place
         for bad_prefix in (TERMUX_PREFIX_BYTES, LEGACY_ENOTDIR_PREFIX_BYTES):
@@ -399,33 +425,44 @@ def patch_directory(target_dir: str, neutralize_termux: bool = False) -> int:
             if pa < 0x4000:
                 raise RuntimeError(f"{path}: PT_LOAD alignment {hex(pa)} is < 0x4000")
 
-        # Ensure PT_INTERP (if present on executables) is /system/bin/linker64
-        interp = elf.get_interp()
-        if interp is not None and interp != "/system/bin/linker64":
-            p_off, p_sz = elf.pt_interp
-            target_interp = b"/system/bin/linker64\x00"
-            if len(target_interp) > p_sz:
-                raise RuntimeError(f"{path}: PT_INTERP too small ({p_sz}B) for /system/bin/linker64")
-            elf.data[p_off : p_off + p_sz] = target_interp + b"\x00" * (p_sz - len(target_interp))
-            changed = True
+        is_glibc = fname.startswith("libg_")
+        if not is_glibc:
+            # Ensure PT_INTERP (if present on Bionic executables) is /system/bin/linker64
+            interp = elf.get_interp()
+            if interp is not None and interp != "/system/bin/linker64":
+                p_off, p_sz = elf.pt_interp
+                target_interp = b"/system/bin/linker64\x00"
+                if len(target_interp) > p_sz:
+                    raise RuntimeError(f"{path}: PT_INTERP too small ({p_sz}B) for /system/bin/linker64")
+                elf.data[p_off : p_off + p_sz] = target_interp + b"\x00" * (p_sz - len(target_interp))
+                changed = True
 
-        for _, tag, val in elf.dyn_entries:
-            if tag == DT_NEEDED:
-                old_name = elf.read_dynstr(val)
-                new_name = map_needed_name(old_name)
-                if new_name != old_name:
-                    if elf.replace_dynstr_inplace(val, new_name):
-                        changed = True
-            elif tag == DT_SONAME:
-                old_soname = elf.read_dynstr(val)
-                if old_soname != fname:
-                    if elf.replace_dynstr_inplace(val, fname):
-                        changed = True
-            elif tag in (DT_RPATH, DT_RUNPATH):
-                old_rpath = elf.read_dynstr(val)
-                if old_rpath != "$ORIGIN":
-                    if elf.replace_dynstr_inplace(val, "$ORIGIN"):
-                        changed = True
+            for _, tag, val in elf.dyn_entries:
+                if tag == DT_NEEDED:
+                    old_name = elf.read_dynstr(val)
+                    new_name = map_needed_name(old_name)
+                    if new_name != old_name:
+                        if elf.replace_dynstr_inplace(val, new_name):
+                            changed = True
+                elif tag == DT_SONAME:
+                    old_soname = elf.read_dynstr(val)
+                    if old_soname != fname:
+                        if elf.replace_dynstr_inplace(val, fname):
+                            changed = True
+                elif tag in (DT_RPATH, DT_RUNPATH):
+                    old_rpath = elf.read_dynstr(val)
+                    if old_rpath != "$ORIGIN":
+                        if elf.replace_dynstr_inplace(val, "$ORIGIN"):
+                            changed = True
+        else:
+            # Glibc libs keep glibc DT_SONAME / DT_NEEDED so unpatched glibc ELFs find libc.so.6 etc. via symlink farm.
+            # Clear any Termux RPATH/RUNPATH and neutralize PT_INTERP / .rodata com.termux paths.
+            for _, tag, val in elf.dyn_entries:
+                if tag in (DT_RPATH, DT_RUNPATH):
+                    old_rpath = elf.read_dynstr(val)
+                    if "termux" in old_rpath:
+                        if elf.replace_dynstr_inplace(val, "$ORIGIN"):
+                            changed = True
 
         if neutralize_termux and neutralize_termux_strings_in_elf(elf):
             changed = True
@@ -469,9 +506,14 @@ def verify_directory(target_dir: str, strict_termux_rodata: bool = False) -> int
             if pa < 0x4000:
                 errors.append(f"{bname}: PT_LOAD alignment {hex(pa)} < 0x4000 (16KB page requirement)")
 
+        is_glibc = bname.startswith("libg_")
         interp = elf.get_interp()
-        if interp is not None and interp != "/system/bin/linker64":
-            errors.append(f"{bname}: unexpected PT_INTERP '{interp}' (expected /system/bin/linker64)")
+        if is_glibc:
+            if interp is not None and "com.termux" in interp:
+                errors.append(f"{bname}: glibc PT_INTERP '{interp}' still contains com.termux")
+        else:
+            if interp is not None and interp != "/system/bin/linker64":
+                errors.append(f"{bname}: unexpected PT_INTERP '{interp}' (expected /system/bin/linker64)")
 
         needed_list = []
         soname = None
@@ -487,20 +529,36 @@ def verify_directory(target_dir: str, strict_termux_rodata: bool = False) -> int
             elif tag == DT_RUNPATH:
                 runpath = elf.read_dynstr(val)
 
-        if soname is not None and soname != bname:
-            errors.append(f"{bname}: DT_SONAME '{soname}' does not match filename '{bname}'")
+        if is_glibc:
+            expected_soname = GLIBC_FILE_TO_SONAME.get(bname)
+            if expected_soname and soname is not None and soname != expected_soname:
+                errors.append(f"{bname}: glibc DT_SONAME '{soname}' does not match expected '{expected_soname}'")
+            for rp_label, rp_val in (("DT_RPATH", rpath), ("DT_RUNPATH", runpath)):
+                if rp_val is not None and "termux" in rp_val:
+                    errors.append(f"{bname}: glibc {rp_label} '{rp_val}' references termux")
+            for needed in needed_list:
+                if "termux" in needed:
+                    errors.append(f"{bname}: DT_NEEDED '{needed}' references termux")
+                mapped_so = GLIBC_SONAME_TO_FILE.get(needed)
+                if not mapped_so or mapped_so not in available:
+                    errors.append(
+                        f"{bname}: unresolved glibc DT_NEEDED '{needed}' (expected mapped lib in {sorted(available)})"
+                    )
+        else:
+            if soname is not None and soname != bname:
+                errors.append(f"{bname}: DT_SONAME '{soname}' does not match filename '{bname}'")
 
-        for rp_label, rp_val in (("DT_RPATH", rpath), ("DT_RUNPATH", runpath)):
-            if rp_val is not None and ("termux" in rp_val or rp_val != "$ORIGIN"):
-                errors.append(f"{bname}: {rp_label} '{rp_val}' should be '$ORIGIN'")
+            for rp_label, rp_val in (("DT_RPATH", rpath), ("DT_RUNPATH", runpath)):
+                if rp_val is not None and ("termux" in rp_val or rp_val != "$ORIGIN"):
+                    errors.append(f"{bname}: {rp_label} '{rp_val}' should be '$ORIGIN'")
 
-        for needed in needed_list:
-            if "termux" in needed:
-                errors.append(f"{bname}: DT_NEEDED '{needed}' references termux")
-            if needed not in SYSTEM_LIBS and needed not in available:
-                errors.append(
-                    f"{bname}: unresolved DT_NEEDED '{needed}' (missing from system libs and {sorted(available)})"
-                )
+            for needed in needed_list:
+                if "termux" in needed:
+                    errors.append(f"{bname}: DT_NEEDED '{needed}' references termux")
+                if needed not in SYSTEM_LIBS and needed not in available:
+                    errors.append(
+                        f"{bname}: unresolved DT_NEEDED '{needed}' (missing from system libs and {sorted(available)})"
+                    )
 
         if bname != "libnode.so" and LEGACY_ENOTDIR_PREFIX_BYTES in raw:
             errors.append(

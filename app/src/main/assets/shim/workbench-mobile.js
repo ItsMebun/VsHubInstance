@@ -264,13 +264,21 @@
   }
 
   var sidebarObserver = null;
+  var lastObservedSidebarWidth = 0;
   function observeSidebar() {
     if (typeof ResizeObserver === 'undefined') return;
     var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
     if (sidebar && !sidebarObserver) {
-      sidebarObserver = new ResizeObserver(function() {
+      sidebarObserver = new ResizeObserver(function(entries) {
         updateHandlePosition();
         syncAllTouchScrollbars();
+        var w = entries && entries[0] && entries[0].contentRect ? entries[0].contentRect.width : sidebar.getBoundingClientRect().width;
+        if (lastObservedSidebarWidth <= 20 && w > 20 && !FORCE_LAYOUT_GUARD) {
+          setTimeout(function() {
+            try { window.dispatchEvent(new Event('resize')); } catch (_) {}
+          }, 50);
+        }
+        lastObservedSidebarWidth = w;
       });
       sidebarObserver.observe(sidebar);
     }
@@ -1027,13 +1035,22 @@
     attachAllTouchScrollbars();
 
     if (lastReportedDrawerOpen !== drawerOpen) {
-      var changeReason = pendingSidebarReason || (lastReportedDrawerOpen === null ? 'initial-sync' : 'workbench-sync');
+      var prevDrawerOpen = lastReportedDrawerOpen;
+      var changeReason = pendingSidebarReason || (prevDrawerOpen === null ? 'initial-sync' : 'workbench-sync');
       pendingSidebarReason = null;
       traceInput(drawerOpen ? 'sidebar-open' : 'sidebar-close', changeReason, {
         orient: getOrientationKey(),
         drawerMode: drawerMode
       });
       lastReportedDrawerOpen = drawerOpen;
+      if (drawerOpen && prevDrawerOpen === false) {
+        setTimeout(function() {
+          try { window.dispatchEvent(new Event('resize')); } catch (_) {}
+        }, 60);
+        setTimeout(function() {
+          try { window.dispatchEvent(new Event('resize')); } catch (_) {}
+        }, 250);
+      }
       try {
         if (window.VSCodiumDrawerBridge &&
             typeof window.VSCodiumDrawerBridge.notifySidebarOpen === 'function' &&

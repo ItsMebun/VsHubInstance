@@ -167,11 +167,39 @@ Workspace note: No `.git` repository is initialized in `/app/applet` (GitHub pus
   - Re-anchored `[data-vsc-role="sidebar-edge-tab"]` to `top: 50% !important; transform: translateY(-50%) !important;` (was `top: 76%`, which overlapped terminal text).
   - Styled `[data-vsc-role="sidebar-edge-grip"]` with theme-token `var(--vscode-activityBar-background, var(--vscode-sideBar-background, #171A21))` and `var(--vscode-scrollbarSlider-background)` for clean appearance in light and dark themes.
   - Updated unit test assertion in `VSCodiumImprovementsTest.kt:1394` to `top: 50% !important;` and added Phase 1 assertions.
+- **Additional Phase 1 Polish (Verified Locally)**:
+  - Un-nested `@media (max-width: 480px)` out of `@media (pointer: coarse), (max-width: 1024px)` (`workbench-mobile.css:1668-1676`) for older Android System WebView compatibility.
+  - Added `lastObservedSidebarWidth` (`<= 20` -> `> 20`) and `prevDrawerOpen` (`false` -> `true`) deferred `resize` dispatches (`60ms`, `250ms`) in `workbench-mobile.js:266-285,1027-1053` so sidebar-hosted `OverlayWebview`s (`Kilo Code`, E3) re-measure from `0x0` when opening/reopening the drawer.
+  - **E8 Root Cause Inspection**: Upstream `workbench.css` + `ms-python.python` `package.json` confirm neither CSS overrides `.codicon-getting-started-step-unchecked`/`.codicon-getting-started-step-checked`, and `pythonWelcome` walkthrough steps carry no `completionEvents` (only `pythonDataScienceWelcome` does); checkmarks come purely from VS Code `y.done` `globalState`.
 - **Verification**:
   - `node --check app/src/main/assets/shim/preload-platform-shim.js && node --check app/src/main/assets/shim/workbench-mobile.js` (`PASS`, exit 0)
   - `node scripts/playwright-harness/verify-single-source.mjs` (`SINGLE_SOURCE_SYNC_OK`)
   - `node scripts/verify-ci-guards.mjs` (`CI_GUARDS_PASS`: 36 settings, 218 CSS classes)
-  - `gradle :app:testDebugUnitTest` (`BUILD SUCCESSFUL`: 62/62 unit/Robolectric tests passing)
-  - `compile_applet` (`Build succeeded`)
+  - `gradle --no-daemon :app:testDebugUnitTest` (`BUILD SUCCESSFUL`: 63/63 unit/Robolectric tests passing)
+  - `gradle --no-daemon :app:assembleDebug` (`BUILD SUCCESSFUL`)
 - **Device Runtime `UNVERIFIED`**: Physical Android phone rendering of Kilo sidebar webview, Kilo settings split nav, tab close button clearance, status bar item hiding, and centered left-edge reopen tab.
+
+## Device Feedback — Phase 2: Run Extension Native Programs (E1) (`DONE` — Node/CI/JVM/APK verified; device runtime `UNVERIFIED`)
+- **Inspection & Root Causes (E1)**:
+  - `kilo` (`kilocode.kilo-code-7.8.32-linux-arm64`, 264,227,832 B): `ET_EXEC`, `PT_INTERP=/lib/ld-linux-aarch64.so.1`, `DT_NEEDED=['libc.so.6','ld-linux-aarch64.so.1','libpthread.so.0','libdl.so.2','libm.so.6']`, `p_align=0x10000`.
+  - `pet` (`ms-python.vscode-python-envs-1.44.0-linux-arm64`, 16,983,768 B): `ET_EXEC`, **`PT_INTERP=None`**, **`DT_NEEDED=[]`** (static non-PIE executable), `p_align=0x10000`.
+  - Two instance UUIDs (`cc41fdf4-…`, `90ef5642-…`) appear when launching separate instances in `InstanceStore`, because each instance maintains an isolated `extensionsDir`.
+  - Direct execution in app data fails on Android 10+ (`targetSdk 34`) due to SELinux `app_data_file` W^X restrictions, missing glibc `/lib/ld-linux-aarch64.so.1` on Bionic, and occasional missing `+x` bits after VSIX zip extraction.
+- **Bundled Glibc Runtime & ELF Patching (`tools-manifest.lock:361-384`, `scripts/fetch-tools.sh:184-185`, `scripts/patch-elf-bionic.py`, `scripts/verify-apk.sh:67-98`, `THIRD_PARTY_NOTICES.md`)**:
+  - Pinned Termux `glibc 2.44` (`glibc_2.44_aarch64.deb`, `sha256: 5392d254e84c436e96783bcb6ffffe429d6b24c7ad00490f23f06f66c4769fb6`, `LGPL-2.1-or-later AND GPL-2.0-or-later`) and staged 10 shared libraries in `app/src/main/jniLibs/arm64-v8a/`: `libg_ld.so`, `libg_c.so`, `libg_m.so`, `libg_pthread.so`, `libg_dl.so`, `libg_rt.so`, `libg_resolv.so`, `libg_util.so`, `libg_nss_files.so`, `libg_nss_dns.so`.
+  - Extended `scripts/patch-elf-bionic.py` to keep glibc `DT_SONAME`/`DT_NEEDED` intact for `libg_*.so`, enforce 16KB `p_align >= 0x4000`, clear Termux `RPATH`/`RUNPATH`, and neutralize `/data/data/com.termux` strings in `.interp`, `.rodata*`, `.data*`, and `.debug_*` (redirecting `sh` -> `/system/bin/sh` and `etc/hosts` -> `/system/etc/hosts`); updated `scripts/verify-apk.sh` glibc `DT_NEEDED` validation and documented notices in `THIRD_PARTY_NOTICES.md`.
+- **Runtime Symlink Farm & H1/H2 Trampoline (`ServerInstaller.kt`, `ServerProcess.kt`, `preload-platform-shim.js`, `VSCodiumImprovementsTest.kt`)**:
+  - `ServerInstaller.kt:595-606,771-781` populates `tools/glibc-lib/{ld-linux-aarch64.so.1,libc.so.6,...}` symlinks pointing to `nativeLibDir/libg_*.so` alongside `ensureExtensionsExecutable()`.
+  - `ServerProcess.kt:220-227` exports `VSCODIUM_GLIBC_LIB_DIR` and `VSCODIUM_GLIBC_LD` (`nativeLibDir/libg_ld.so`, `setExecutable(true, false)`).
+  - `preload-platform-shim.js:435-983` adds cached ELF/shebang inspection (`elfInspectCache`), uses `fs.realpathSync()` so symlinks into `nativeLibDir` are never misclassified as app data, recursively resolves `#!`, rewrites app-data glibc ELFs (**H2**) via `libg_ld.so --inhibit-cache [--library-path VSCODIUM_GLIBC_LIB_DIR] --argv0 <orig> <realTarget>`, rewrites Bionic/static app-data ELFs (**H1**) via `/system/bin/linker64`, repairs missing `+x` to `0755` (never `0777`), rewrites simple `exec`/`execSync` ELF commands, and preserves real errors/exit codes with SELinux `app_data_file` + `PT_INTERP` + static `ET_EXEC` diagnostics.
+- **Verification**:
+  - `FORCE_FETCH_TOOLS=1 bash scripts/fetch-tools.sh`: exit `0`, `ELF verification PASSED for 60 library/libraries in /app/applet/app/src/main/jniLibs/arm64-v8a`.
+  - `bash -n scripts/fetch-tools.sh scripts/verify-apk.sh && node --check preload-platform-shim.js && node --check workbench-mobile.js && verify-single-source.mjs && verify-ci-guards.mjs`: `SINGLE_SOURCE_SYNC_OK` + `CI_GUARDS_PASS` (`36` settings, `218` CSS classes).
+  - Node H1/H2 functional test (`resolveSpawnInvocation`, `enrichSpawnError`, `rewriteSimpleExecCommand`, `@media` brace balance): `PHASE2_NODE_FUNCTIONAL_PASS`.
+  - `gradle --no-daemon :app:testDebugUnitTest`: `BUILD SUCCESSFUL`, **63/63** unit/Robolectric tests passing (`ExampleRobolectricTest`: 14, `ExampleUnitTest`: 3, `InstanceHubTest`: 18, `VSCodiumImprovementsTest`: 28 including `testPhase2GlibcSymlinkFarmEnvAndTrampolineHooks`).
+  - `gradle --no-daemon :app:assembleDebug`: `BUILD SUCCESSFUL`; `bash scripts/verify-apk.sh`: `All APK verifications PASSED` (`61` APK libs verified, all 10 `libg_*.so` packaged); `app-debug.apk` = `192,556,787` bytes (`-127,779` B vs earlier `192,684,566` B entry).
+- **Honest Limitations & Device Runtime `UNVERIFIED`**:
+  - Grandchild `execve()` calls spawned directly from native child binaries (bypassing Node `child_process`) cannot be intercepted by JS hooks.
+  - On Android 10+ (`targetSdk 34`), SELinux `untrusted_app` restricts `mmap(PROT_EXEC)`/`execve()` on writable `app_data_file`, and `pet` is a static non-PIE `ET_EXEC` (`PT_INTERP=None`), which Bionic `linker64` cannot relocate; live execution of `kilo` via `libg_ld.so` and `pet` on a physical phone remains `UNVERIFIED`.
+
 

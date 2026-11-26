@@ -217,6 +217,14 @@ class ServerProcess(
             env["VSCODIUM_NATIVE_LIB_DIR"] = nativeLibDir
             env["VSCODIUM_TOOLS_DIR"] = dirs.toolsDir.absolutePath
             env["VSCODIUM_TOOLS_BIN"] = dirs.toolsBinDir.absolutePath
+            if (dirs.glibcLibDir.exists()) {
+                env["VSCODIUM_GLIBC_LIB_DIR"] = dirs.glibcLibDir.absolutePath
+            }
+            val glibcLdFile = File(nativeLibDir, "libg_ld.so")
+            if (glibcLdFile.exists()) {
+                glibcLdFile.setExecutable(true, false)
+                env["VSCODIUM_GLIBC_LD"] = glibcLdFile.absolutePath
+            }
             val vscEnvFile = File(dirs.homeDir, ".vscodium-env.sh")
             if (vscEnvFile.exists()) {
                 env["BASH_ENV"] = vscEnvFile.absolutePath
