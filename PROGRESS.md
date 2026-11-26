@@ -202,4 +202,23 @@ Workspace note: No `.git` repository is initialized in `/app/applet` (GitHub pus
   - Grandchild `execve()` calls spawned directly from native child binaries (bypassing Node `child_process`) cannot be intercepted by JS hooks.
   - On Android 10+ (`targetSdk 34`), SELinux `untrusted_app` restricts `mmap(PROT_EXEC)`/`execve()` on writable `app_data_file`, and `pet` is a static non-PIE `ET_EXEC` (`PT_INTERP=None`), which Bionic `linker64` cannot relocate; live execution of `kilo` via `libg_ld.so` and `pet` on a physical phone remains `UNVERIFIED`.
 
+## CI Failures — Phase 1: APK Build (E1) (`DONE` — Local patchelf-guard/JVM/APK verified; GitHub Actions runner `UNVERIFIED`)
+- **Root Cause (`scripts/fetch-server.sh:225-233`, `scripts/fetch-server.sh:106`)**:
+  - In CI (`ubuntu-22.04` with `patchelf` installed), `.github/workflows/android.yml:146-152` runs `./scripts/fetch-server.sh`, `./scripts/fetch-tools.sh` (staging all 10 `libg_*.so`), and then `./gradlew testDebugUnitTest assembleDebug` which invokes `:app:stageServerAssets` (`scripts/fetch-server.sh` again).
+  - `scripts/fetch-server.sh:225-233` looped over `${JNILIBS_DIR}/*.so` excluding only `libpty.so`, so `patchelf --set-soname "${fname}"` and `--set-rpath '$ORIGIN'` overwrote the original glibc `DT_SONAME` (`libdl.so.2` -> `libg_dl.so`, `ld-linux-aarch64.so.1` -> `libg_ld.so`, etc.), causing `scripts/patch-elf-bionic.py:534` (`--verify`) to fail at `:app:stageServerAssets`.
+  - Additionally, `scripts/fetch-server.sh:106` only excluded `! -name "libt_*.so"`, risking deletion of `libg_*.so` if `FORCE_FETCH_SERVER=1` is set.
+- **Single-Source Unmodified Glibc Design**:
+  - Added committed single-source manifest `app/src/main/assets/glibc-farm-manifest.json` mapping all 10 original glibc SONAMEs (`ld-linux-aarch64.so.1`, `libc.so.6`, `libm.so.6`, `libpthread.so.0`, `libdl.so.2`, `librt.so.1`, `libresolv.so.2`, `libutil.so.1`, `libnss_files.so.2`, `libnss_dns.so.2`) -> `libg_*.so`.
+  - `scripts/fetch-server.sh:106,227`: excludes `libg_*.so` from deletion and from the `patchelf` loop.
+  - `scripts/fetch-tools.sh:13,21,80,162-174`: derives and validates glibc staging filenames from `glibc-farm-manifest.json` (`ELF patching complete (37 file(s) updated)` — `libg_*.so` untouched).
+  - `scripts/patch-elf-bionic.py:94-116,413,507-573`: loads `glibc-farm-manifest.json`, completely skips `libg_*` in `patch_directory()` (zero modifications to glibc's own libraries), checks ELF64 AArch64 + required original `DT_SONAME` + `PT_LOAD p_align >= 0x4000` + `DT_NEEDED` + farm completeness in `verify_directory()`, and explicitly allow-lists `libg_*` from `--strict-termux-strings` (with documented reason: default Termux paths are bypassed via `--inhibit-cache --library-path <VSCODIUM_GLIBC_LIB_DIR>`) while preserving strict checks on all Bionic libraries (`T1–T3`, `librg.so`, etc.).
+  - `scripts/verify-apk.sh:56-75` and `ServerInstaller.kt:595-611,704-775`: both read `glibc-farm-manifest.json` directly as single source of truth; updated `VSCodiumImprovementsTest.kt:1408-1438` (`testPhase2GlibcSymlinkFarmEnvAndTrampolineHooks`) to verify `loadGlibcFarmManifest(context)` completeness against staged `jniLibs/arm64-v8a` and symlink creation.
+- **Verification**:
+  - `FORCE_FETCH_TOOLS=1 bash scripts/fetch-tools.sh`: `ELF patching complete (37 file(s) updated)`, `ELF verification PASSED for 60 library/libraries` (T1–T3 + `librg.so` + 10 unmodified `libg_*.so`).
+  - Mock-`patchelf` regression check on `bash scripts/fetch-server.sh`: PASS (zero `patchelf` calls on `libg_*.so`, `ELF verification PASSED for 60 library/libraries`).
+  - `bash -n scripts/fetch-server.sh scripts/fetch-tools.sh scripts/verify-apk.sh`, `verify-single-source.mjs`, `verify-ci-guards.mjs`: PASS (`36` settings, `218` CSS classes).
+  - `gradle --no-daemon :app:testDebugUnitTest`: `BUILD SUCCESSFUL` (**63/63** tests passing, 0 fail, 0 err).
+  - `gradle --no-daemon :app:assembleDebug` + `bash scripts/verify-apk.sh`: `BUILD SUCCESSFUL`, `All APK verifications PASSED` (`61` APK libs verified, `assets/glibc-farm-manifest.json` packaged, `zipalign` OK).
+
+
 

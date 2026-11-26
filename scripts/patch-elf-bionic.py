@@ -17,6 +17,7 @@ Provides a zero-dependency alternative to `patchelf` for environments without
 
 import argparse
 import glob
+import json
 import os
 import re
 import struct
@@ -92,18 +93,29 @@ LEGACY_ENOTDIR_PREFIX_BYTES = b"/dev/null/tmx_disable"
 NEUTRAL_PREFIX_BYTES = b"/system/etc/tmx_disab"
 assert len(TERMUX_PREFIX_BYTES) == len(NEUTRAL_PREFIX_BYTES) == len(LEGACY_ENOTDIR_PREFIX_BYTES)
 
-GLIBC_SONAME_TO_FILE = {
-    "ld-linux-aarch64.so.1": "libg_ld.so",
-    "libc.so.6": "libg_c.so",
-    "libm.so.6": "libg_m.so",
-    "libpthread.so.0": "libg_pthread.so",
-    "libdl.so.2": "libg_dl.so",
-    "librt.so.1": "libg_rt.so",
-    "libresolv.so.2": "libg_resolv.so",
-    "libutil.so.1": "libg_util.so",
-    "libnss_files.so.2": "libg_nss_files.so",
-    "libnss_dns.so.2": "libg_nss_dns.so",
-}
+def load_glibc_farm_manifest() -> dict:
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    manifest_path = os.path.join(repo_root, "app", "src", "main", "assets", "glibc-farm-manifest.json")
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data:
+            return {str(k): str(v) for k, v in data.items()}
+    return {
+        "ld-linux-aarch64.so.1": "libg_ld.so",
+        "libc.so.6": "libg_c.so",
+        "libm.so.6": "libg_m.so",
+        "libpthread.so.0": "libg_pthread.so",
+        "libdl.so.2": "libg_dl.so",
+        "librt.so.1": "libg_rt.so",
+        "libresolv.so.2": "libg_resolv.so",
+        "libutil.so.1": "libg_util.so",
+        "libnss_files.so.2": "libg_nss_files.so",
+        "libnss_dns.so.2": "libg_nss_dns.so",
+    }
+
+
+GLIBC_SONAME_TO_FILE = load_glibc_farm_manifest()
 GLIBC_FILE_TO_SONAME = {v: k for k, v in GLIBC_SONAME_TO_FILE.items()}
 
 ICU_SONAME_RE = re.compile(r"^(libicu(?:data|i18n|uc))\.so\.(\d+)$")
@@ -411,7 +423,8 @@ def patch_directory(target_dir: str, neutralize_termux: bool = False) -> int:
     patched_count = 0
     for path in so_files:
         fname = os.path.basename(path)
-        if fname == "libpty.so":
+        # Never modify libpty.so or glibc's own libraries (keep original DT_SONAME/RPATH/DT_NEEDED intact)
+        if fname == "libpty.so" or fname.startswith("libg_"):
             continue
 
         with open(path, "rb") as f:
@@ -425,44 +438,33 @@ def patch_directory(target_dir: str, neutralize_termux: bool = False) -> int:
             if pa < 0x4000:
                 raise RuntimeError(f"{path}: PT_LOAD alignment {hex(pa)} is < 0x4000")
 
-        is_glibc = fname.startswith("libg_")
-        if not is_glibc:
-            # Ensure PT_INTERP (if present on Bionic executables) is /system/bin/linker64
-            interp = elf.get_interp()
-            if interp is not None and interp != "/system/bin/linker64":
-                p_off, p_sz = elf.pt_interp
-                target_interp = b"/system/bin/linker64\x00"
-                if len(target_interp) > p_sz:
-                    raise RuntimeError(f"{path}: PT_INTERP too small ({p_sz}B) for /system/bin/linker64")
-                elf.data[p_off : p_off + p_sz] = target_interp + b"\x00" * (p_sz - len(target_interp))
-                changed = True
+        # Ensure PT_INTERP (if present on Bionic executables) is /system/bin/linker64
+        interp = elf.get_interp()
+        if interp is not None and interp != "/system/bin/linker64":
+            p_off, p_sz = elf.pt_interp
+            target_interp = b"/system/bin/linker64\x00"
+            if len(target_interp) > p_sz:
+                raise RuntimeError(f"{path}: PT_INTERP too small ({p_sz}B) for /system/bin/linker64")
+            elf.data[p_off : p_off + p_sz] = target_interp + b"\x00" * (p_sz - len(target_interp))
+            changed = True
 
-            for _, tag, val in elf.dyn_entries:
-                if tag == DT_NEEDED:
-                    old_name = elf.read_dynstr(val)
-                    new_name = map_needed_name(old_name)
-                    if new_name != old_name:
-                        if elf.replace_dynstr_inplace(val, new_name):
-                            changed = True
-                elif tag == DT_SONAME:
-                    old_soname = elf.read_dynstr(val)
-                    if old_soname != fname:
-                        if elf.replace_dynstr_inplace(val, fname):
-                            changed = True
-                elif tag in (DT_RPATH, DT_RUNPATH):
-                    old_rpath = elf.read_dynstr(val)
-                    if old_rpath != "$ORIGIN":
-                        if elf.replace_dynstr_inplace(val, "$ORIGIN"):
-                            changed = True
-        else:
-            # Glibc libs keep glibc DT_SONAME / DT_NEEDED so unpatched glibc ELFs find libc.so.6 etc. via symlink farm.
-            # Clear any Termux RPATH/RUNPATH and neutralize PT_INTERP / .rodata com.termux paths.
-            for _, tag, val in elf.dyn_entries:
-                if tag in (DT_RPATH, DT_RUNPATH):
-                    old_rpath = elf.read_dynstr(val)
-                    if "termux" in old_rpath:
-                        if elf.replace_dynstr_inplace(val, "$ORIGIN"):
-                            changed = True
+        for _, tag, val in elf.dyn_entries:
+            if tag == DT_NEEDED:
+                old_name = elf.read_dynstr(val)
+                new_name = map_needed_name(old_name)
+                if new_name != old_name:
+                    if elf.replace_dynstr_inplace(val, new_name):
+                        changed = True
+            elif tag == DT_SONAME:
+                old_soname = elf.read_dynstr(val)
+                if old_soname != fname:
+                    if elf.replace_dynstr_inplace(val, fname):
+                        changed = True
+            elif tag in (DT_RPATH, DT_RUNPATH):
+                old_rpath = elf.read_dynstr(val)
+                if old_rpath != "$ORIGIN":
+                    if elf.replace_dynstr_inplace(val, "$ORIGIN"):
+                        changed = True
 
         if neutralize_termux and neutralize_termux_strings_in_elf(elf):
             changed = True
@@ -508,10 +510,7 @@ def verify_directory(target_dir: str, strict_termux_rodata: bool = False) -> int
 
         is_glibc = bname.startswith("libg_")
         interp = elf.get_interp()
-        if is_glibc:
-            if interp is not None and "com.termux" in interp:
-                errors.append(f"{bname}: glibc PT_INTERP '{interp}' still contains com.termux")
-        else:
+        if not is_glibc:
             if interp is not None and interp != "/system/bin/linker64":
                 errors.append(f"{bname}: unexpected PT_INTERP '{interp}' (expected /system/bin/linker64)")
 
@@ -531,7 +530,11 @@ def verify_directory(target_dir: str, strict_termux_rodata: bool = False) -> int
 
         if is_glibc:
             expected_soname = GLIBC_FILE_TO_SONAME.get(bname)
-            if expected_soname and soname is not None and soname != expected_soname:
+            if not expected_soname:
+                errors.append(f"{bname}: unmapped glibc library (missing from glibc-farm-manifest.json)")
+            elif soname is None:
+                errors.append(f"{bname}: missing required glibc DT_SONAME (expected '{expected_soname}')")
+            elif soname != expected_soname:
                 errors.append(f"{bname}: glibc DT_SONAME '{soname}' does not match expected '{expected_soname}'")
             for rp_label, rp_val in (("DT_RPATH", rpath), ("DT_RUNPATH", runpath)):
                 if rp_val is not None and "termux" in rp_val:
@@ -565,9 +568,17 @@ def verify_directory(target_dir: str, strict_termux_rodata: bool = False) -> int
                 f"{bname}: contains legacy {LEGACY_ENOTDIR_PREFIX_BYTES.decode()} string (causes ENOTDIR in OpenSSL/libc)"
             )
 
-        if strict_termux_rodata and bname != "libnode.so":
+        # Termux glibc libraries (libg_*) remain unmodified and legitimately carry default Termux search paths
+        # (e.g. /data/data/com.termux/files/usr/glibc/lib/ and ld.so.cache), which are always bypassed at runtime
+        # because preload-platform-shim.js invokes libg_ld.so with --inhibit-cache --library-path <VSCODIUM_GLIBC_LIB_DIR>.
+        if strict_termux_rodata and bname != "libnode.so" and not is_glibc:
             if TERMUX_PREFIX_BYTES in raw:
                 errors.append(f"{bname}: contains unneutralized {TERMUX_PREFIX_BYTES.decode()} string")
+
+    if any(b.startswith("libg_") for b in available):
+        missing_farm = sorted(set(GLIBC_SONAME_TO_FILE.values()) - available)
+        if missing_farm:
+            errors.append(f"Incomplete glibc farm mapping: missing {missing_farm} from {target_dir}")
 
     if errors:
         for e in errors:

@@ -10,6 +10,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MANIFEST_LOCK="${REPO_ROOT}/tools-manifest.lock"
+GLIBC_FARM_MANIFEST="${REPO_ROOT}/app/src/main/assets/glibc-farm-manifest.json"
 DOWNLOAD_DIR="${REPO_ROOT}/.cache/tools-download"
 SERVER_CACHE_DIR="${REPO_ROOT}/.cache/server-download"
 JNILIBS_DIR="${REPO_ROOT}/app/src/main/jniLibs/arm64-v8a"
@@ -17,6 +18,10 @@ TOOLS_ASSETS_DIR="${REPO_ROOT}/app/src/main/assets/tools"
 
 if [[ ! -f "${MANIFEST_LOCK}" ]]; then
     echo "ERROR: tools-manifest.lock not found at ${MANIFEST_LOCK}" >&2
+    exit 1
+fi
+if [[ ! -f "${GLIBC_FARM_MANIFEST}" ]]; then
+    echo "ERROR: glibc-farm-manifest.json not found at ${GLIBC_FARM_MANIFEST}" >&2
     exit 1
 fi
 
@@ -64,7 +69,7 @@ fi
 
 echo "=== Staging Native Terminal Tools from tools-manifest.lock ==="
 
-python3 - "${MANIFEST_LOCK}" "${DOWNLOAD_DIR}" "${SERVER_CACHE_DIR}" "${JNILIBS_DIR}" "${TOOLS_ASSETS_DIR}" "${LOCK_SHA}" << 'PYEOF'
+python3 - "${MANIFEST_LOCK}" "${GLIBC_FARM_MANIFEST}" "${DOWNLOAD_DIR}" "${SERVER_CACHE_DIR}" "${JNILIBS_DIR}" "${TOOLS_ASSETS_DIR}" "${LOCK_SHA}" << 'PYEOF'
 import gzip
 import hashlib
 import io
@@ -78,8 +83,9 @@ import sys
 import tarfile
 import urllib.request
 
-manifest_path, download_dir, server_cache_dir, jnilibs_dir, tools_assets_dir, lock_sha = sys.argv[1:7]
+manifest_path, glibc_farm_path, download_dir, server_cache_dir, jnilibs_dir, tools_assets_dir, lock_sha = sys.argv[1:8]
 manifest = json.load(open(manifest_path))
+glibc_farm_map = json.load(open(glibc_farm_path))
 
 def ensure_deb(pkg_entry):
     fname = pkg_entry["filename"]
@@ -162,7 +168,20 @@ staged_binaries = []
 for entry in manifest["packages"]:
     pkg = entry["package"]
     deb_path = ensure_deb(entry)
-    elf_mappings = entry["elf_mappings"]
+    elf_mappings = dict(entry["elf_mappings"])
+    if entry.get("tier") == "glibc":
+        # Derive expected packaged filenames from single-source glibc-farm-manifest.json
+        for src_path in list(elf_mappings.keys()):
+            soname = os.path.basename(src_path)
+            if soname not in glibc_farm_map:
+                raise RuntimeError(f"glibc-farm-manifest.json missing mapping for {soname}")
+            elf_mappings[src_path] = glibc_farm_map[soname]
+        staged_sonames = {os.path.basename(p) for p in elf_mappings}
+        if set(glibc_farm_map.keys()) != staged_sonames:
+            raise RuntimeError(
+                f"glibc-farm-manifest.json keys {sorted(glibc_farm_map.keys())} do not match "
+                f"tools-manifest.lock glibc entries {sorted(staged_sonames)}"
+            )
 
     with extract_data_tar(deb_path) as tar:
         matched_map = set()

@@ -52,6 +52,13 @@ echo "Available lib*.so in APK: ${AVAILABLE_LIBS}"
 SYSTEM_LIBS="libc.so libm.so libdl.so liblog.so libstdc++.so"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+GLIBC_MANIFEST_PATH="${WORK_DIR}/assets/glibc-farm-manifest.json"
+unzip -q "${APK_PATH}" "assets/glibc-farm-manifest.json" -d "${WORK_DIR}" 2>/dev/null || true
+if [[ ! -f "${GLIBC_MANIFEST_PATH}" ]]; then
+    echo "FAIL: Missing assets/glibc-farm-manifest.json inside APK!" >&2
+    exit 1
+fi
 
 if command -v readelf >/dev/null 2>&1; then
     echo "--- readelf -d checks for each .so ---"
@@ -64,22 +71,10 @@ if command -v readelf >/dev/null 2>&1; then
         # Check DT_NEEDED
         NEEDED_LIBS=$(readelf -d "${f}" | grep 'NEEDED' | sed -n 's/.*\[\(.*\)\]/\1/p' || true)
         for needed in ${NEEDED_LIBS}; do
-            # Check if needed is system lib, present in available libs, or mapped glibc runtime lib for libg_*.so
+            # Check if needed is system lib, present in available libs, or mapped glibc runtime lib in glibc-farm-manifest.json
             is_valid=false
             if [[ "${bname}" == libg_*.so ]]; then
-                case "${needed}" in
-                    ld-linux-aarch64.so.1) mapped="libg_ld.so" ;;
-                    libc.so.6) mapped="libg_c.so" ;;
-                    libm.so.6) mapped="libg_m.so" ;;
-                    libpthread.so.0) mapped="libg_pthread.so" ;;
-                    libdl.so.2) mapped="libg_dl.so" ;;
-                    librt.so.1) mapped="libg_rt.so" ;;
-                    libresolv.so.2) mapped="libg_resolv.so" ;;
-                    libutil.so.1) mapped="libg_util.so" ;;
-                    libnss_files.so.2) mapped="libg_nss_files.so" ;;
-                    libnss_dns.so.2) mapped="libg_nss_dns.so" ;;
-                    *) mapped="" ;;
-                esac
+                mapped=$(python3 -c "import json,sys; m=json.load(open(sys.argv[1])); print(m.get(sys.argv[2],''))" "${GLIBC_MANIFEST_PATH}" "${needed}")
                 if [[ -n "${mapped}" ]]; then
                     for av in ${AVAILABLE_LIBS}; do
                         if [[ "${mapped}" == "${av}" ]]; then

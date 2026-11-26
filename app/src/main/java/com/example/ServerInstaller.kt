@@ -592,18 +592,23 @@ object ServerInstaller {
         "git-upload-archive" to "libt_git.so"
     )
 
-    internal val GLIBC_LIB_LINKS: Map<String, String> = mapOf(
-        "ld-linux-aarch64.so.1" to "libg_ld.so",
-        "libc.so.6" to "libg_c.so",
-        "libm.so.6" to "libg_m.so",
-        "libpthread.so.0" to "libg_pthread.so",
-        "libdl.so.2" to "libg_dl.so",
-        "librt.so.1" to "libg_rt.so",
-        "libresolv.so.2" to "libg_resolv.so",
-        "libutil.so.1" to "libg_util.so",
-        "libnss_files.so.2" to "libg_nss_files.so",
-        "libnss_dns.so.2" to "libg_nss_dns.so"
-    )
+    internal const val GLIBC_FARM_MANIFEST_ASSET = "glibc-farm-manifest.json"
+
+    internal fun loadGlibcFarmManifest(context: Context): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        context.assets.open(GLIBC_FARM_MANIFEST_ASSET).bufferedReader().use { reader ->
+            val obj = JSONObject(reader.readText())
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val soname = keys.next().trim()
+                val soFile = obj.optString(soname, "").trim()
+                if (soname.isNotEmpty() && soFile.isNotEmpty()) {
+                    out[soname] = soFile
+                }
+            }
+        }
+        return out
+    }
 
     internal val BUSYBOX_APPLETS: List<String> = listOf(
         "[", "[[", "ar", "arch", "arp", "arping", "ascii", "ash", "awk", "base32", "base64",
@@ -702,7 +707,11 @@ object ServerInstaller {
         toolsCaCertFile.parentFile?.mkdirs()
         glibcLibDir.mkdirs()
 
-        ensureToolBinSymlinks(nativeLibDir, toolsBinDir, gitExecDir, glibcLibDir)
+        val glibcFarmLinks = runCatching { loadGlibcFarmManifest(context) }.getOrElse { e ->
+            Log.w(TAG, "Failed to read $GLIBC_FARM_MANIFEST_ASSET", e)
+            emptyMap()
+        }
+        ensureToolBinSymlinks(nativeLibDir, toolsBinDir, gitExecDir, glibcLibDir, glibcFarmLinks)
         val symlinksOk = testToolsBinExecutable(toolsBinDir, nativeLibDir)
         seedInstanceHomeFiles(toolsDir = toolsDir, homeDir = homeDir)
 
@@ -731,7 +740,8 @@ object ServerInstaller {
         nativeLibDir: String,
         toolsBinDir: File,
         gitExecDir: File,
-        glibcLibDir: File? = null
+        glibcLibDir: File? = null,
+        glibcLinks: Map<String, String> = emptyMap()
     ) {
         if (nativeLibDir.isBlank()) return
         val nativeDir = File(nativeLibDir)
@@ -769,9 +779,9 @@ object ServerInstaller {
         }
 
         // 4. glibc runtime symlink farm for dynamically linked linux-arm64 extension ELFs (H2)
-        if (glibcLibDir != null) {
+        if (glibcLibDir != null && glibcLinks.isNotEmpty()) {
             glibcLibDir.mkdirs()
-            for ((soname, soName) in GLIBC_LIB_LINKS) {
+            for ((soname, soName) in glibcLinks) {
                 val soFile = File(nativeDir, soName)
                 if (soFile.exists()) {
                     soFile.setExecutable(true, false)

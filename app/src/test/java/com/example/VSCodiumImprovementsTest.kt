@@ -1409,8 +1409,18 @@ class VSCodiumImprovementsTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val tempRoot = File(context.cacheDir, "phase2-glibc-test-${System.nanoTime()}").apply { mkdirs() }
         try {
+            val farmManifest = ServerInstaller.loadGlibcFarmManifest(context)
+            assertEquals(10, farmManifest.size)
+            val realJniLibs = File("src/main/jniLibs/arm64-v8a")
+            if (realJniLibs.exists()) {
+                for ((soname, soName) in farmManifest) {
+                    val packaged = File(realJniLibs, soName)
+                    assertTrue("Packaged glibc lib $soName for $soname must exist", packaged.exists() && packaged.length() > 0)
+                }
+            }
+
             val nativeDir = File(tempRoot, "native").apply { mkdirs() }
-            ServerInstaller.GLIBC_LIB_LINKS.values.distinct().forEach { soName ->
+            farmManifest.values.distinct().forEach { soName ->
                 File(nativeDir, soName).writeText("ELF_GLIBC_$soName")
             }
             val fakeNode = File(nativeDir, "libnode.so").apply { writeText("ELF_NODE") }
@@ -1427,8 +1437,7 @@ class VSCodiumImprovementsTest {
             )
 
             assertTrue("tools/glibc-lib directory must be created", toolsDirs.glibcLibDir.exists())
-            assertEquals(10, ServerInstaller.GLIBC_LIB_LINKS.size)
-            for ((soname, soName) in ServerInstaller.GLIBC_LIB_LINKS) {
+            for ((soname, soName) in farmManifest) {
                 val linkFile = File(toolsDirs.glibcLibDir, soname)
                 assertTrue("Expected glibc symlink $soname", java.nio.file.Files.isSymbolicLink(linkFile.toPath()))
                 assertEquals(File(nativeDir, soName).canonicalPath, linkFile.canonicalPath)

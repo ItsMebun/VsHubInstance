@@ -1,0 +1,12 @@
+{
+  "ld-linux-aarch64.so.1": "libg_ld.so",
+  "libc.so.6": "libg_c.so",
+  "libm.so.6": "libg_m.so",
+  "libpthread.so.0": "libg_pthread.so",
+  "libdl.so.2": "libg_dl.so",
+  "librt.so.1": "libg_rt.so",
+  "libresolv.so.2": "libg_resolv.so",
+  "libutil.so.1": "libg_util.so",
+  "libnss_files.so.2": "libg_nss_files.so",
+  "libnss_dns.so.2": "libg_nss_dns.so"
+}
