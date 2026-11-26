@@ -220,5 +220,27 @@ Workspace note: No `.git` repository is initialized in `/app/applet` (GitHub pus
   - `gradle --no-daemon :app:testDebugUnitTest`: `BUILD SUCCESSFUL` (**63/63** tests passing, 0 fail, 0 err).
   - `gradle --no-daemon :app:assembleDebug` + `bash scripts/verify-apk.sh`: `BUILD SUCCESSFUL`, `All APK verifications PASSED` (`61` APK libs verified, `assets/glibc-farm-manifest.json` packaged, `zipalign` OK).
 
+## CI Failures — Phase 2: Snapshot Harness Rules (E2 a, b, h, i) & Unit Test CI Race Fix (`DONE` — Node/JVM verified; live Playwright Chromium runner `UNVERIFIED`)
+- **CI `750b5290` `InstanceHubTest > testReturnToHubIpcAction` Race Fix (`FolderPickerIpc.kt:186-335`, `InstanceHubTest.kt:291-324`)**:
+  - **Root cause**: `FolderPickerIpc.start(scope)` launches `FileObserver` + background poller on `Dispatchers.IO`; writing `pick-folder.req` via non-atomic `writeText()` opens and truncates a 0-byte file before flushing JSON, letting `checkAndProcessRequest()` read `""` and unlink `pick-folder.req` mid-write, while `returnedCount` in `InstanceHubTest.kt:296` lacked atomic synchronization.
+  - **Fix**: Added a `250ms` grace window in `FolderPickerIpc.checkAndProcessRequest()` before deleting an unparseable/empty new `.req` file and tightened `pollerJob` poll interval (`350 -> 200ms`); updated `InstanceHubTest.kt` to use `FolderPickerIpc.writeAtomicText(...)`, `AtomicInteger`, and a `CountDownLatch` (`5s` await).
+- **Documented Allow-List & Auditable Ignored Counts (`scripts/playwright-harness/harness-rules.mjs`, `capture-snapshots.mjs`, `test-harness-rules.mjs`, `README.md`)**:
+  - **`sr-offscreen` (E2 a)**: Allow-lists screen-reader-only / offscreen-by-design elements (`position: absolute|fixed` with `left`/`right` beyond `±1000px`, `clip`/`clip-path` 0/1px rects, or `aria-live` containers, catching `.monaco-aria-container`, `.monaco-alert`, `.quick-input-visible-count`, and nested `.monaco-count-badge`).
+  - **`sash-hitarea` (E2 b)**: Allow-lists VS Code's invisible sash hit areas (`.orthogonal-drag-handle`, `.monaco-sash`) when zero-text, zero-media/control children, and transparent background.
+  - Logged allow-listed hits per rule as separate auditable `ignored` counts (`[sr=..., sash=..., scroll=...]`); pass/fail evaluates strictly on non-allow-listed (`real`) offenders plus `UNREACHED` surfaces while preserving the compact offender table in logs.
+- **Walkthrough Reachability & Fast Palette Handling (E2 h)**:
+  - Fixed `12_walkthrough_welcome` in `capture-snapshots.mjs`: inspects `.gettingStartedContainer` first without triggering Quick Input, closes/blurs `.webview` iframes before palette triggers so `F1` isn't swallowed by an extension webview frame, replaces `8s` `waitForSelector` stalls with `2.5s` + `Control+Shift+P` fallback, and enforces `SURFACE_SPECS` `reachedSelectors` across all 12 surfaces (failing loudly on `UNREACHED`, never silently passing).
+- **CI Minutes Reduction (E2 i) (`.github/workflows/android.yml:14-21,310-335`, `scripts/playwright-harness/baseline-counts.json`)**:
+  - Committed lightweight `baseline-counts.json` (counts per surface, zero images, recording `ce7957d` `before` `72/72/659/341` and pre-fix reference).
+  - On `push`/`pull_request`, skips `--mode=before` and runs `--viewports=390x844,844x390 --baseline=baseline-counts.json`; on `workflow_dispatch`, runs all 6 viewports (`--mode=before` runs only when `workflow_dispatch.inputs.run_before == true`), preserving `timeout-minutes` (`25/5/20`) and zero `actions/upload-artifact`.
+- **Verification**:
+  - `node --check scripts/playwright-harness/harness-rules.mjs scripts/playwright-harness/capture-snapshots.mjs scripts/playwright-harness/test-harness-rules.mjs` (`PASS`).
+  - `node scripts/playwright-harness/test-harness-rules.mjs` (`HARNESS_RULES_UNIT_TEST_PASS`).
+  - `node scripts/playwright-harness/verify-single-source.mjs` (`SINGLE_SOURCE_SYNC_OK`).
+  - `node scripts/verify-ci-guards.mjs` (`CI_GUARDS_PASS`: `36` settings, `218` CSS classes).
+  - `gradle --no-daemon :app:testDebugUnitTest` (`BUILD SUCCESSFUL`).
+- **`UNVERIFIED`**: Live Playwright Chromium execution of `capture-snapshots.mjs` (`Playwright` browser binaries are not installed in this container; verified once pushed to GitHub Actions).
+
+
 
 

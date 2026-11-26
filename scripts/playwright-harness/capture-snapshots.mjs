@@ -6,51 +6,52 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import {
+  VIEWPORTS,
+  SURFACE_SPECS,
+  SCROLL_ALLOW_LIST,
+  DOCUMENTED_ALLOW_RULES,
+  evaluateSurfaceCandidates,
+  compareReportWithBaseline,
+  formatCompactOffenderTable
+} from './harness-rules.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
 const manifestLock = JSON.parse(fs.readFileSync(path.join(repoRoot, 'server-manifest.lock'), 'utf8'));
 const vscTag = manifestLock.vscodium_tag;
 
-const VIEWPORTS = [
-  { name: 'p360', width: 360, height: 800, dsf: 1.5 },
-  { name: 'p390', width: 390, height: 844, dsf: 1.5 },
-  { name: 'p412', width: 412, height: 915, dsf: 1.5 },
-  { name: 't600', width: 600, height: 960, dsf: 1.25 },
-  { name: 'l844', width: 844, height: 390, dsf: 1.5 },
-  { name: 'l915', width: 915, height: 412, dsf: 1.25 }
-];
-
-// Explicit allow-list of containers permitted to scroll horizontally (with rationale).
-const SCROLL_ALLOW_LIST = [
-  { selector: '.tabs-container', reason: 'Single-row horizontally scrollable editor tab strip' },
-  { selector: '.monaco-breadcrumbs', reason: 'Horizontally scrollable breadcrumb path bar' },
-  { selector: '.part.statusbar > .right-items', reason: 'Touch-pannable status bar right-items strip' },
-  { selector: '.monaco-editor .view-lines', reason: 'Code editor text viewport (intentional code lines)' },
-  { selector: '.monaco-editor .lines-content', reason: 'Code editor horizontal scroll layer' },
-  { selector: '.monaco-editor .overflow-guard', reason: 'Code editor internal scrollable guard' },
-  { selector: '.xterm-screen', reason: 'Terminal PTY cell grid canvas' },
-  { selector: '.xterm-viewport', reason: 'Terminal scrollback viewport' },
-  { selector: '.monaco-keybinding-key', reason: 'Compact keycap token' },
-  { selector: '.setting-item-modified-indicator', reason: '2px left gutter indicator' },
-  { selector: '.monaco-inputbox > .ibwrapper > .input', reason: 'Single-line filter input box' },
-  { selector: '.keybindings-table-container', reason: 'Horizontally scrollable Keyboard Shortcuts table preserving full Command names' },
-  { selector: '.profile-associations-table', reason: 'Horizontally scrollable Profiles associations table' }
-];
+function normalizeViewportToken(token) {
+  const key = token.trim().toLowerCase();
+  const matched = VIEWPORTS.find((v) => v.name.toLowerCase() === key || `${v.width}x${v.height}` === key);
+  return matched ? matched.name : token.trim();
+}
 
 function parseArgs() {
   const args = {
     mode: 'after',
     out: path.join(__dirname, 'snapshots/after'),
     allowOverflow: false,
-    viewports: null
+    allowUnreached: false,
+    viewports: null,
+    baseline: null,
+    writeBaseline: null
   };
   for (const arg of process.argv.slice(2)) {
     if (arg.startsWith('--mode=')) args.mode = arg.slice(7);
     else if (arg.startsWith('--out=')) args.out = path.resolve(process.cwd(), arg.slice(6));
     else if (arg === '--allow-overflow') args.allowOverflow = true;
+    else if (arg === '--allow-unreached') args.allowUnreached = true;
     else if (arg.startsWith('--viewports=')) {
-      args.viewports = arg.slice(12).split(',').map((s) => s.trim()).filter(Boolean);
+      args.viewports = arg
+        .slice(12)
+        .split(',')
+        .map(normalizeViewportToken)
+        .filter(Boolean);
+    } else if (arg.startsWith('--baseline=')) {
+      args.baseline = path.resolve(process.cwd(), arg.slice(11));
+    } else if (arg.startsWith('--write-baseline=')) {
+      args.writeBaseline = path.resolve(process.cwd(), arg.slice(17));
     }
   }
   return args;
@@ -70,9 +71,9 @@ function detectWebpEncoder() {
 
 function writeSnapshotImage(pngBuffer, outBasePath, webpEncoder) {
   if (!webpEncoder) {
-    const jpgOrPng = `${outBasePath}.png`;
-    fs.writeFileSync(jpgOrPng, pngBuffer);
-    return path.basename(jpgOrPng);
+    const pngPath = `${outBasePath}.png`;
+    fs.writeFileSync(pngPath, pngBuffer);
+    return path.basename(pngPath);
   }
   const tmpPng = `${outBasePath}.tmp.png`;
   const webpPath = `${outBasePath}.webp`;
@@ -196,38 +197,92 @@ async function waitForServerReady(port, serverLogs, timeoutMs = 30000) {
 }
 
 /**
- * Universal DOM Overflow & Truncation Detector (B2 & B3):
- * Walks every visible element inside the DOM rather than hardcoding outer containers,
- * catching hidden-clipped children (like Settings descriptions inside fixed-width SplitViews)
- * and measuring sidebar/list ellipsis truncation.
+ * Collects raw DOM overflow & truncation candidates inside page.evaluate(),
+ * then delegates classification into real vs documented allow-listed ("ignored")
+ * buckets to evaluateSurfaceCandidates() in harness-rules.mjs.
  */
 async function measureOverflowAndTruncation(page, surfaceName) {
-  return page.evaluate(({ allowSelectors, surface }) => {
+  const raw = await page.evaluate(({ scrollAllowList }) => {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const docScrollWidth = document.documentElement.scrollWidth;
-    const issues = [];
-    const truncations = [];
-    const seenIssueKeys = new Set();
-    const seenTruncKeys = new Set();
+    const overflowCandidates = [];
+    const truncationCandidates = [];
 
     function describeEl(el) {
       const tag = el.tagName.toLowerCase();
-      const cls = typeof el.className === 'string' && el.className.trim()
-        ? '.' + el.className.trim().split(/\s+/).slice(0, 3).join('.')
-        : '';
+      const cls =
+        typeof el.className === 'string' && el.className.trim()
+          ? '.' + el.className.trim().split(/\s+/).slice(0, 3).join('.')
+          : '';
       return `${tag}${cls}`;
     }
 
-    function isInAllowList(el) {
-      for (const sel of allowSelectors) {
-        if (el.matches(sel) || el.closest(sel)) return true;
-      }
-      return false;
+    function readBox(el, style, rect) {
+      return {
+        position: style.position,
+        leftCss: style.left,
+        rightCss: style.right,
+        left: rect.left,
+        right: rect.right,
+        width: rect.width,
+        height: rect.height,
+        clip: style.clip,
+        clipPath: style.clipPath,
+        backgroundColor: style.backgroundColor,
+        backgroundImage: style.backgroundImage
+      };
     }
 
-    if (docScrollWidth > vw + 1) {
-      issues.push(`documentElement.scrollWidth=${docScrollWidth} > vw=${vw}`);
+    function collectRuleMetadata(el, selfStyle, selfRect) {
+      const selfBox = readBox(el, selfStyle, selfRect);
+      const ancestorOffscreenBoxes = [];
+      let hasAriaLiveContainer = false;
+      let scrollAllowReason = null;
+
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        const liveAttr = cur.getAttribute('aria-live');
+        if (liveAttr && liveAttr !== 'off') {
+          hasAriaLiveContainer = true;
+        }
+        if (!scrollAllowReason) {
+          for (const entry of scrollAllowList) {
+            if (cur.matches(entry.selector)) {
+              scrollAllowReason = entry.reason;
+              break;
+            }
+          }
+        }
+        if (cur !== el) {
+          const st = getComputedStyle(cur);
+          const rc = cur.getBoundingClientRect();
+          if (
+            st.position === 'absolute' ||
+            st.position === 'fixed' ||
+            (st.clip && st.clip !== 'auto') ||
+            (st.clipPath && st.clipPath !== 'none')
+          ) {
+            ancestorOffscreenBoxes.push(readBox(cur, st, rc));
+          }
+        }
+        cur = cur.parentElement;
+      }
+
+      const isSashOrDragHandle = el.matches('.orthogonal-drag-handle, .monaco-sash');
+      const textLength = (el.textContent || '').trim().length;
+      const hasMediaOrControlChild = Boolean(el.querySelector('img, svg, canvas, video, input, button, a'));
+
+      return {
+        selfBox,
+        ancestorOffscreenBoxes,
+        hasAriaLiveContainer,
+        isSashOrDragHandle,
+        textLength,
+        hasMediaOrControlChild,
+        matchesScrollAllowList: Boolean(scrollAllowReason),
+        scrollAllowReason
+      };
     }
 
     const all = document.querySelectorAll('*');
@@ -237,56 +292,56 @@ async function measureOverflowAndTruncation(page, surfaceName) {
         continue;
       }
       if (el.closest('[aria-hidden="true"]')) continue;
-      // Ignore closed/inactive workbench parts (e.g. nosidebar or closed bottom panel)
       if (el.closest('.monaco-workbench.nosidebar .part.sidebar')) continue;
       if (el.closest('.part.panel') && el.closest('.part.panel').getBoundingClientRect().height === 0) continue;
       if (el.closest('.monaco-editor .view-line')) continue;
 
       const r = el.getBoundingClientRect();
       if (r.width < 1 || r.height < 1) continue;
-      // Offscreen virtualized elements strictly outside vertical viewport aren't rendered on screen
       if (r.bottom < -2 || r.top > vh + 2) continue;
 
       const desc = describeEl(el);
-      const allow = isInAllowList(el);
+      let meta = null;
+      const getMeta = () => {
+        if (!meta) meta = collectRuleMetadata(el, style, r);
+        return meta;
+      };
 
-      // 1) Visible rect outside horizontal viewport bounds (catches overflowing dialogs, split views, and clipped children!)
-      if (!allow && (r.right > vw + 1 || r.left < -1)) {
-        // Ignore intentionally hidden closed overlay drawer off left edge
-        const drawerClosed = el.closest('.vsc-drawer-closed');
-        if (!drawerClosed) {
-          const key = `rect:${desc}`;
-          if (!seenIssueKeys.has(key)) {
-            seenIssueKeys.add(key);
-            issues.push(
-              `rect-overflow ${desc}: left=${Math.round(r.left)} right=${Math.round(r.right)} w=${Math.round(r.width)} vw=${vw}`
-            );
-          }
+      // 1) Visible rect outside horizontal viewport bounds
+      if (r.right > vw + 1 || r.left < -1) {
+        if (!el.closest('.vsc-drawer-closed')) {
+          overflowCandidates.push({
+            kind: 'rect-overflow',
+            desc,
+            message: `${desc}: left=${Math.round(r.left)} right=${Math.round(r.right)} w=${Math.round(r.width)} vw=${vw}`,
+            ...getMeta()
+          });
         }
       }
 
-      // 2) Internal horizontal overflow / clipped container (e.g. Settings descriptions clipped inside SplitView/row)
-      if (!allow && el.clientWidth > 16 && el.scrollWidth > el.clientWidth + 2) {
+      // 2) Internal horizontal overflow / clipped container
+      if (el.clientWidth > 16 && el.scrollWidth > el.clientWidth + 2) {
         const isEllipsis = style.textOverflow === 'ellipsis' && style.whiteSpace === 'nowrap';
         if (!isEllipsis) {
-          // Only report leaf-most content boxes or explicit text blocks so parent wrappers don't duplicate noise
           const hasOverflowChild = Array.from(el.children).some(
             (ch) => ch.clientWidth > 16 && ch.scrollWidth > ch.clientWidth + 2
           );
-          if (!hasOverflowChild || el.matches('.setting-item-description, .setting-item-markdown, .settings-tree-container, .monaco-tl-row')) {
-            const key = `scroll:${desc}`;
-            if (!seenIssueKeys.has(key)) {
-              seenIssueKeys.add(key);
-              const sampleText = (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 48);
-              issues.push(
-                `inner-clip ${desc}: scrollW=${el.scrollWidth} > clientW=${el.clientWidth} (vw=${vw}) "${sampleText}"`
-              );
-            }
+          if (
+            !hasOverflowChild ||
+            el.matches('.setting-item-description, .setting-item-markdown, .settings-tree-container, .monaco-tl-row')
+          ) {
+            const sampleText = (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 48);
+            overflowCandidates.push({
+              kind: 'inner-clip',
+              desc,
+              message: `${desc}: scrollW=${el.scrollWidth} > clientW=${el.clientWidth} (vw=${vw}) "${sampleText}"`,
+              ...getMeta()
+            });
           }
         }
       }
 
-      // 3) Truncation detector (B3) on sidebar labels, view titles, list rows & extension items
+      // 3) Truncation detector on sidebar labels, view titles, list rows, extension items, keybindings
       if (
         el.clientWidth > 0 &&
         el.scrollWidth > el.clientWidth + 2 &&
@@ -295,17 +350,13 @@ async function measureOverflowAndTruncation(page, surfaceName) {
       ) {
         const txt = (el.textContent || '').trim().replace(/\s+/g, ' ');
         if (txt.length > 0 && txt.length < 160) {
-          const tKey = `${desc}:${txt.slice(0, 32)}`;
-          if (!seenTruncKeys.has(tKey)) {
-            seenTruncKeys.add(tKey);
-            truncations.push({
-              surface,
-              selector: desc,
-              clientWidth: el.clientWidth,
-              scrollWidth: el.scrollWidth,
-              text: txt.slice(0, 64)
-            });
-          }
+          truncationCandidates.push({
+            desc,
+            clientWidth: el.clientWidth,
+            scrollWidth: el.scrollWidth,
+            text: txt.slice(0, 64),
+            ...getMeta()
+          });
         }
       }
     }
@@ -325,31 +376,90 @@ async function measureOverflowAndTruncation(page, surfaceName) {
     return {
       vw,
       vh,
-      scrollWidth: docScrollWidth,
+      docScrollWidth,
       extensionWebviewCount,
       mobileUiHash,
       terminalTabText,
-      issues: issues.slice(0, 15),
-      totalIssueCount: issues.length,
-      truncationCount: truncations.length,
-      truncationSamples: truncations.slice(0, 12)
+      overflowCandidates,
+      truncationCandidates
     };
   }, {
-    allowSelectors: SCROLL_ALLOW_LIST.map((x) => x.selector),
-    surface: surfaceName
+    scrollAllowList: SCROLL_ALLOW_LIST
   });
+
+  return evaluateSurfaceCandidates(raw, surfaceName);
 }
 
-async function runCommandPalette(page, commandLabel) {
-  await page.keyboard.press('Escape');
-  await page.waitForTimeout(100);
+async function focusTopWorkbench(page) {
+  await page
+    .evaluate(() => {
+      window.focus();
+      const active = document.activeElement;
+      if (active && active.tagName === 'IFRAME') {
+        active.blur();
+      }
+      if (document.body && typeof document.body.focus === 'function') {
+        document.body.focus();
+      }
+    })
+    .catch(() => {});
+  await page.locator('.part.statusbar').first().click({ position: { x: 4, y: 4 }, force: true }).catch(() => {});
+}
+
+async function openQuickInput(page, shortTimeoutMs = 2500) {
+  await focusTopWorkbench(page);
+  await page.keyboard.press('Escape').catch(() => {});
+  await page.waitForTimeout(80);
   await page.keyboard.press('F1');
-  await page.waitForSelector('.quick-input-widget', { state: 'visible', timeout: 8000 });
-  await page.waitForTimeout(180);
+  try {
+    await page.waitForSelector('.quick-input-widget', { state: 'visible', timeout: shortTimeoutMs });
+    return true;
+  } catch {
+    // Retry once via Control+Shift+P after refocusing a top-frame chrome region
+    await focusTopWorkbench(page);
+    await page.keyboard.press('Control+Shift+P').catch(() => {});
+    await page.waitForSelector('.quick-input-widget', { state: 'visible', timeout: shortTimeoutMs });
+    return true;
+  }
+}
+
+async function runCommandPalette(page, commandLabel, opts = {}) {
+  await openQuickInput(page, opts.timeoutMs || 2500);
+  await page.waitForTimeout(140);
   await page.keyboard.type(commandLabel, { delay: 10 });
-  await page.waitForTimeout(450);
+  await page.waitForTimeout(380);
+  if (opts.exactMatch) {
+    const exactRow = page
+      .locator('.quick-input-list-row', { hasText: commandLabel })
+      .first();
+    if (await exactRow.count()) {
+      await exactRow.click();
+      await page.waitForTimeout(450);
+      return;
+    }
+  }
   await page.keyboard.press('Enter');
-  await page.waitForTimeout(600);
+  await page.waitForTimeout(500);
+}
+
+async function openWalkthroughWelcome(page) {
+  const walkthrough = page.locator('.gettingStartedContainer').first();
+  if (await walkthrough.isVisible().catch(() => false)) {
+    return;
+  }
+
+  // Leave any webview iframe tab first so top-level keybindings receive focus without delay
+  const closeActiveTab = page.locator('.editor-group-container .tab.active .tab-actions .codicon-close').first();
+  if (await closeActiveTab.isVisible().catch(() => false)) {
+    await closeActiveTab.click({ force: true }).catch(() => {});
+    await page.waitForTimeout(250);
+    if (await walkthrough.isVisible().catch(() => false)) {
+      return;
+    }
+  }
+
+  await runCommandPalette(page, 'Help: Welcome', { exactMatch: true, timeoutMs: 2500 });
+  await walkthrough.waitFor({ state: 'visible', timeout: 5000 });
 }
 
 async function trustWorkspaceIfDialogVisible(page) {
@@ -362,8 +472,35 @@ async function trustWorkspaceIfDialogVisible(page) {
   return false;
 }
 
+async function checkSurfaceReached(page, surfaceName) {
+  const spec = SURFACE_SPECS.find((s) => s.name === surfaceName);
+  if (!spec) {
+    return { reached: false, reason: `Unknown surface spec: ${surfaceName}` };
+  }
+  for (const sel of spec.reachedSelectors) {
+    const visible = await page.locator(sel).first().isVisible().catch(() => false);
+    if (visible) {
+      return { reached: true, matchedSelector: sel, reason: null };
+    }
+  }
+  return {
+    reached: false,
+    matchedSelector: null,
+    reason: `None of [${spec.reachedSelectors.join(', ')}] became visible`
+  };
+}
+
 async function main() {
-  const { mode, out, allowOverflow, viewports: vpFilter } = parseArgs();
+  const {
+    mode,
+    out,
+    allowOverflow,
+    allowUnreached,
+    viewports: vpFilter,
+    baseline: baselinePath,
+    writeBaseline: writeBaselinePath
+  } = parseArgs();
+
   fs.mkdirSync(out, { recursive: true });
   const webpEncoder = detectWebpEncoder();
 
@@ -458,21 +595,34 @@ async function main() {
   const selectedViewports = vpFilter
     ? VIEWPORTS.filter((v) => vpFilter.includes(v.name))
     : VIEWPORTS;
+  if (selectedViewports.length === 0) {
+    throw new Error(`No matching viewports for filter: ${JSON.stringify(vpFilter)}`);
+  }
 
   const report = {
     mode,
     vscTag,
     port,
     webpEncoder: webpEncoder || 'png-fallback',
+    documentedAllowRules: DOCUMENTED_ALLOW_RULES,
     scrollAllowList: SCROLL_ALLOW_LIST,
     surfaces: [],
     consoleErrors: [],
     summary: {
       totalSurfaces: 0,
+      reachedSurfaces: 0,
+      unreachedSurfaces: 0,
       overflowSurfaces: 0,
       totalOverflowIssues: 0,
-      totalTruncations: 0
-    }
+      totalTruncations: 0,
+      totalIgnored: 0,
+      ignoredByRule: {
+        'sr-offscreen': 0,
+        'sash-hitarea': 0,
+        'scroll-allowlist': 0
+      }
+    },
+    baselineComparison: null
   };
 
   try {
@@ -527,17 +677,29 @@ async function main() {
       await page.waitForSelector('.monaco-workbench', { timeout: 30000 });
       await page.waitForTimeout(2200);
 
-      // Visual screenshots are saved on representative portrait & landscape + 360px minimum width;
-      // DOM overflow/truncation is measured on EVERY viewport x EVERY surface!
       const saveVisualForViewport = ['p360', 'p390', 't600', 'l844'].includes(vp.name);
 
       const snap = async (surfaceName, actionFn) => {
+        let actionError = null;
         if (actionFn) {
-          try { await actionFn(); } catch (err) {
-            console.warn(`Surface action warning [${vp.name}/${surfaceName}]: ${err.message}`);
+          try {
+            await actionFn();
+          } catch (err) {
+            actionError = err;
+            console.warn(`Surface action error [${vp.name}/${surfaceName}]: ${err.message}`);
           }
         }
         await page.waitForTimeout(450);
+
+        const reachability = await checkSurfaceReached(page, surfaceName);
+        const reached = !actionError && reachability.reached;
+        const unreachedReason = actionError
+          ? actionError.message.split('\n')[0]
+          : reachability.reason;
+        if (!reached) {
+          console.error(`UNREACHED [${vp.name}/${surfaceName}]: ${unreachedReason}`);
+        }
+
         const metrics = await measureOverflowAndTruncation(page, surfaceName);
         if (surfaceName === '11_extension_details') {
           const webviewFrames = page.frames().filter((f) => f.url().includes('/webview/'));
@@ -562,12 +724,13 @@ async function main() {
           width: vp.width,
           height: vp.height,
           surface: surfaceName,
+          status: reached ? 'REACHED' : 'UNREACHED',
+          unreachedReason: reached ? null : unreachedReason,
           file: fileName,
           ...metrics
         });
       };
 
-      // Close any initial sidebar so empty editor is captured cleanly
       if (await page.locator('.monaco-workbench:not(.nosidebar)').count()) {
         await runCommandPalette(page, 'View: Close Primary Side Bar').catch(() => {});
       }
@@ -577,8 +740,7 @@ async function main() {
       });
 
       await snap('02_quick_open_palette', async () => {
-        await page.keyboard.press('F1');
-        await page.waitForSelector('.quick-input-widget', { state: 'visible', timeout: 5000 });
+        await openQuickInput(page, 2500);
       });
       await page.keyboard.press('Escape');
 
@@ -589,14 +751,14 @@ async function main() {
       await snap('04_editor_file_find', async () => {
         await runCommandPalette(page, 'View: Close Primary Side Bar').catch(() => {});
         await page.keyboard.press('Control+p');
-        await page.waitForSelector('.quick-input-widget', { state: 'visible', timeout: 5000 });
+        await page.waitForSelector('.quick-input-widget', { state: 'visible', timeout: 4000 });
         await page.waitForTimeout(150);
         await page.keyboard.type('src/index.ts', { delay: 12 });
         await page.waitForTimeout(450);
         await page.keyboard.press('Enter');
         await page.waitForTimeout(800);
         await page.keyboard.press('Control+f');
-        await page.waitForSelector('.find-widget', { state: 'visible', timeout: 4000 }).catch(() => {});
+        await page.waitForSelector('.find-widget', { state: 'visible', timeout: 3000 }).catch(() => {});
       });
       await page.keyboard.press('Escape');
 
@@ -636,24 +798,24 @@ async function main() {
           await runCommandPalette(page, 'View: Close Primary Side Bar').catch(() => {});
         }
         await runCommandPalette(page, 'Preferences: Open Settings (UI)');
-        await page.waitForSelector('.settings-editor', { state: 'visible', timeout: 6000 });
+        await page.waitForSelector('.settings-editor', { state: 'visible', timeout: 5000 });
         await page.waitForTimeout(400);
       });
       await runCommandPalette(page, 'View: Close Editor').catch(() => {});
 
       await snap('10_keybindings_editor', async () => {
-        await page.keyboard.press('F1');
-        await page.waitForSelector('.quick-input-widget', { state: 'visible', timeout: 6000 });
+        await openQuickInput(page, 2500);
         await page.waitForTimeout(150);
         await page.keyboard.type('Preferences: Open Keyboard Shortcuts', { delay: 10 });
         await page.waitForTimeout(450);
-        const exactRow = page.locator('.quick-input-list-row', { hasText: 'Open Keyboard Shortcuts' })
+        const exactRow = page
+          .locator('.quick-input-list-row', { hasText: 'Open Keyboard Shortcuts' })
           .filter({ hasNotText: 'JSON' })
           .filter({ hasNotText: 'Default' })
           .first();
         if (await exactRow.count()) await exactRow.click();
         else await page.keyboard.press('Enter');
-        await page.waitForSelector('.keybindings-editor', { state: 'visible', timeout: 6000 });
+        await page.waitForSelector('.keybindings-editor', { state: 'visible', timeout: 5000 });
       });
       await runCommandPalette(page, 'View: Close Editor').catch(() => {});
 
@@ -669,7 +831,7 @@ async function main() {
       });
 
       await snap('12_walkthrough_welcome', async () => {
-        await runCommandPalette(page, 'Help: Welcome');
+        await openWalkthroughWelcome(page);
         await page.waitForTimeout(500);
       });
 
@@ -684,31 +846,70 @@ async function main() {
 
   report.summary.totalSurfaces = report.surfaces.length;
   for (const s of report.surfaces) {
+    if (s.status === 'UNREACHED') {
+      report.summary.unreachedSurfaces += 1;
+    } else {
+      report.summary.reachedSurfaces += 1;
+    }
     if (s.totalIssueCount > 0) {
       report.summary.overflowSurfaces += 1;
       report.summary.totalOverflowIssues += s.totalIssueCount;
     }
     report.summary.totalTruncations += s.truncationCount;
+    report.summary.totalIgnored += s.ignoredCount || 0;
+    for (const [ruleId, cnt] of Object.entries(s.ignoredByRule || {})) {
+      report.summary.ignoredByRule[ruleId] = (report.summary.ignoredByRule[ruleId] || 0) + cnt;
+    }
+  }
+
+  if (baselinePath && fs.existsSync(baselinePath)) {
+    const baselineJson = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
+    report.baselineComparison = compareReportWithBaseline(report, baselineJson);
+  }
+
+  if (writeBaselinePath) {
+    const byViewportSurface = {};
+    for (const s of report.surfaces) {
+      if (!byViewportSurface[s.viewport]) byViewportSurface[s.viewport] = {};
+      byViewportSurface[s.viewport][s.surface] = {
+        status: s.status,
+        totalIssueCount: s.totalIssueCount,
+        truncationCount: s.truncationCount,
+        ignoredCount: s.ignoredCount || 0
+      };
+    }
+    fs.mkdirSync(path.dirname(writeBaselinePath), { recursive: true });
+    fs.writeFileSync(
+      writeBaselinePath,
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          sourceCommit: process.env.GITHUB_SHA || 'local',
+          viewports: selectedViewports,
+          beforeSummary: {
+            totalSurfaces: report.summary.totalSurfaces,
+            overflowSurfaces: report.summary.overflowSurfaces,
+            totalOverflowIssues: report.summary.totalOverflowIssues,
+            totalTruncations: report.summary.totalTruncations
+          },
+          byViewportSurface
+        },
+        null,
+        2
+      )
+    );
   }
 
   fs.writeFileSync(path.join(out, 'report.json'), JSON.stringify(report, null, 2));
-  console.log(
-    `SNAPSHOTS[${mode}]: ${report.summary.totalSurfaces} surfaces across ${selectedViewports.length} viewports | ` +
-    `overflowSurfaces=${report.summary.overflowSurfaces} (issues=${report.summary.totalOverflowIssues}) | ` +
-    `truncations=${report.summary.totalTruncations}`
-  );
-  for (const s of report.surfaces) {
-    if (s.totalIssueCount > 0) {
-      console.log(`  OVERFLOW [${s.viewport}/${s.surface}] (${s.totalIssueCount}): ${s.issues.slice(0, 4).join(' | ')}`);
-    }
-    if (s.truncationCount > 0) {
-      const sample = s.truncationSamples.slice(0, 3).map((t) => `"${t.text}"`).join(', ');
-      console.log(`  TRUNC    [${s.viewport}/${s.surface}] (${s.truncationCount}): ${sample}`);
-    }
+  console.log(formatCompactOffenderTable(report));
+
+  if (!allowUnreached && report.summary.unreachedSurfaces > 0) {
+    console.error(`HARNESS_FAIL: ${report.summary.unreachedSurfaces} surface(s) were UNREACHED!`);
+    process.exit(1);
   }
 
   if (mode === 'after' && !allowOverflow && report.summary.overflowSurfaces > 0) {
-    console.error(`HARNESS_FAIL: ${report.summary.overflowSurfaces} surface(s) have horizontal overflow!`);
+    console.error(`HARNESS_FAIL: ${report.summary.overflowSurfaces} surface(s) have non-allow-listed horizontal overflow!`);
     process.exit(1);
   }
 }

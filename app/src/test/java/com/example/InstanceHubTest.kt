@@ -293,24 +293,31 @@ class InstanceHubTest {
         val ipcDir = File(context.cacheDir, "ipc-hub-${System.nanoTime()}").apply { mkdirs() }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            var returnedCount = 0
+            val returnedCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val returnedLatch = java.util.concurrent.CountDownLatch(1)
             val ipc = FolderPickerIpc(
                 ipcDir = ipcDir,
                 onRequest = {},
-                onReturnToHub = { returnedCount++ }
+                onReturnToHub = {
+                    returnedCount.incrementAndGet()
+                    returnedLatch.countDown()
+                }
             )
             val parsed = ipc.parseRequest("""{"id":"hub_1","action":"returnToHub"}""")
             assertNotNull(parsed)
             assertEquals("returnToHub", parsed!!.action)
 
             ipc.start(scope)
-            File(ipcDir, "pick-folder.req").writeText("""{"id":"hub_2","action":"returnToHub"}""")
+            FolderPickerIpc.writeAtomicText(
+                File(ipcDir, "pick-folder.req"),
+                """{"id":"hub_2","action":"returnToHub"}"""
+            )
 
-            val deadline = System.currentTimeMillis() + 3000L
-            while (returnedCount == 0 && System.currentTimeMillis() < deadline) {
-                Thread.sleep(50)
-            }
-            assertEquals(1, returnedCount)
+            assertTrue(
+                "Timed out waiting for returnToHub callback",
+                returnedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            )
+            assertEquals(1, returnedCount.get())
             assertTrue(File(ipcDir, "pick-folder.res").exists())
             ipc.stop()
         } finally {

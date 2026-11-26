@@ -5,6 +5,7 @@
   "description": "Playwright Chromium mobile snapshot harness for VSCodium mobile workbench surfaces",
   "scripts": {
     "verify-sync": "node verify-single-source.mjs",
+    "test-rules": "node test-harness-rules.mjs",
     "snapshots": "node capture-snapshots.mjs"
   },
   "dependencies": {

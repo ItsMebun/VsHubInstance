@@ -191,7 +191,7 @@ class FolderPickerIpc(
                 if (activeFolderFile.exists()) {
                     checkActiveFolderReport()
                 }
-                delay(350)
+                delay(200)
             }
         }
 
@@ -304,22 +304,30 @@ class FolderPickerIpc(
                 return
             }
 
+            val parsed = parseRequest(content)
+            if (parsed == null) {
+                val ageMs = System.currentTimeMillis() - reqFile.lastModified()
+                if (ageMs in 0L..250L) {
+                    return
+                }
+                try {
+                    reqFile.delete()
+                } catch (_: Exception) {}
+                Log.w(TAG, "Ignored malformed IPC request: $content")
+                return
+            }
+
             try {
                 reqFile.delete()
             } catch (_: Exception) {}
 
-            val parsed = parseRequest(content)
-            if (parsed != null) {
-                if (parsed.action == ACTION_RETURN_TO_HUB) {
-                    Log.i(TAG, "Received returnToHub IPC request: ${parsed.id}")
-                    sendResponse(parsed.id, null)
-                    onReturnToHub?.invoke()
-                } else {
-                    Log.i(TAG, "Received folder picker request: ${parsed.id}")
-                    onRequest(parsed.id)
-                }
+            if (parsed.action == ACTION_RETURN_TO_HUB) {
+                Log.i(TAG, "Received returnToHub IPC request: ${parsed.id}")
+                sendResponse(parsed.id, null)
+                onReturnToHub?.invoke()
             } else {
-                Log.w(TAG, "Ignored malformed IPC request: $content")
+                Log.i(TAG, "Received folder picker request: ${parsed.id}")
+                onRequest(parsed.id)
             }
         }
     }

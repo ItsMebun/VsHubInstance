@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "ce7957d",
+  "generatedFrom": "Recorded CI run on commit ce7957d (VSCodium 1.143.17232, 6 viewports x 12 surfaces = 72 surfaces)",
+  "viewports": [
+    { "name": "p360", "width": 360, "height": 800, "dsf": 1.5 },
+    { "name": "p390", "width": 390, "height": 844, "dsf": 1.5 },
+    { "name": "p412", "width": 412, "height": 915, "dsf": 1.5 },
+    { "name": "t600", "width": 600, "height": 960, "dsf": 1.25 },
+    { "name": "l844", "width": 844, "height": 390, "dsf": 1.5 },
+    { "name": "l915", "width": 915, "height": 412, "dsf": 1.25 }
+  ],
+  "beforeSummary": {
+    "totalSurfaces": 72,
+    "overflowSurfaces": 72,
+    "totalOverflowIssues": 659,
+    "totalTruncations": 341
+  },
+  "afterPreFixReference": {
+    "sourceCommit": "ce7957d",
+    "totalSurfaces": 72,
+    "overflowSurfaces": 72,
+    "totalOverflowIssuesUnfiltered": 247,
+    "totalTruncations": 126
+  },
+  "surfaces": {
+    "01_empty_editor": {
+      "targetMaxRealOverflow": 0,
+      "notes": "E2 c: watermark-container buttons overflowed narrow container at p360/p390/p412 in ce7957d"
+    },
+    "02_quick_open_palette": {
+      "targetMaxRealOverflow": 0,
+      "notes": "E2 a: .quick-input-visible-count and nested .monaco-count-badge (left=-9985) are sr-only"
+    },
+    "03_explorer_sidebar": {
+      "targetMaxRealOverflow": 0,
+      "notes": "E2 a/b: .monaco-aria-container / .orthogonal-drag-handle are allow-listed"
+    },
+    "04_editor_file_find": {
+      "targetMaxRealOverflow": 0,
+      "notes": "Editor code lines allowed via SCROLL_ALLOW_LIST"
+    },
+    "05_extensions_sidebar": {
+      "targetMaxRealOverflow": 0,
+      "notes": "Extension list rows & header containment"
+    },
+    "06_scm_diff_editor": {
+      "targetMaxRealOverflow": 0,
+      "notes": "Inline diff editor"
+    },
+    "07_dialog_trust_modal": {
+      "targetMaxRealOverflow": 0,
+      "notes": "Workspace trust dialog or terminal fallback"
+    },
+    "08_terminal_panel": {
+      "targetMaxRealOverflow": 0,
+      "notes": "E2 d: .title-actions, .composite-bar-container, .monaco-toolbar overflowed at p360-p412 in ce7957d"
+    },
+    "09_settings_editor": {
+      "targetMaxRealOverflow": 0,
+      "notes": "Settings UI with touch scrollbar"
+    },
+    "10_keybindings_editor": {
+      "targetMaxRealOverflow": 0,
+      "notes": "E2 f: when column truncated (23-30 truncations) in ce7957d"
+    },
+    "11_extension_details": {
+      "targetMaxRealOverflow": 0,
+      "notes": "Built-in extension details webview"
+    },
+    "12_walkthrough_welcome": {
+      "targetMaxRealOverflow": 0,
+      "notes": "E2 e/h: inactive slide pane scrollW=2x vw + h2 wrapping; quick-input 8s wait fixed"
+    }
+  },
+  "byViewportSurface": null
+}

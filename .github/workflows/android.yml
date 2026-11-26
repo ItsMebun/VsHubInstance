@@ -12,6 +12,12 @@ on:
       - '**.md'
       - 'docs/**'
   workflow_dispatch:
+    inputs:
+      run_before:
+        description: 'Capture --mode=before baseline snapshots in addition to --mode=after'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build-apk:
@@ -305,16 +311,28 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/playwright-harness/verify-single-source.mjs
+          node scripts/playwright-harness/test-harness-rules.mjs
           if [[ -f "scripts/verify-ci-guards.mjs" ]]; then
             node scripts/verify-ci-guards.mjs
           fi
 
-      - name: Capture Before & After Mobile Workbench Snapshots
+      - name: Capture Mobile Workbench Snapshots
         working-directory: scripts/playwright-harness
         run: |
           set -euo pipefail
-          node capture-snapshots.mjs --mode=before --out=snapshots/before --allow-overflow
-          node capture-snapshots.mjs --mode=after --out=snapshots/after
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${{ inputs.run_before }}" == "true" ]]; then
+              echo "Manual dispatch (run_before=true): capturing full 6-viewport before & after snapshots."
+              node capture-snapshots.mjs --mode=before --out=snapshots/before --allow-overflow --write-baseline=snapshots/before-baseline.json
+              node capture-snapshots.mjs --mode=after --out=snapshots/after --baseline=snapshots/before-baseline.json
+            else
+              echo "Manual dispatch: capturing full 6-viewport after snapshots against committed baseline-counts.json."
+              node capture-snapshots.mjs --mode=after --out=snapshots/after --baseline=baseline-counts.json
+            fi
+          else
+            echo "Push run: capturing p390 (390x844) and l844 (844x390) after snapshots against committed baseline-counts.json."
+            node capture-snapshots.mjs --mode=after --out=snapshots/after --viewports=390x844,844x390 --baseline=baseline-counts.json
+          fi
           TOTAL_BYTES=$(du -sb snapshots | awk '{print $1}')
           echo "Mobile snapshots directory bytes: ${TOTAL_BYTES} (limit: 10485760)"
           if (( TOTAL_BYTES > 10485760 )); then
