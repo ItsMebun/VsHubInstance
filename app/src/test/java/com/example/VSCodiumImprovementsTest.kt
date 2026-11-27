@@ -849,7 +849,12 @@ class VSCodiumImprovementsTest {
                 isDebuggable = false,
                 instance = null
             )
-            assertTrue(envOk["PATH"]!!.startsWith(dirsExecutable.toolsBinDir.absolutePath + File.pathSeparator))
+            val expectedLocalBin = File(homeDir, ".local/bin").absolutePath
+            assertTrue(
+                envOk["PATH"]!!.startsWith(
+                    expectedLocalBin + File.pathSeparator + dirsExecutable.toolsBinDir.absolutePath + File.pathSeparator
+                )
+            )
             assertEquals(File(nativeDir, "libt_bash.so").absolutePath, envOk["SHELL"])
             assertEquals(dirsExecutable.terminfoDir.absolutePath, envOk["TERMINFO"])
             assertEquals(dirsExecutable.gitExecDir.absolutePath, envOk["GIT_EXEC_PATH"])
@@ -1393,7 +1398,11 @@ class VSCodiumImprovementsTest {
         assertTrue(mobileCss.contains(".tab > .tab-actions"))
         assertTrue(mobileCss.contains("top: 50% !important;"))
         assertTrue(mobileCss.contains("max-width: 50vw !important;"))
-        assertTrue(mobileCss.contains(".monaco-workbench > div:has(> .webview-overlay-content[style*=\"z-index\"])"))
+        assertTrue(mobileCss.contains("""[data-vsc-webview-host="sidebar"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-webview-host="editor"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-wv-bounds="true"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-wv-hidden="true"]"""))
+        assertFalse(mobileCss.contains(".monaco-workbench > div:has(> .webview-overlay-content[style*=\"z-index\"])"))
         assertTrue(mobileCss.contains("padding-right: 30px !important;"))
         assertTrue(mobileCss.contains("[id=\"status.editor.encoding\"]"))
         assertTrue(mobileJs.contains("targetRight - 16"))
@@ -1488,6 +1497,156 @@ class VSCodiumImprovementsTest {
             assertTrue(shimJs.contains("--library-path"))
             assertTrue(shimJs.contains("--argv0"))
             assertTrue(shimJs.contains("glibc-ld"))
+        } finally {
+            ServerInstaller.toolsExecTestOverride = null
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testKiloWebviewHostCustomHalfSidebarPythonToolchainAndDnsConfig() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempRoot = File(context.cacheDir, "kilo-py-dns-test-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            // 1. Runtime DNS config files & etc -> e symlink
+            val filesRoot = File(tempRoot, "files").apply { mkdirs() }
+            val eDir = ServerProcess.writeRuntimeDnsConfig(filesRoot, "10.0.2.3,2001:4860:4860::8888")
+            assertTrue(File(eDir, "resolv.conf").readText().contains("nameserver 10.0.2.3"))
+            assertTrue(File(eDir, "resolv.conf").readText().contains("nameserver 2001:4860:4860::8888"))
+            assertTrue(File(eDir, "nsswitch.conf").exists())
+            assertTrue(File(eDir, "host.conf").exists())
+            assertTrue(File(eDir, "gai.conf").exists())
+            assertTrue(File(eDir, "hosts").readText().contains("127.0.0.1 localhost"))
+            assertTrue(File(eDir, "protocols").exists())
+            assertTrue(File(eDir, "services").exists())
+            val etcLink = File(filesRoot, "etc")
+            assertTrue(java.nio.file.Files.isSymbolicLink(etcLink.toPath()))
+            assertEquals(eDir.canonicalPath, etcLink.canonicalPath)
+
+            // 2. Python / uv / pip / lib-dynload staging & settings seeding
+            val dynloadManifest = ServerInstaller.loadPythonDynloadManifest(context)
+            assertTrue("python-dynload-manifest.json must contain C extension entries", dynloadManifest.isNotEmpty())
+
+            val nativeDir = File(tempRoot, "native").apply { mkdirs() }
+            listOf(
+                "libt_bash.so", "libt_busybox.so", "libt_python3.so", "libt_uv.so", "libt_uvx.so"
+            ).forEach { File(nativeDir, it).writeText("ELF") }
+            dynloadManifest.values.distinct().forEach { stagedSo ->
+                File(nativeDir, stagedSo).writeText("ELF_PY_MOD")
+            }
+
+            val homeDir = File(filesRoot, "home").apply { mkdirs() }
+            ServerInstaller.toolsExecTestOverride = { _, _ -> true }
+            val toolsDirs = ServerInstaller.ensureToolsInstalled(
+                context = context,
+                nativeLibDir = nativeDir.absolutePath,
+                homeDir = homeDir,
+                filesDir = filesRoot
+            )
+
+            assertTrue(File(toolsDirs.toolsBinDir, "python3").exists())
+            assertTrue(File(toolsDirs.toolsBinDir, "python").exists())
+            assertTrue(File(toolsDirs.toolsBinDir, "python3.14").exists())
+            assertTrue(File(toolsDirs.toolsBinDir, "uv").exists())
+            assertTrue(File(toolsDirs.toolsBinDir, "uvx").exists())
+
+            val pipWrapper = File(toolsDirs.toolsBinDir, "pip")
+            val pip3Wrapper = File(toolsDirs.toolsBinDir, "pip3")
+            assertTrue(pipWrapper.exists() && pipWrapper.canExecute())
+            assertTrue(pip3Wrapper.exists() && pip3Wrapper.canExecute())
+            assertTrue(pipWrapper.readText().contains("libt_python3.so"))
+            assertTrue(pipWrapper.readText().contains("-m pip"))
+
+            assertTrue(File(homeDir, ".local/bin/uv").exists())
+            assertTrue(File(homeDir, ".local/bin/uvx").exists())
+
+            val dynloadDir = File(toolsDirs.toolsDir, "lib/python3.14/lib-dynload")
+            assertTrue(dynloadDir.exists())
+            val firstDynload = dynloadManifest.keys.first()
+            assertTrue(java.nio.file.Files.isSymbolicLink(File(dynloadDir, firstDynload).toPath()))
+
+            val userDataDir = File(filesRoot, "user-data").apply { mkdirs() }
+            val serverDataDir = File(filesRoot, "server-data").apply { mkdirs() }
+            ServerInstaller.seedDefaultSettingsIfNeeded(
+                serverDataDir = serverDataDir,
+                userDataDir = userDataDir,
+                nativeLibDir = nativeDir.absolutePath,
+                toolsBinDir = toolsDirs.toolsBinDir,
+                symlinksExecutable = true,
+                context = context
+            )
+            val userSettings = org.json.JSONObject(File(userDataDir, "User/settings.json").readText())
+            assertEquals(File(toolsDirs.toolsBinDir, "python3").absolutePath, userSettings.optString("python.defaultInterpreterPath"))
+            assertEquals("ms-python.python:venv", userSettings.optString("python-envs.defaultEnvManager"))
+
+            val serverDirs = ServerInstaller.ServerDirs(
+                serverDir = File(filesRoot, "server").apply { mkdirs() },
+                homeDir = homeDir,
+                tmpDir = File(filesRoot, "tmp").apply { mkdirs() },
+                userDataDir = userDataDir,
+                extensionsDir = File(filesRoot, "extensions").apply { mkdirs() },
+                serverDataDir = serverDataDir,
+                workspaceDir = File(filesRoot, "workspace").apply { mkdirs() },
+                shimFile = File(filesRoot, "preload-platform-shim.js").apply { writeText("") },
+                caCertFile = File(filesRoot, "ca.pem").apply { writeText("CA") },
+                toolsDir = toolsDirs.toolsDir,
+                toolsBinDir = toolsDirs.toolsBinDir,
+                gitExecDir = toolsDirs.gitExecDir,
+                terminfoDir = toolsDirs.terminfoDir,
+                gitTemplateDir = toolsDirs.gitTemplateDir,
+                toolsCaCertFile = toolsDirs.toolsCaCertFile,
+                glibcLibDir = toolsDirs.glibcLibDir,
+                symlinksExecutable = true
+            )
+            val env = linkedMapOf<String, String>()
+            ServerProcess.applyInstanceEnvironment(
+                env = env,
+                context = context,
+                nativeLibDir = nativeDir.absolutePath,
+                nodeExecutable = File(nativeDir, "libt_bash.so"),
+                dirs = serverDirs,
+                maxOldSpaceMb = 256,
+                isDebuggable = false,
+                instance = null
+            )
+            assertEquals(toolsDirs.toolsDir.absolutePath, env["PYTHONHOME"])
+            assertEquals(File(toolsDirs.toolsBinDir, "python3").absolutePath, env["UV_PYTHON"])
+            assertEquals("true", env["UV_NATIVE_TLS"])
+            assertEquals("timeout:3 attempts:2 rotate", env["RES_OPTIONS"])
+            assertEquals(File(homeDir, ".vscodium-env.sh").absolutePath, env["BASH_ENV"])
+            assertEquals(File(homeDir, ".vscodium-env.sh").absolutePath, env["ENV"])
+            assertTrue(env["PATH"]!!.startsWith(File(homeDir, ".local/bin").absolutePath + File.pathSeparator))
+
+            // 3. Network DNS preload keeps system resolvers with zero hardcoded public DNS IPs
+            val dnsJs = context.assets.open("shim/preload-network-dns.js").bufferedReader().use { it.readText() }
+            assertTrue(dnsJs.contains("dns.setServers"))
+            assertTrue(dnsJs.contains("dns.promises.lookup"))
+            assertTrue(dnsJs.contains("resolv.conf"))
+            assertFalse(dnsJs.contains("8.8.8.8"))
+            assertFalse(dnsJs.contains("1.1.1.1"))
+
+            // 4. Platform shim shell translation & Python/uv/venv helpers
+            val shimJs = context.assets.open("shim/preload-platform-shim.js").bufferedReader().use { it.readText() }
+            assertTrue(shimJs.contains("enrichChildEnv"))
+            assertTrue(shimJs.contains("translateShellCommandString"))
+            assertTrue(shimJs.contains("/usr/bin/env"))
+            assertTrue(shimJs.contains("libt_python3.so"))
+            assertTrue(shimJs.contains("libt_uv.so"))
+            assertTrue(shimJs.contains("detectVenvRootFromExecutable"))
+
+            // 5. Custom half-width sidebar, synced webview host bounds, and rail wiring
+            val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+            val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+            assertTrue(mobileJs.contains("syncOverlayWebviews"))
+            assertTrue(mobileJs.contains("ensureCustomSidebarChrome"))
+            assertTrue(mobileJs.contains("getHalfSidebarWidthPx"))
+            assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-custom-bar"]"""))
+            assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-views"]"""))
+            assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-width-toggle"]"""))
+            assertFalse(
+                "Must not put .monaco-workbench:not(.nosidebar) .part.sidebar inside 100% width block",
+                mobileCss.contains(".monaco-workbench:not(.nosidebar) .part.sidebar,\n  .monaco-workbench:not(.nosidebar) .part.sidebar > .composite.title")
+            )
         } finally {
             ServerInstaller.toolsExecTestOverride = null
             tempRoot.deleteRecursively()

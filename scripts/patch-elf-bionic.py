@@ -86,6 +86,12 @@ NEEDED_REPLACEMENTS = {
     "libkrb5support.so.0": "libt_krb5sup.so",
     "libandroid-glob.so": "libt_glob.so",
     "libresolv_wrapper.so": "libt_reswrap.so",
+    # Tier 4: Python 3.14 & dynload shared dependencies
+    "libandroid-posix-semaphore.so": "libt_posix_sem.so",
+    "libbz2.so.1.0": "libt_bz2.so",
+    "liblzma.so.5": "libt_lzma.so",
+    "libpanelw.so.6": "libt_panelw.so",
+    "libzstd.so.1": "libt_zstd.so",
 }
 
 TERMUX_PREFIX_BYTES = b"/data/data/com.termux"
@@ -414,6 +420,58 @@ def neutralize_termux_strings_in_elf(elf: Elf64Info) -> bool:
     return changed
 
 
+GLIBC_ETC_FILES = (
+    "resolv.conf",
+    "nsswitch.conf",
+    "host.conf",
+    "gai.conf",
+    "hosts",
+    "services",
+    "protocols",
+    "networks",
+)
+
+GLIBC_RUNTIME_ETC_PREFIX = b"/data/data/com.example.vscodium/files/e/"
+
+
+def patch_glibc_config_paths_in_elf(elf: Elf64Info) -> bool:
+    """
+    Patch glibc resolver/NSS/shell paths in .rodata / .data of libg_c.so and libg_resolv.so
+    without touching DT_SONAME, DT_NEEDED, or .dynstr.
+    """
+    changed = False
+    target_sections = [
+        sec for name, sec in elf.sections.items()
+        if name.startswith(".rodata") or name in (".data", ".data.rel.ro")
+    ]
+    replacements = []
+    for cfg in GLIBC_ETC_FILES:
+        old_b = b"/data/data/com.termux/files/usr/glibc/etc/" + cfg.encode("ascii") + b"\x00"
+        new_base = GLIBC_RUNTIME_ETC_PREFIX + cfg.encode("ascii") + b"\x00"
+        if len(new_base) > len(old_b):
+            raise RuntimeError(f"Glibc replacement path too long for {cfg}: {len(new_base)} > {len(old_b)}")
+        replacements.append((old_b, new_base + b"\x00" * (len(old_b) - len(new_base))))
+
+    old_sh = b"/data/data/com.termux/files/usr/glibc/bin/sh\x00"
+    new_sh = b"/system/bin/sh\x00" + b"\x00" * (len(old_sh) - 15)
+    replacements.append((old_sh, new_sh))
+
+    for _, _, sec_off, sec_sz, _ in target_sections:
+        if sec_sz <= 0 or sec_off + sec_sz > len(elf.data):
+            continue
+        sec_end = sec_off + sec_sz
+        for old_b, new_b in replacements:
+            pos = sec_off
+            while True:
+                idx = elf.data.find(old_b, pos, sec_end)
+                if idx == -1:
+                    break
+                elf.data[idx : idx + len(old_b)] = new_b
+                changed = True
+                pos = idx + len(old_b)
+    return changed
+
+
 def patch_directory(target_dir: str, neutralize_termux: bool = False) -> int:
     so_files = sorted(glob.glob(os.path.join(target_dir, "*.so")))
     if not so_files:
@@ -423,8 +481,22 @@ def patch_directory(target_dir: str, neutralize_termux: bool = False) -> int:
     patched_count = 0
     for path in so_files:
         fname = os.path.basename(path)
-        # Never modify libpty.so or glibc's own libraries (keep original DT_SONAME/RPATH/DT_NEEDED intact)
-        if fname == "libpty.so" or fname.startswith("libg_"):
+        # Never modify libpty.so
+        if fname == "libpty.so":
+            continue
+        if fname.startswith("libg_"):
+            if fname in ("libg_c.so", "libg_resolv.so"):
+                with open(path, "rb") as f:
+                    raw = bytearray(f.read())
+                elf = Elf64Info(path, raw)
+                if patch_glibc_config_paths_in_elf(elf):
+                    tmp_path = f"{path}.patchtmp"
+                    with open(tmp_path, "wb") as out:
+                        out.write(elf.data)
+                    os.chmod(tmp_path, 0o755)
+                    os.replace(tmp_path, path)
+                    patched_count += 1
+                    print(f"  Patched glibc runtime config paths: {fname}")
             continue
 
         with open(path, "rb") as f:
@@ -568,9 +640,19 @@ def verify_directory(target_dir: str, strict_termux_rodata: bool = False) -> int
                 f"{bname}: contains legacy {LEGACY_ENOTDIR_PREFIX_BYTES.decode()} string (causes ENOTDIR in OpenSSL/libc)"
             )
 
-        # Termux glibc libraries (libg_*) remain unmodified and legitimately carry default Termux search paths
-        # (e.g. /data/data/com.termux/files/usr/glibc/lib/ and ld.so.cache), which are always bypassed at runtime
-        # because preload-platform-shim.js invokes libg_ld.so with --inhibit-cache --library-path <VSCODIUM_GLIBC_LIB_DIR>.
+        # Termux glibc libraries (libg_*) preserve Termux SONAME/RUNPATH and ld.so search paths,
+        # except libg_c.so and libg_resolv.so whose resolver/NSS/hosts/shell config paths MUST be patched to app filesDir/e/.
+        if strict_termux_rodata and bname in ("libg_c.so", "libg_resolv.so"):
+            for req_cfg in ("resolv.conf", "nsswitch.conf", "host.conf", "gai.conf", "hosts"):
+                stale = b"/data/data/com.termux/files/usr/glibc/etc/" + req_cfg.encode("ascii") + b"\x00"
+                if stale in raw:
+                    errors.append(f"{bname}: contains unpatched glibc {req_cfg} Termux path")
+            stale_sh = b"/data/data/com.termux/files/usr/glibc/bin/sh\x00"
+            if stale_sh in raw:
+                errors.append(f"{bname}: contains unpatched glibc /bin/sh Termux path")
+            if bname == "libg_c.so" and (GLIBC_RUNTIME_ETC_PREFIX + b"resolv.conf\x00") not in raw:
+                errors.append(f"{bname}: missing patched runtime resolv.conf path")
+
         if strict_termux_rodata and bname != "libnode.so" and not is_glibc:
             if TERMUX_PREFIX_BYTES in raw:
                 errors.append(f"{bname}: contains unneutralized {TERMUX_PREFIX_BYTES.decode()} string")

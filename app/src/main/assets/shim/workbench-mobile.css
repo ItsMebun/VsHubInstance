@@ -1321,7 +1321,7 @@ body,
     padding-left: 0 !important;
     width: var(--vsc-sidebar-w, min(50vw, 220px)) !important;
     max-width: 85vw !important;
-    min-width: min(200px, calc(100vw - 48px)) !important;
+    min-width: min(176px, calc(100vw - 48px)) !important;
     height: auto !important;
     z-index: 60 !important;
     background: var(--vscode-sideBar-background, #171A21) !important;
@@ -1339,18 +1339,54 @@ body,
     margin-left: 0 !important;
     width: var(--vsc-sidebar-w, min(50vw, 220px)) !important;
     max-width: 85vw !important;
-    min-width: min(200px, calc(100vw - 48px)) !important;
+    min-width: min(176px, calc(100vw - 48px)) !important;
     height: auto !important;
     z-index: 60 !important;
     overflow: visible !important;
   }
 
-  /* Elevate webview overlay roots that host sidebar webview content above the sidebar (z-index: 60) */
-  .monaco-workbench > div:has(> .webview-overlay-content[style*="z-index"]) {
+  /* Keep editor/panel overlay webviews beneath the drawer (z-index: 2) while positioning sidebar overlay webviews cleanly inside the drawer (z-index: 61) */
+  .monaco-workbench > div[data-vsc-webview-host="editor"],
+  .monaco-workbench > div[data-vsc-webview-host="panel"],
+  .monaco-workbench > div[data-vsc-webview-host="editor"] > .webview-overlay-content,
+  .monaco-workbench > div[data-vsc-webview-host="panel"] > .webview-overlay-content {
+    z-index: 2 !important;
+  }
+
+  .monaco-workbench > div[data-vsc-webview-host="sidebar"] {
     z-index: 61 !important;
   }
 
-  .monaco-workbench:not(.nosidebar) .part.sidebar,
+  .monaco-workbench > div[data-vsc-webview-host="sidebar"][data-vsc-wv-bounds="true"] {
+    position: fixed !important;
+    top: var(--vsc-wv-top, 70px) !important;
+    left: var(--vsc-wv-left, 0px) !important;
+    right: auto !important;
+    bottom: auto !important;
+    width: var(--vsc-wv-w, 180px) !important;
+    height: var(--vsc-wv-h, 300px) !important;
+    clip-path: none !important;
+    overflow: hidden !important;
+    z-index: 61 !important;
+    pointer-events: none !important;
+  }
+
+  .monaco-workbench > div[data-vsc-webview-host="sidebar"][data-vsc-wv-bounds="true"] > .webview-overlay-content {
+    position: fixed !important;
+    top: var(--vsc-wv-top, 70px) !important;
+    left: var(--vsc-wv-left, 0px) !important;
+    width: var(--vsc-wv-w, 180px) !important;
+    height: var(--vsc-wv-h, 300px) !important;
+    z-index: 61 !important;
+    pointer-events: auto !important;
+  }
+
+  .monaco-workbench > div[data-vsc-webview-host="sidebar"][data-vsc-wv-hidden="true"],
+  .monaco-workbench > div[data-vsc-webview-host="sidebar"][data-vsc-wv-hidden="true"] > .webview-overlay-content {
+    visibility: hidden !important;
+    pointer-events: none !important;
+  }
+
   .monaco-workbench:not(.nosidebar) .part.sidebar > .composite.title,
   .monaco-workbench:not(.nosidebar) .part.sidebar > .content,
   .monaco-workbench:not(.nosidebar) .part.sidebar > .content > .composite,
@@ -1369,9 +1405,130 @@ body,
     box-sizing: border-box !important;
   }
 
+  .monaco-workbench:not(.nosidebar) .part.sidebar > .content > .composite,
+  .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-pane-view,
+  .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-pane-view > .monaco-split-view2,
+  .monaco-workbench:not(.nosidebar) .part.sidebar .pane.expanded > .pane-body {
+    height: 100% !important;
+    min-height: 0 !important;
+  }
+
+  /* Custom sidebar header & view-switcher bar inside half-width drawer */
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .composite.title > .title-label {
+    display: none !important;
+  }
+
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .composite.title {
+    height: 32px !important;
+    min-height: 32px !important;
+    padding-left: 6px !important;
+    padding-right: 12px !important;
+    border-bottom: 1px solid var(--vscode-sideBar-border, var(--vscode-widget-border, rgba(128, 128, 128, 0.2))) !important;
+  }
+
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .composite.title .title-actions {
+    flex: 1 1 auto !important;
+    justify-content: flex-start !important;
+    overflow-x: auto !important;
+  }
+
+  [data-vsc-role="sidebar-custom-bar"] {
+    flex: 0 0 auto !important;
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 4px !important;
+    padding: 6px 10px 6px 8px !important;
+    width: 100% !important;
+    box-sizing: border-box !important;
+    background: var(--vscode-sideBarSectionHeader-background, var(--vscode-sideBar-background, #171A21)) !important;
+    border-bottom: 1px solid var(--vscode-sideBar-border, var(--vscode-widget-border, rgba(128, 128, 128, 0.28))) !important;
+  }
+
+  [data-vsc-role="sidebar-custom-meta"] {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 4px !important;
+    min-width: 0 !important;
+    width: 100% !important;
+  }
+
+  [data-vsc-role="sidebar-custom-title"] {
+    flex: 1 1 0% !important;
+    min-width: 0 !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    white-space: nowrap !important;
+    font-size: 12px !important;
+    font-weight: 700 !important;
+    letter-spacing: 0.04em !important;
+    text-transform: uppercase !important;
+    color: var(--vscode-sideBarTitle-foreground, var(--vscode-foreground, #E8EAED)) !important;
+  }
+
+  [data-vsc-role="sidebar-custom-actions"] {
+    flex: 0 0 auto !important;
+    display: flex !important;
+    align-items: center !important;
+    gap: 4px !important;
+  }
+
+  [data-vsc-role="sidebar-width-toggle"],
+  [data-vsc-role="sidebar-close-btn"] {
+    min-height: 26px !important;
+    min-width: 28px !important;
+    padding: 0 6px !important;
+    margin: 0 !important;
+    border-radius: 6px !important;
+    border: 1px solid var(--vscode-widget-border, rgba(136, 146, 164, 0.35)) !important;
+    background: var(--vscode-button-secondaryBackground, rgba(136, 146, 164, 0.16)) !important;
+    color: var(--vscode-foreground, #E8EAED) !important;
+    font-size: 11px !important;
+    font-weight: 600 !important;
+    line-height: 1 !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    cursor: pointer !important;
+  }
+
+  [data-vsc-role="sidebar-views"] {
+    display: flex !important;
+    align-items: center !important;
+    gap: 4px !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+    min-width: 0 !important;
+    width: 100% !important;
+    padding-bottom: 2px !important;
+  }
+
+  [data-vsc-role="sidebar-view-btn"] {
+    flex: 0 0 auto !important;
+    min-width: 30px !important;
+    min-height: 28px !important;
+    padding: 0 6px !important;
+    margin: 0 !important;
+    border-radius: 6px !important;
+    border: 1px solid transparent !important;
+    background: transparent !important;
+    color: var(--vscode-activityBar-inactiveForeground, var(--vscode-descriptionForeground, #9AA0AA)) !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    font-size: 13px !important;
+    cursor: pointer !important;
+  }
+
+  [data-vsc-role="sidebar-view-btn"][data-vsc-active="true"] {
+    background: var(--vscode-list-activeSelectionBackground, rgba(91, 157, 255, 0.2)) !important;
+    color: var(--vscode-activityBar-foreground, var(--vscode-focusBorder, #5B9DFF)) !important;
+    border-color: var(--vscode-focusBorder, rgba(91, 157, 255, 0.6)) !important;
+  }
+
   .monaco-workbench:not(.nosidebar) .part.sidebar > .composite.title {
     padding-left: 8px !important;
-    padding-right: 8px !important;
+    padding-right: 10px !important;
   }
 
   .monaco-workbench:not(.nosidebar) .part.sidebar > .composite.title .title-label {

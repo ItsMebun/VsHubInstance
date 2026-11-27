@@ -578,7 +578,12 @@ object ServerInstaller {
         "ssh-agent" to "libt_sshagent.so",
         "ssh-add" to "libt_sshadd.so",
         "ssh-keyscan" to "libt_sshkeyscan.so",
-        "busybox" to "libt_busybox.so"
+        "busybox" to "libt_busybox.so",
+        "python" to "libt_python3.so",
+        "python3" to "libt_python3.so",
+        "python3.14" to "libt_python3.so",
+        "uv" to "libt_uv.so",
+        "uvx" to "libt_uvx.so"
     )
 
     internal val GIT_EXEC_LINKS: Map<String, String> = mapOf(
@@ -593,17 +598,24 @@ object ServerInstaller {
     )
 
     internal const val GLIBC_FARM_MANIFEST_ASSET = "glibc-farm-manifest.json"
+    internal const val PYTHON_DYNLOAD_MANIFEST_ASSET = "tools/python-dynload-manifest.json"
 
-    internal fun loadGlibcFarmManifest(context: Context): Map<String, String> {
+    internal fun loadGlibcFarmManifest(context: Context): Map<String, String> =
+        loadJsonMapAsset(context, GLIBC_FARM_MANIFEST_ASSET)
+
+    internal fun loadPythonDynloadManifest(context: Context): Map<String, String> =
+        loadJsonMapAsset(context, PYTHON_DYNLOAD_MANIFEST_ASSET)
+
+    private fun loadJsonMapAsset(context: Context, assetPath: String): Map<String, String> {
         val out = linkedMapOf<String, String>()
-        context.assets.open(GLIBC_FARM_MANIFEST_ASSET).bufferedReader().use { reader ->
+        context.assets.open(assetPath).bufferedReader().use { reader ->
             val obj = JSONObject(reader.readText())
             val keys = obj.keys()
             while (keys.hasNext()) {
-                val soname = keys.next().trim()
-                val soFile = obj.optString(soname, "").trim()
-                if (soname.isNotEmpty() && soFile.isNotEmpty()) {
-                    out[soname] = soFile
+                val key = keys.next().trim()
+                val value = obj.optString(key, "").trim()
+                if (key.isNotEmpty() && value.isNotEmpty()) {
+                    out[key] = value
                 }
             }
         }
@@ -707,11 +719,24 @@ object ServerInstaller {
         toolsCaCertFile.parentFile?.mkdirs()
         glibcLibDir.mkdirs()
 
+        val pythonDynloadDir = File(toolsDir, "lib/python3.14/lib-dynload")
         val glibcFarmLinks = runCatching { loadGlibcFarmManifest(context) }.getOrElse { e ->
             Log.w(TAG, "Failed to read $GLIBC_FARM_MANIFEST_ASSET", e)
             emptyMap()
         }
-        ensureToolBinSymlinks(nativeLibDir, toolsBinDir, gitExecDir, glibcLibDir, glibcFarmLinks)
+        val pythonDynloadLinks = runCatching { loadPythonDynloadManifest(context) }.getOrElse { e ->
+            Log.w(TAG, "Failed to read $PYTHON_DYNLOAD_MANIFEST_ASSET", e)
+            emptyMap()
+        }
+        ensureToolBinSymlinks(
+            nativeLibDir = nativeLibDir,
+            toolsBinDir = toolsBinDir,
+            gitExecDir = gitExecDir,
+            glibcLibDir = glibcLibDir,
+            glibcLinks = glibcFarmLinks,
+            pythonDynloadDir = pythonDynloadDir,
+            pythonDynloadLinks = pythonDynloadLinks
+        )
         val symlinksOk = testToolsBinExecutable(toolsBinDir, nativeLibDir)
         seedInstanceHomeFiles(toolsDir = toolsDir, homeDir = homeDir)
 
@@ -741,7 +766,9 @@ object ServerInstaller {
         toolsBinDir: File,
         gitExecDir: File,
         glibcLibDir: File? = null,
-        glibcLinks: Map<String, String> = emptyMap()
+        glibcLinks: Map<String, String> = emptyMap(),
+        pythonDynloadDir: File? = null,
+        pythonDynloadLinks: Map<String, String> = emptyMap()
     ) {
         if (nativeLibDir.isBlank()) return
         val nativeDir = File(nativeLibDir)
@@ -758,6 +785,20 @@ object ServerInstaller {
                 if (replaceWithSymlink(soFile, targetLink)) {
                     standaloneLinked.add(name)
                 }
+            }
+        }
+
+        // 1b. POSIX wrappers for pip / pip3 routing cleanly to libt_python3.so -m pip
+        val pythonSo = File(nativeDir, "libt_python3.so")
+        if (pythonSo.exists()) {
+            val pipWrapperScript = "#!/system/bin/sh\nexec \"${pythonSo.absolutePath}\" -m pip \"\$@\"\n"
+            for (pipName in listOf("pip", "pip3")) {
+                val pipFile = File(toolsBinDir, pipName)
+                if (!pipFile.exists() || java.nio.file.Files.isSymbolicLink(pipFile.toPath()) || pipFile.readText() != pipWrapperScript) {
+                    runCatching { java.nio.file.Files.deleteIfExists(pipFile.toPath()) }
+                    pipFile.writeText(pipWrapperScript, Charsets.UTF_8)
+                }
+                pipFile.setExecutable(true, false)
             }
         }
 
@@ -786,6 +827,18 @@ object ServerInstaller {
                 if (soFile.exists()) {
                     soFile.setExecutable(true, false)
                     replaceWithSymlink(soFile, File(glibcLibDir, soname))
+                }
+            }
+        }
+
+        // 5. Python 3.14 lib-dynload C-extension symlink farm (mapped to nativeLibDir/libpy_*.so for W^X)
+        if (pythonDynloadDir != null && pythonDynloadLinks.isNotEmpty()) {
+            pythonDynloadDir.mkdirs()
+            for ((moduleSoName, stagedSoName) in pythonDynloadLinks) {
+                val soFile = File(nativeDir, stagedSoName)
+                if (soFile.exists()) {
+                    soFile.setExecutable(true, false)
+                    replaceWithSymlink(soFile, File(pythonDynloadDir, moduleSoName))
                 }
             }
         }
@@ -868,12 +921,27 @@ object ServerInstaller {
         val destEnv = File(homeDir, ".vscodium-env.sh")
         if (srcEnv.exists() && srcEnv.isFile) {
             val baseContent = srcEnv.readText(Charsets.UTF_8)
-            val dnsWrapper = "\nif [ -n \"\${VSCODIUM_DNS_SERVERS:-}\" ] && [ -n \"\${VSCODIUM_FALLBACK_FUNCS:-}\" ] && [ -n \"\${VSCODIUM_NATIVE_LIB_DIR:-}\" ] && [ -x \"\${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so\" ]; then\n" +
-                "  curl() { \"\${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so\" --dns-servers \"\${VSCODIUM_DNS_SERVERS}\" --connect-timeout 15 \"\$@\"; }\n" +
-                "fi\n"
-            val desired = (baseContent.trimEnd() + "\n" + dnsWrapper).toByteArray(Charsets.UTF_8)
+            val desiredText = if (baseContent.contains("--dns-servers")) {
+                baseContent
+            } else {
+                val dnsWrapper = "\nif [ -n \"\${VSCODIUM_DNS_SERVERS:-}\" ] && [ -n \"\${VSCODIUM_FALLBACK_FUNCS:-}\" ] && [ -n \"\${VSCODIUM_NATIVE_LIB_DIR:-}\" ] && [ -x \"\${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so\" ]; then\n" +
+                    "  curl() { \"\${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so\" --dns-servers \"\${VSCODIUM_DNS_SERVERS}\" --connect-timeout 15 \"\$@\"; }\n" +
+                    "fi\n"
+                baseContent.trimEnd() + "\n" + dnsWrapper
+            }
+            val desired = desiredText.toByteArray(Charsets.UTF_8)
             if (!destEnv.exists() || !destEnv.readBytes().contentEquals(desired)) {
                 destEnv.writeBytes(desired)
+            }
+        }
+
+        val localBinDir = File(homeDir, ".local/bin").apply { mkdirs() }
+        val toolsBinDir = File(toolsDir, "bin")
+        for (binName in listOf("uv", "uvx")) {
+            val bundled = File(toolsBinDir, binName)
+            val localTarget = File(localBinDir, binName)
+            if (bundled.exists() && (!localTarget.exists() && !java.nio.file.Files.isSymbolicLink(localTarget.toPath()))) {
+                replaceWithSymlink(bundled, localTarget)
             }
         }
 
@@ -1090,6 +1158,29 @@ object ServerInstaller {
         if (!json.has("terminal.integrated.stickyScroll.enabled") || json.optBoolean("terminal.integrated.stickyScroll.enabled", true)) {
             json.put("terminal.integrated.stickyScroll.enabled", false)
             modified = true
+        }
+
+        val pythonBinary = nativeLibDir?.takeIf { it.isNotBlank() }
+            ?.let { File(it, "libt_python3.so") }
+            ?.takeIf { it.exists() }
+        if (pythonBinary != null) {
+            val resolvedPythonPath = if (symlinksExecutable && toolsBinDir != null) {
+                File(toolsBinDir, "python3").takeIf { it.exists() }?.absolutePath ?: pythonBinary.absolutePath
+            } else {
+                pythonBinary.absolutePath
+            }
+            if (!json.has("python.defaultInterpreterPath")) {
+                json.put("python.defaultInterpreterPath", resolvedPythonPath)
+                modified = true
+            }
+            if (!json.has("python.terminal.activateEnvironment")) {
+                json.put("python.terminal.activateEnvironment", true)
+                modified = true
+            }
+            if (!json.has("python-envs.defaultEnvManager")) {
+                json.put("python-envs.defaultEnvManager", "ms-python.python:venv")
+                modified = true
+            }
         }
 
         if (!customSettingsJson.isNullOrBlank()) {

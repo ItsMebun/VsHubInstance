@@ -224,44 +224,83 @@
     return { execArgv: sanitized, maxOldGenerationSizeMb };
   }
 
-  function buildWorkerEnv(optsEnv) {
-    // Preserve caller-supplied env (after VS Code's removeDangerousEnvVariables deleted NODE_OPTIONS, etc.)
-    // instead of merging process.env back underneath and leaking NODE_OPTIONS into pty shells.
-    const workerEnv = (optsEnv && typeof optsEnv === 'object')
+  const RUNTIME_INHERITED_ENV_KEYS = [
+    'HOME',
+    'CURL_HOME',
+    'VSCODIUM_PTY_SO',
+    'VSCODIUM_NATIVE_LIB_DIR',
+    'VSCODIUM_TOOLS_DIR',
+    'VSCODIUM_TOOLS_BIN',
+    'VSCODIUM_GLIBC_LIB_DIR',
+    'VSCODIUM_GLIBC_LD',
+    'VSCODIUM_FALLBACK_FUNCS',
+    'VSCODIUM_DEBUG_TIMING',
+    'VSCODIUM_DNS_SERVERS',
+    'VSCODIUM_PYTHONHOME',
+    'PYTHONHOME',
+    'UV_PYTHON',
+    'UV_NATIVE_TLS',
+    'UV_CACHE_DIR',
+    'PIP_CACHE_DIR',
+    'VSCODIUM_EXTENSIONS_DIR',
+    'VSCODIUM_SERVER_NODE',
+    'VSCODE_NODE',
+    'LD_LIBRARY_PATH',
+    'PATH',
+    'TERMINFO',
+    'SSL_CERT_FILE',
+    'OPENSSL_CONF',
+    'CURL_CA_BUNDLE',
+    'GIT_SSL_CAINFO',
+    'REQUESTS_CA_BUNDLE',
+    'PIP_CERT',
+    'NODE_EXTRA_CA_CERTS',
+    'GIT_EXEC_PATH',
+    'GIT_TEMPLATE_DIR',
+    'GIT_CONFIG_NOSYSTEM',
+    'RES_OPTIONS',
+    'PAGER',
+    'LESS',
+    'LANG',
+    'BASH_ENV',
+    'ENV'
+  ];
+
+  function enrichChildEnv(optsEnv) {
+    // Preserve caller-supplied env (never re-injecting stripped NODE_OPTIONS into children/pty shells),
+    // while ensuring Android runtime PATH, TLS, DNS, glibc, and Python/uv environment variables survive.
+    const nextEnv = (optsEnv && typeof optsEnv === 'object')
       ? Object.assign({}, optsEnv)
       : Object.assign({}, process.env);
 
-    const inheritedKeys = [
-      'VSCODIUM_PTY_SO',
-      'VSCODIUM_NATIVE_LIB_DIR',
-      'VSCODIUM_TOOLS_DIR',
-      'VSCODIUM_TOOLS_BIN',
-      'VSCODIUM_GLIBC_LIB_DIR',
-      'VSCODIUM_GLIBC_LD',
-      'VSCODIUM_FALLBACK_FUNCS',
-      'VSCODIUM_DEBUG_TIMING',
-      'LD_LIBRARY_PATH',
-      'PATH',
-      'TERMINFO',
-      'SSL_CERT_FILE',
-      'OPENSSL_CONF',
-      'CURL_CA_BUNDLE',
-      'GIT_SSL_CAINFO',
-      'GIT_EXEC_PATH',
-      'GIT_TEMPLATE_DIR',
-      'GIT_CONFIG_NOSYSTEM',
-      'PAGER',
-      'LESS',
-      'LANG',
-      'ENV'
-    ];
-    for (const key of inheritedKeys) {
-      if (!workerEnv[key] && process.env[key]) {
-        workerEnv[key] = process.env[key];
+    for (const key of RUNTIME_INHERITED_ENV_KEYS) {
+      if (!nextEnv[key] && process.env[key]) {
+        nextEnv[key] = process.env[key];
       }
     }
-    workerEnv.SHELL = resolveAndroidShell(workerEnv.SHELL);
-    return workerEnv;
+
+    const homeDir = nextEnv.HOME || process.env.HOME;
+    const toolsBin = nextEnv.VSCODIUM_TOOLS_BIN || process.env.VSCODIUM_TOOLS_BIN;
+    const prefixEntries = [];
+    if (homeDir) prefixEntries.push(path.join(homeDir, '.local', 'bin'));
+    if (toolsBin) prefixEntries.push(toolsBin);
+    if (prefixEntries.length > 0) {
+      const currentParts = (nextEnv.PATH || '').split(path.delimiter).filter(Boolean);
+      const missing = prefixEntries.filter((p) => p && !currentParts.includes(p));
+      if (missing.length > 0) {
+        nextEnv.PATH = missing.concat(currentParts).join(path.delimiter);
+      }
+    }
+
+    const resolvedShell = resolveAndroidShell(nextEnv.SHELL);
+    if (resolvedShell) {
+      nextEnv.SHELL = resolvedShell;
+    }
+    return nextEnv;
+  }
+
+  function buildWorkerEnv(optsEnv) {
+    return enrichChildEnv(optsEnv);
   }
 
   // 4. WorkerAsChildProcess: runs Pty Host in a worker_threads Worker to keep it
@@ -407,12 +446,7 @@
         nextOptions.execArgv = baseExecArgv;
 
         if (nextOptions.env && typeof nextOptions.env === 'object') {
-          const envCopy = Object.assign({}, nextOptions.env);
-          const resolvedEnvShell = resolveAndroidShell(envCopy.SHELL);
-          if (resolvedEnvShell) {
-            envCopy.SHELL = resolvedEnvShell;
-          }
-          nextOptions.env = envCopy;
+          nextOptions.env = enrichChildEnv(nextOptions.env);
         }
 
         if (resolvedArgs !== undefined) {
@@ -632,9 +666,12 @@
       }
     }
 
-    function mapBundledBinary(file) {
+    function mapBundledBinary(file, envObj) {
       if (typeof file !== 'string' || !file) return null;
-      const nativeDir = process.env.VSCODIUM_NATIVE_LIB_DIR || '';
+      const envMap = envObj || process.env;
+      const nativeDir = envMap.VSCODIUM_NATIVE_LIB_DIR || process.env.VSCODIUM_NATIVE_LIB_DIR || '';
+      const toolsBin = envMap.VSCODIUM_TOOLS_BIN || process.env.VSCODIUM_TOOLS_BIN || '';
+      const homeDir = envMap.HOME || process.env.HOME || '';
       const base = path.basename(file);
       if (file === 'bash' || file === '/bin/bash' || file.endsWith('/tools/bin/bash')) {
         return resolveAndroidShell(file);
@@ -657,22 +694,54 @@
         'ssh-agent': 'libt_sshagent.so',
         'ssh-add': 'libt_sshadd.so',
         'ssh-keyscan': 'libt_sshkeyscan.so',
-        less: 'libt_less.so'
+        less: 'libt_less.so',
+        python: 'libt_python3.so',
+        python3: 'libt_python3.so',
+        'python3.14': 'libt_python3.so',
+        uv: 'libt_uv.so',
+        uvx: 'libt_uvx.so'
       };
+      const isStandardOrBare =
+        file === base ||
+        file.startsWith('/bin/') ||
+        file.startsWith('/usr/bin/') ||
+        file.startsWith('/usr/local/bin/') ||
+        (toolsBin && file.startsWith(toolsBin + '/')) ||
+        (homeDir && file.startsWith(path.join(homeDir, '.local', 'bin') + '/')) ||
+        (base === 'rg' && file.includes('ripgrep'));
+
+      if ((base === 'pip' || base === 'pip3') && isStandardOrBare) {
+        const pySo = path.join(nativeDir, 'libt_python3.so');
+        if (fs.existsSync(pySo)) {
+          return { file: pySo, prefixArgs: ['-m', 'pip'] };
+        }
+      }
+
       const mappedName = candidateMap[base];
       if (!mappedName) return null;
-      if (file === base || file.startsWith('/bin/') || file.startsWith('/usr/bin/') ||
-          (base === 'rg' && file.includes('ripgrep'))) {
+      if (isStandardOrBare) {
         const full = path.join(nativeDir, mappedName);
         if (fs.existsSync(full)) return full;
       }
       return null;
     }
 
+    function detectVenvRootFromExecutable(execPath) {
+      if (typeof execPath !== 'string' || !execPath) return null;
+      try {
+        const binDir = path.dirname(execPath);
+        if (path.basename(binDir) !== 'bin') return null;
+        const candRoot = path.dirname(binDir);
+        if (fs.existsSync(path.join(candRoot, 'pyvenv.cfg'))) {
+          return candRoot;
+        }
+      } catch (_) {}
+      return null;
+    }
+
     function injectShellEnvForDashC(args, envObj) {
       if (!Array.isArray(args)) return args;
       const envMap = envObj || process.env;
-      if (envMap.VSCODIUM_FALLBACK_FUNCS !== '1') return args;
       const home = envMap.HOME || process.env.HOME;
       if (!home) return args;
       const envScript = path.join(home, '.vscodium-env.sh');
@@ -690,21 +759,32 @@
     function resolveShebangInterpreter(interp, currentScriptPath, envObj) {
       const interpBase = path.basename(interp);
       if (interpBase === 'node' || interpBase === 'nodejs') {
-        return process.execPath;
+        return { file: process.execPath, prefixArgs: [] };
       }
       if (interpBase === 'sh' || interpBase === 'bash' || interpBase === 'ash' || interpBase === 'dash') {
-        return resolveAndroidShell(interpBase);
+        return { file: resolveAndroidShell(interpBase), prefixArgs: [] };
       }
-      const mapped = mapBundledBinary(interp) || mapBundledBinary(interpBase);
-      if (mapped && fs.existsSync(mapped)) return mapped;
-      if (path.isAbsolute(interp) && fs.existsSync(interp)) return interp;
+      const mapped = mapBundledBinary(interp, envObj) || mapBundledBinary(interpBase, envObj);
+      if (mapped && typeof mapped === 'object' && mapped.file && fs.existsSync(mapped.file)) {
+        return mapped;
+      }
+      if (typeof mapped === 'string' && fs.existsSync(mapped)) {
+        return { file: mapped, prefixArgs: [] };
+      }
+      if (path.isAbsolute(interp) && fs.existsSync(interp)) {
+        return { file: interp, prefixArgs: [] };
+      }
       const rel = path.resolve(path.dirname(currentScriptPath), interp);
-      if (fs.existsSync(rel)) return rel;
+      if (fs.existsSync(rel)) {
+        return { file: rel, prefixArgs: [] };
+      }
       const pathStr = (envObj && envObj.PATH) || process.env.PATH || '';
       for (const dir of pathStr.split(path.delimiter)) {
         if (!dir) continue;
         const cand = path.join(dir, interpBase);
-        if (fs.existsSync(cand)) return cand;
+        if (fs.existsSync(cand)) {
+          return { file: cand, prefixArgs: [] };
+        }
       }
       return null;
     }
@@ -714,7 +794,23 @@
       let nextFile = origFile;
       let nextArgs = Array.isArray(args) ? args.slice() : [];
       const nextOpts = options && typeof options === 'object' ? Object.assign({}, options) : {};
+      nextOpts.env = enrichChildEnv(nextOpts.env);
       let diag = null;
+
+      // Unwrap `/usr/bin/env` invocations so child command gets tool mapping, venv env, and H1/H2 trampolines
+      if ((origFile === '/usr/bin/env' || origFile === '/bin/env' || (origFile === 'env' && !fs.existsSync(origFile))) &&
+          nextArgs.length > 0) {
+        let idx = 0;
+        if (nextArgs[idx] === '-S') idx++;
+        while (idx < nextArgs.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(nextArgs[idx])) {
+          const eq = nextArgs[idx].indexOf('=');
+          nextOpts.env[nextArgs[idx].slice(0, eq)] = nextArgs[idx].slice(eq + 1);
+          idx++;
+        }
+        if (idx < nextArgs.length) {
+          return resolveSpawnInvocation(nextArgs[idx], nextArgs.slice(idx + 1), nextOpts);
+        }
+      }
 
       if (nextOpts.shell === true) {
         nextOpts.shell = resolveAndroidShell('sh');
@@ -723,16 +819,25 @@
       }
 
       if (!nextOpts.shell && origFile) {
-        const mapped = mapBundledBinary(origFile);
-        if (mapped) {
+        const mapped = mapBundledBinary(origFile, nextOpts.env);
+        if (mapped && typeof mapped === 'object' && mapped.file) {
+          nextFile = mapped.file;
+          if (Array.isArray(mapped.prefixArgs) && mapped.prefixArgs.length > 0) {
+            nextArgs = mapped.prefixArgs.concat(nextArgs);
+          }
+        } else if (typeof mapped === 'string' && mapped) {
           nextFile = mapped;
-          if (mapped.endsWith('libt_curl.so') && process.env.VSCODIUM_DNS_SERVERS && !nextArgs.includes('--dns-servers')) {
-            nextArgs = ['--dns-servers', process.env.VSCODIUM_DNS_SERVERS, '--connect-timeout', '15'].concat(nextArgs);
+          if (mapped.endsWith('libt_curl.so') && nextOpts.env.VSCODIUM_DNS_SERVERS && !nextArgs.includes('--dns-servers')) {
+            nextArgs = ['--dns-servers', nextOpts.env.VSCODIUM_DNS_SERVERS, '--connect-timeout', '15'].concat(nextArgs);
           }
         } else if (origFile.includes('/') || path.isAbsolute(origFile)) {
           let curFile = path.isAbsolute(origFile)
             ? origFile
             : path.resolve(nextOpts.cwd || process.cwd(), origFile);
+          const venvRoot = detectVenvRootFromExecutable(curFile);
+          if (venvRoot && !nextOpts.env.VIRTUAL_ENV) {
+            nextOpts.env.VIRTUAL_ENV = venvRoot;
+          }
           let hadExecBit = true;
           for (let depth = 0; depth < 4; depth++) {
             const info = inspectBinaryFile(curFile);
@@ -741,15 +846,22 @@
             ensureSafeExecutableMode(info.realPath || curFile, info.mode);
             if (info.kind === 'shebang' && info.interp) {
               const resolvedInterp = resolveShebangInterpreter(info.interp, curFile, nextOpts.env);
-              if (!resolvedInterp) break;
+              if (!resolvedInterp || !resolvedInterp.file) break;
               const extra = Array.isArray(info.interpArgs) ? info.interpArgs : (info.interpArg ? [info.interpArg] : []);
-              nextArgs = extra.concat([curFile], nextArgs);
-              nextFile = resolvedInterp;
-              curFile = resolvedInterp;
+              const prefix = Array.isArray(resolvedInterp.prefixArgs) ? resolvedInterp.prefixArgs : [];
+              nextArgs = prefix.concat(extra, [curFile], nextArgs);
+              nextFile = resolvedInterp.file;
+              curFile = resolvedInterp.file;
               continue;
             }
             if (info.kind === 'elf' && info.elf) {
               const realTarget = info.realPath || curFile;
+              if (realTarget !== curFile && !isAppDataPath(realTarget, nextOpts.env)) {
+                nextFile = realTarget;
+                if (nextOpts.env.VIRTUAL_ENV && !nextOpts.argv0 && /[\/\\]python(?:\d+(?:\.\d+)*)?$/.test(curFile)) {
+                  nextOpts.argv0 = curFile;
+                }
+              }
               diag = {
                 kind: 'elf',
                 origFile: curFile,
@@ -853,18 +965,110 @@
       return child;
     }
 
-    function rewriteSimpleExecCommand(command, options) {
+    function translateShellCommandString(command, options) {
       if (typeof command !== 'string') return command;
       const trimmed = command.trim();
-      if (!trimmed || /[|;&><$`"'\\()\n\r]/.test(trimmed)) return command;
-      const parts = trimmed.split(/\s+/);
-      if (!parts[0] || (!parts[0].startsWith('/') && !parts[0].includes('/'))) return command;
-      const res = resolveSpawnInvocation(parts[0], parts.slice(1), Object.assign({}, options || {}, { shell: false }));
-      if (!res.diag || !res.diag.trampoline) return command;
+      if (!trimmed) return command;
       const quoteSh = function(s) {
         return "'" + String(s).replace(/'/g, "'\"'\"'") + "'";
       };
-      return [res.file].concat(res.args).map(quoteSh).join(' ');
+
+      // Case 1: simple single binary invocation (no shell metacharacters) requiring H1/H2 trampoline
+      if (!/[|;&><$`"'\\()\n\r]/.test(trimmed)) {
+        const parts = trimmed.split(/\s+/);
+        if (parts[0] && (parts[0].startsWith('/') || parts[0].includes('/'))) {
+          const res = resolveSpawnInvocation(parts[0], parts.slice(1), Object.assign({}, options || {}, { shell: false }));
+          if (res.diag && res.diag.trampoline) {
+            return [res.file].concat(res.args).map(quoteSh).join(' ');
+          }
+        }
+      }
+
+      // Case 2: translate unquoted standard FHS paths (/bin/sh, /bin/bash, /usr/bin/python*, /usr/bin/env, etc.)
+      let out = '';
+      let inSingle = false;
+      let inDouble = false;
+      let escaped = false;
+      const envObj = (options && options.env) || process.env;
+      const resolvedSh = resolveAndroidShell('sh');
+      const resolvedBash = resolveAndroidShell('bash');
+      const replacementTable = [
+        ['/usr/bin/bash', resolvedBash],
+        ['/bin/bash', resolvedBash],
+        ['/usr/bin/sh', resolvedSh],
+        ['/bin/sh', resolvedSh]
+      ];
+      for (const tool of ['python3.14', 'python3', 'python', 'pip3', 'pip', 'curl', 'git', 'uv', 'uvx']) {
+        const mapped = mapBundledBinary('/usr/bin/' + tool, envObj);
+        if (typeof mapped === 'string' && mapped) {
+          replacementTable.push(['/usr/bin/' + tool, mapped]);
+          replacementTable.push(['/usr/local/bin/' + tool, mapped]);
+        } else if (mapped && typeof mapped === 'object' && mapped.file) {
+          const cmd = quoteSh(mapped.file) + (Array.isArray(mapped.prefixArgs) && mapped.prefixArgs.length
+            ? ' ' + mapped.prefixArgs.map(quoteSh).join(' ')
+            : '');
+          replacementTable.push(['/usr/bin/' + tool, cmd, true]);
+          replacementTable.push(['/usr/local/bin/' + tool, cmd, true]);
+        }
+      }
+
+      let i = 0;
+      while (i < command.length) {
+        const ch = command[i];
+        if (escaped) {
+          out += ch;
+          escaped = false;
+          i++;
+          continue;
+        }
+        if (ch === '\\' && !inSingle) {
+          out += ch;
+          escaped = true;
+          i++;
+          continue;
+        }
+        if (ch === "'" && !inDouble) {
+          inSingle = !inSingle;
+          out += ch;
+          i++;
+          continue;
+        }
+        if (ch === '"' && !inSingle) {
+          inDouble = !inDouble;
+          out += ch;
+          i++;
+          continue;
+        }
+        if (!inSingle && !inDouble && (i === 0 || /[\s;|&(]/.test(command[i - 1]))) {
+          if (command.startsWith('/usr/bin/env ', i) || command.startsWith('/bin/env ', i)) {
+            const skipLen = command.startsWith('/usr/bin/env ', i) ? 13 : 9;
+            i += skipLen;
+            continue;
+          }
+          let matched = false;
+          for (const entry of replacementTable) {
+            const srcPath = entry[0];
+            if (command.startsWith(srcPath, i)) {
+              const after = command[i + srcPath.length];
+              if (after === undefined || /[\s;|&)]/.test(after)) {
+                out += entry[2] ? entry[1] : quoteSh(entry[1]);
+                i += srcPath.length;
+                matched = true;
+                break;
+              }
+            }
+          }
+          if (matched) continue;
+        }
+        out += ch;
+        i++;
+      }
+
+      const home = envObj.HOME || process.env.HOME;
+      if (home && !out.includes('.vscodium-env.sh') && fs.existsSync(path.join(home, '.vscodium-env.sh'))) {
+        out = '. "$HOME/.vscodium-env.sh" 2>/dev/null; ' + out;
+      }
+      return out;
     }
 
     if (!childProcess.__vscodiumSpawnPatched) {
@@ -955,15 +1159,17 @@
           opts = {};
         }
         const nextOpts = Object.assign({}, opts || {});
+        nextOpts.env = enrichChildEnv(nextOpts.env);
         nextOpts.shell = nextOpts.shell ? resolveAndroidShell(String(nextOpts.shell)) : resolveAndroidShell('sh');
-        const nextCmd = rewriteSimpleExecCommand(command, nextOpts);
+        const nextCmd = translateShellCommandString(command, nextOpts);
         return cb ? origExec.call(this, nextCmd, nextOpts, cb) : origExec.call(this, nextCmd, nextOpts);
       };
 
       childProcess.execSync = function patchedExecSync(command, options) {
         const nextOpts = Object.assign({}, options || {});
+        nextOpts.env = enrichChildEnv(nextOpts.env);
         nextOpts.shell = nextOpts.shell ? resolveAndroidShell(String(nextOpts.shell)) : resolveAndroidShell('sh');
-        const nextCmd = rewriteSimpleExecCommand(command, nextOpts);
+        const nextCmd = translateShellCommandString(command, nextOpts);
         return origExecSync.call(this, nextCmd, nextOpts);
       };
 
@@ -974,10 +1180,13 @@
           inspectBinaryFile,
           resolveSpawnInvocation,
           enrichSpawnError,
+          enrichChildEnv,
+          mapBundledBinary,
           isAppDataPath,
           isGlibcInterp,
           resolveGlibcTrampolinePaths,
-          rewriteSimpleExecCommand
+          translateShellCommandString,
+          rewriteSimpleExecCommand: translateShellCommandString
         };
       }
     }
@@ -1074,11 +1283,7 @@
 
           exports.spawn = function patchedPtySpawn(file, args, opt) {
             const safeOpt = Object.assign({}, opt || {});
-            if (safeOpt.env) {
-              const envCopy = Object.assign({}, safeOpt.env);
-              if (envCopy.SHELL) envCopy.SHELL = resolveAndroidShell(envCopy.SHELL);
-              safeOpt.env = envCopy;
-            }
+            safeOpt.env = enrichChildEnv(safeOpt.env);
             let safeFile = resolveAndroidShell(file);
             let safeArgs = Array.isArray(args) ? args.slice() : args;
             const hasCommandFlag = Array.isArray(safeArgs) && safeArgs.includes('-c');
@@ -1115,18 +1320,16 @@
             if (hasCommandFlag) {
               try {
                 const envMap = safeOpt.env || process.env;
-                if (envMap.VSCODIUM_FALLBACK_FUNCS === '1') {
-                  const home = envMap.HOME || process.env.HOME;
-                  if (home && fs.existsSync(path.join(home, '.vscodium-env.sh'))) {
-                    const nextArgs = safeArgs.slice();
-                    for (let i = 0; i < nextArgs.length - 1; i++) {
-                      if (nextArgs[i] === '-c' && typeof nextArgs[i + 1] === 'string' && !nextArgs[i + 1].includes('.vscodium-env.sh')) {
-                        nextArgs[i + 1] = '. "$HOME/.vscodium-env.sh" 2>/dev/null; ' + nextArgs[i + 1];
-                        break;
-                      }
+                const home = envMap.HOME || process.env.HOME;
+                if (home && fs.existsSync(path.join(home, '.vscodium-env.sh'))) {
+                  const nextArgs = safeArgs.slice();
+                  for (let i = 0; i < nextArgs.length - 1; i++) {
+                    if (nextArgs[i] === '-c' && typeof nextArgs[i + 1] === 'string' && !nextArgs[i + 1].includes('.vscodium-env.sh')) {
+                      nextArgs[i + 1] = '. "$HOME/.vscodium-env.sh" 2>/dev/null; ' + nextArgs[i + 1];
+                      break;
                     }
-                    safeArgs = nextArgs;
                   }
+                  safeArgs = nextArgs;
                 }
               } catch (_) {}
             }
@@ -1406,6 +1609,8 @@ function __vscodiumAdaptMobileWebview(doc, win) {
         }
         if (vw > 0 && vw <= 640 && doc.body) {
           var candidates = doc.querySelectorAll('div, section, main');
+          var bestSplit = null;
+          var bestScore = -1;
           for (var i = 0; i < candidates.length; i++) {
             var parent = candidates[i];
             if (!parent.children || parent.children.length < 2 || parent.children.length > 3) continue;
@@ -1416,15 +1621,25 @@ function __vscodiumAdaptMobileWebview(doc, win) {
             var c1 = parent.children[1];
             var r0 = c0.getBoundingClientRect();
             var r1 = c1.getBoundingClientRect();
-            if (r0.height > 60 && r0.width >= 32 && r0.width < vw * 0.85 && Math.abs(r0.top - r1.top) < 60 && r1.left >= r0.right - 8) {
-              var hasNavSignal = !!(c0.querySelector('[role="tab"], [role="tablist"], button, a, nav, [class*="nav" i], [class*="tab" i], [class*="sidebar" i], [class*="menu" i]') || c0.tagName === 'ASIDE' || c0.tagName === 'NAV');
+            if (r0.height > 60 && r0.width >= 32 && r0.width < vw * 0.85 &&
+                r1.width >= 40 && Math.abs(r0.top - r1.top) < 60 && r1.left >= r0.right - 8) {
+              var navControls = c0.querySelectorAll('[role="tab"], [role="tablist"], button, a, nav, [class*="nav" i], [class*="tab" i], [class*="sidebar" i], [class*="menu" i]');
+              var hasNavSignal = !!(navControls.length > 0 || c0.tagName === 'ASIDE' || c0.tagName === 'NAV');
               if (hasNavSignal) {
-                parent.setAttribute('data-vsc-webview-split', 'true');
-                c0.setAttribute('data-vsc-webview-nav', 'true');
-                c1.setAttribute('data-vsc-webview-main', 'true');
-                break;
+                var depth = 0;
+                for (var p = parent; p && p !== doc.body; p = p.parentElement) depth++;
+                var score = (navControls.length >= 2 ? 20 : 0) + (r1.width >= r0.width * 0.6 ? 10 : 0) + depth;
+                if (score > bestScore) {
+                  bestScore = score;
+                  bestSplit = { parent: parent, nav: c0, main: c1 };
+                }
               }
             }
+          }
+          if (bestSplit) {
+            bestSplit.parent.setAttribute('data-vsc-webview-split', 'true');
+            bestSplit.nav.setAttribute('data-vsc-webview-nav', 'true');
+            bestSplit.main.setAttribute('data-vsc-webview-main', 'true');
           }
           var btns = doc.querySelectorAll('button');
           for (var b = 0; b < btns.length; b++) {
@@ -1463,7 +1678,7 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           if (parentWired) continue;
 
           var text = (blk.innerText || blk.textContent || '').trim();
-          if (text.length < 24 || (!text.includes('EACCES') && !text.includes('spawn ') && !text.includes('Server connection failed') && !text.includes('errno -13'))) continue;
+          if (text.length < 24 || (!text.includes('EACCES') && !text.includes('spawn ') && !text.includes('Server connection failed') && !text.includes('errno -13') && !text.includes('DNS lookup failed'))) continue;
 
           blk.setAttribute('data-vsc-err-wired', 'true');
           blk.setAttribute('data-vsc-error-box', 'true');
@@ -1493,6 +1708,12 @@ function __vscodiumAdaptMobileWebview(doc, win) {
     if (win && !win.__vscodiumWebviewResizeWired) {
       win.__vscodiumWebviewResizeWired = true;
       win.addEventListener('resize', function() { setTimeout(runLayoutAdapt, 60); }, { passive: true });
+      var reAdapt = function() {
+        setTimeout(runLayoutAdapt, 80);
+        setTimeout(runLayoutAdapt, 280);
+      };
+      doc.addEventListener('click', reAdapt, { passive: true });
+      doc.addEventListener('pointerup', reAdapt, { passive: true });
     }
   } catch (_) {}
 }

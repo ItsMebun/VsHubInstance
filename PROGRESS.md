@@ -241,6 +241,26 @@ Workspace note: No `.git` repository is initialized in `/app/applet` (GitHub pus
   - `gradle --no-daemon :app:testDebugUnitTest` (`BUILD SUCCESSFUL`).
 - **`UNVERIFIED`**: Live Playwright Chromium execution of `capture-snapshots.mjs` (`Playwright` browser binaries are not installed in this container; verified once pushed to GitHub Actions).
 
+## Kilo Code, Python/uv Toolchain & Shell Translation, and Custom Half-Width Sidebar (`DONE` — Node/CI/JVM/APK verified; physical device runtime `UNVERIFIED`)
+- **Kilo Code Sidebar WebView Host Scoping, Settings Layout & DNS Resolution (`workbench-mobile.css`, `workbench-mobile.js`, `preload-network-dns.js`, `preload-platform-shim.js`, `ServerProcess.kt`, `InstanceActivity.kt`)**:
+  - Replaced overly broad `.monaco-workbench > div:has(> .webview-overlay-content[style*="z-index"])` (which caused editor webviews to paint over Explorer/sidebars) with explicit host attribute routing (`[data-vsc-webview-host="editor|panel"]` at `z-index: 2`, `[data-vsc-webview-host="sidebar"][data-vsc-wv-bounds="true"]` at `z-index: 61` using live intersected `--vsc-wv-{top,left,w,h}` bounds, and `[data-vsc-wv-hidden="true"]`).
+  - Generated runtime DNS/nsswitch files under `files/e/{resolv.conf,nsswitch.conf,host.conf,gai.conf,hosts,protocols,services}` (+ `files/etc -> e` symlink) refreshed in `InstanceActivity.onResume()`, rewrote glibc `/data/data/com.termux/files/usr/glibc/etc/` -> `/data/data/com.example.vscodium/files/e/` in `libg_c.so`/`libg_resolv.so`, wrapped both `dns.lookup` and `dns.promises.lookup` IPv4-first with `dns.resolve4`/`resolve6` c-ares fallback using Android `ConnectivityManager` resolvers (zero hardcoded DNS IPs), and updated `WEBVIEW_MOBILE_HELPER_FN` to score innermost `[nav | main]` splits for Kilo Settings and support `DNS lookup failed` error copying.
+- **Python 3.14, pip, uv & Extension-to-Terminal Shell Translation (`tools-manifest.lock`, `scripts/fetch-tools.sh`, `scripts/patch-elf-bionic.py`, `ServerInstaller.kt`, `ServerProcess.kt`, `preload-platform-shim.js`)**:
+  - Staged `python 3.14.10` (`libt_python3.so`, `libpython3.14.so`, `libpython3.so`, 61 `libpy_*.so` C extensions + `tools/python-dynload-manifest.json`), `python-pip 26.3-1`, and `uv 0.13.10` (`libt_uv.so`, `libt_uvx.so`) in `jniLibs/arm64-v8a` (`135` verified libs); linked `python`/`python3`/`python3.14`/`uv`/`uvx`, `lib-dynload/*.so`, `pip`/`pip3` wrappers, `~/.local/bin/{uv,uvx}`, and Python/envs settings defaults; exported `PYTHONHOME`, `UV_PYTHON`, `UV_NATIVE_TLS`, `RES_OPTIONS`, `ENV`, and `BASH_ENV`.
+  - Unified `enrichChildEnv()` across `fork`, `spawn`, `exec`, `execSync`, and `node-pty.spawn`; added quote-aware `translateShellCommandString` for FHS paths (`/bin/sh`, `/bin/bash`, `/usr/bin/{env,python*,pip*,curl,git,uv*}`) + automatic `.vscodium-env.sh` sourcing + `/usr/bin/env` unwrapping + `.venv/pyvenv.cfg` detection. Fixed `ServerProcess.writeRuntimeDnsConfig` `Files.createSymbolicLink` fallback outside `catch` for Robolectric JVM and added missing `Dispatchers` import in `InstanceActivity.kt`.
+- **Custom Half-Width Sidebar & Synced Slider Rail (`workbench-mobile.css`, `workbench-mobile.js`)**:
+  - Removed duplicate `.monaco-workbench:not(.nosidebar) .part.sidebar` from the `width: 100% !important` block in `workbench-mobile.css` so portrait drawers default to `50%` width (`[160px..0.56*vw]`) and reveal underlying files/editors.
+  - Added `[data-vsc-role="sidebar-custom-bar"]` custom header with view switcher buttons (`sidebar-views`), `50%`/`85%` width toggle (`sidebar-width-toggle`), close button (`sidebar-close-btn`), and synchronized live rail `left`/`top`/`height` + `%` indicator + `syncOverlayWebviews()`.
+- **Verification**:
+  - `bash -n scripts/fetch-tools.sh scripts/verify-apk.sh`, `node --check` on `preload-network-dns.js`, `preload-platform-shim.js`, `workbench-mobile.js`: `PASS`.
+  - `VSCODIUM_SERVER_DIR=.cache/server-x64/1.143.17232 node scripts/verify-ci-guards.mjs` (`CI_GUARDS_PASS`: 36 settings, 219 CSS classes) and `node scripts/playwright-harness/verify-single-source.mjs` (`SINGLE_SOURCE_SYNC_OK`).
+  - `python3 scripts/patch-elf-bionic.py --verify app/src/main/jniLibs/arm64-v8a --strict-termux-strings`: `ELF verification PASSED for 135 library/libraries`.
+  - Node behavioral verification (`preload-network-dns.js`, `preload-platform-shim.js`, `workbench-mobile.js` DOM mock): `ALL_BEHAVIORAL_NODE_TESTS_PASS`.
+  - `gradle --no-daemon :app:testDebugUnitTest`: `BUILD SUCCESSFUL` (**64/64** unit/Robolectric tests passing including `testKiloWebviewHostCustomHalfSidebarPythonToolchainAndDnsConfig`).
+  - `compile_applet` + `gradle --no-daemon :app:assembleDebug` + `bash scripts/verify-apk.sh`: `BUILD SUCCESSFUL`, `All APK verifications PASSED` (`136` APK libs, `4-byte` zipalign OK, `app-debug.apk` = `220,352,880` bytes).
+- **Device Runtime `UNVERIFIED`**: Physical Android device execution of Kilo Code sidebar rendering, live Kilo chat/API calls over Android `ConnectivityManager` DNS, `python3`/`pip`/`uv` and compound task shell translation in live terminal/extensions, and touch drag of the custom half-width sidebar + synced rail.
+
+
 
 
 

@@ -76,6 +76,7 @@ import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -652,6 +653,9 @@ class InstanceActivity : ComponentActivity(),
 
     override fun onResume() {
         super.onResume()
+        lifecycleScope.launch(Dispatchers.IO) {
+            ServerProcess.refreshRuntimeDnsConfig(applicationContext)
+        }
         val reqId = pendingFolderRequestId
         if (reqId != null && awaitingPermissionForFolderRequest) {
             awaitingPermissionForFolderRequest = false

@@ -43,21 +43,32 @@ else
     fi
 fi
 
+DYNLOAD_MANIFEST="${TOOLS_ASSETS_DIR}/python-dynload-manifest.json"
 if [[ "${NEED_STAGE}" == "0" ]]; then
-    MISSING_SO=$(python3 - "${MANIFEST_LOCK}" "${JNILIBS_DIR}" << 'PYEOF'
+    if [[ ! -s "${DYNLOAD_MANIFEST}" ]]; then
+        NEED_STAGE=1
+    else
+        MISSING_SO=$(python3 - "${MANIFEST_LOCK}" "${JNILIBS_DIR}" "${DYNLOAD_MANIFEST}" << 'PYEOF'
 import json, os, sys
 manifest = json.load(open(sys.argv[1]))
 jnilibs = sys.argv[2]
+dynload = json.load(open(sys.argv[3]))
 for pkg in manifest["packages"]:
     for _, dest in pkg["elf_mappings"].items():
         p = os.path.join(jnilibs, dest)
         if not os.path.exists(p) or os.path.getsize(p) == 0:
             print(dest)
             sys.exit(0)
+for _, dest in dynload.items():
+    p = os.path.join(jnilibs, dest)
+    if not os.path.exists(p) or os.path.getsize(p) == 0:
+        print(dest)
+        sys.exit(0)
 PYEOF
-    )
-    if [[ -n "${MISSING_SO}" ]]; then
-        NEED_STAGE=1
+        )
+        if [[ -n "${MISSING_SO}" ]]; then
+            NEED_STAGE=1
+        fi
     fi
 fi
 
@@ -93,8 +104,9 @@ def ensure_deb(pkg_entry):
     expected_sha = pkg_entry["sha256"]
     dest = os.path.join(download_dir, fname)
 
-    # Reuse server cache copy if SHA-256 matches
+    # Reuse server/tool cache copy if SHA-256 matches
     alt_candidates = [
+        os.path.join(download_dir, f"{pkg}.deb"),
         os.path.join(server_cache_dir, fname),
         os.path.join(server_cache_dir, f"{pkg}_aarch64.deb"),
     ]
@@ -164,6 +176,46 @@ os.makedirs(os.path.join(support_staging, "git-core"), exist_ok=True)
 os.makedirs(os.path.join(support_staging, "etc/tls"), exist_ok=True)
 
 staged_binaries = []
+python_dynload_map = {}
+
+SKIP_DYNLOAD_PREFIXES = (
+    "_ctypes_test.",
+    "_testbuffer.",
+    "_testcapi.",
+    "_testclinic.",
+    "_testclinic_limited.",
+    "_testimportmultiple.",
+    "_testinternalcapi.",
+    "_testlimitedcapi.",
+    "_testmultiphase.",
+    "_testsinglephase.",
+    "_xxtestfuzz.",
+    "xxlimited.",
+    "xxlimited_35.",
+    "xxsubtype.",
+)
+
+SKIP_PY_STDLIB_SUBSTRINGS = (
+    "/__pycache__/",
+    "/test/",
+    "/idlelib/",
+    "/tkinter/",
+    "/turtledemo/",
+    "/ensurepip/",
+    "/lib-dynload/",
+    "/debpython/",
+)
+
+def sanitize_python_text(text: str) -> str:
+    text = re.sub(r"^#!/data/data/com\.termux/files/usr/bin/python[\d.]*", "#!/usr/bin/env python3", text)
+    text = re.sub(r"^#!/data/data/com\.termux/files/usr/bin/(?:sh|bash)", "#!/system/bin/sh", text)
+    text = text.replace("/data/data/com.termux/files/usr/bin/sh", "/system/bin/sh")
+    text = text.replace("/data/data/com.termux/files/usr/etc/mime.types", "/system/etc/mime.types")
+    text = text.replace("/data/data/com.termux/files/usr/tmp", "/data/local/tmp")
+    text = text.replace("/data/data/com.termux/files/usr/bin", "/system/bin")
+    text = text.replace("/data/data/com.termux/files/usr", "/usr")
+    text = text.replace("com.termux", "com.example.vscodium")
+    return text
 
 for entry in manifest["packages"]:
     pkg = entry["package"]
@@ -200,8 +252,9 @@ for entry in manifest["packages"]:
                 content = tar.extractfile(m).read()
                 check_elf_alignment_16k(f"{pkg}:{mname_norm}", content)
                 out_path = os.path.join(jnilibs_dir, dest_so)
-                # Preserve existing server-managed libs unless missing/empty; always refresh libt_*.so and libg_*.so
-                if dest_so.startswith(("libt_", "libg_")) or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+                # Preserve existing server-managed core libs unless missing/empty; refresh libt_*, libg_*, libpython*, libffi*, libgdbm*
+                always_refresh = dest_so.startswith(("libt_", "libg_", "libpython", "libpy_", "libffi", "libgdbm"))
+                if always_refresh or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
                     with open(out_path, "wb") as out:
                         out.write(content)
                     os.chmod(out_path, 0o755)
@@ -216,6 +269,30 @@ for entry in manifest["packages"]:
                     "license": entry["license"],
                 })
                 matched_map.add(mname_norm)
+
+            # 1b. Stage Python 3.14 C-extension modules (lib-dynload/*.so -> jniLibs/libpy_<mod>.so)
+            elif pkg == "python" and "/lib/python3.14/lib-dynload/" in mname_norm and mname_norm.endswith(".so"):
+                orig_base = os.path.basename(mname_norm)
+                if orig_base.startswith(SKIP_DYNLOAD_PREFIXES):
+                    continue
+                mod_name = orig_base.split(".", 1)[0]
+                dest_so = f"libpy_{mod_name}.so"
+                content = tar.extractfile(m).read()
+                check_elf_alignment_16k(f"{pkg}:{mname_norm}", content)
+                out_path = os.path.join(jnilibs_dir, dest_so)
+                with open(out_path, "wb") as out:
+                    out.write(content)
+                os.chmod(out_path, 0o755)
+                python_dynload_map[orig_base] = dest_so
+                staged_binaries.append({
+                    "tier": entry["tier"],
+                    "package": pkg,
+                    "version": entry["version"],
+                    "source": mname_norm,
+                    "dest": dest_so,
+                    "size_bytes": len(content),
+                    "license": entry["license"],
+                })
 
             # 2. Extract terminfo database from ncurses
             elif pkg == "ncurses" and "/share/terminfo/" in mname_norm:
@@ -265,9 +342,130 @@ for entry in manifest["packages"]:
                 with open(out_f, "wb") as out:
                     out.write(tar.extractfile(m).read())
 
+            # 5. Extract Python 3.14 pure-Python standard library + pip
+            elif pkg in ("python", "python-pip") and "/lib/python3.14/" in mname_norm:
+                if any(s in mname_norm for s in SKIP_PY_STDLIB_SUBSTRINGS) or mname_norm.endswith((".pyc", ".a", ".o")):
+                    continue
+                rel = mname_norm.split("/lib/python3.14/", 1)[1]
+                if not rel or "_test" in rel:
+                    continue
+                raw_py = tar.extractfile(m).read()
+                if raw_py[:4] == b"\x7fELF":
+                    continue
+                out_f = os.path.join(support_staging, "lib/python3.14", rel)
+                os.makedirs(os.path.dirname(out_f), exist_ok=True)
+                if b"com.termux" in raw_py:
+                    cleaned = sanitize_python_text(raw_py.decode("utf-8", errors="replace")).encode("utf-8")
+                    with open(out_f, "wb") as out:
+                        out.write(cleaned)
+                else:
+                    with open(out_f, "wb") as out:
+                        out.write(raw_py)
+                if m.mode & 0o111:
+                    os.chmod(out_f, 0o755)
+
         missing_keys = set(elf_mappings.keys()) - matched_map
         if missing_keys:
             raise RuntimeError(f"Package {pkg} missing expected ELF entries: {sorted(missing_keys)}")
+
+# Write Android sitecustomize.py so Python, pip, venvs, and dynload work seamlessly with W^X + PYTHONHOME
+sitecustomize_py = """# Managed by VSCodium Android runtime
+import importlib.machinery
+import importlib.util
+import os
+import site
+import sys
+
+
+def _configure_tls():
+    tools_dir = os.environ.get("VSCODIUM_TOOLS_DIR") or sys.prefix
+    ca_candidates = [
+        os.environ.get("SSL_CERT_FILE", ""),
+        os.path.join(tools_dir, "etc", "tls", "cert.pem"),
+    ]
+    for cand in ca_candidates:
+        if cand and os.path.isfile(cand):
+            os.environ.setdefault("SSL_CERT_FILE", cand)
+            os.environ.setdefault("REQUESTS_CA_BUNDLE", cand)
+            os.environ.setdefault("PIP_CERT", cand)
+            break
+
+
+def _configure_venv():
+    venv_dir = os.environ.get("VIRTUAL_ENV")
+    if not venv_dir:
+        exe = sys.executable or (sys.argv[0] if sys.argv else "")
+        if exe:
+            cand = os.path.dirname(os.path.dirname(os.path.abspath(exe)))
+            if os.path.isfile(os.path.join(cand, "pyvenv.cfg")):
+                venv_dir = cand
+    if not venv_dir or not os.path.isdir(venv_dir):
+        return
+    ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    for sp in (
+        os.path.join(venv_dir, "lib", ver, "site-packages"),
+        os.path.join(venv_dir, "Lib", "site-packages"),
+    ):
+        if os.path.isdir(sp):
+            if sp not in sys.path:
+                sys.path.insert(0, sp)
+            site.addsitedir(sp)
+            sys.prefix = venv_dir
+            sys.exec_prefix = venv_dir
+            break
+
+
+def _configure_venv_symlinks():
+    try:
+        import venv
+        _orig_init = venv.EnvBuilder.__init__
+
+        def _patched_init(self, *args, **kwargs):
+            _orig_init(self, *args, **kwargs)
+            self.symlinks = True
+
+        venv.EnvBuilder.__init__ = _patched_init
+    except Exception:
+        pass
+
+
+def _install_native_dynload_finder():
+    native_dir = os.environ.get("VSCODIUM_NATIVE_LIB_DIR", "")
+    if not native_dir or not os.path.isdir(native_dir):
+        return
+
+    class _AndroidLibPyFinder:
+        @classmethod
+        def find_spec(cls, fullname, path=None, target=None):
+            if path is not None or "." in fullname:
+                return None
+            so_path = os.path.join(native_dir, f"libpy_{fullname}.so")
+            if not os.path.isfile(so_path):
+                return None
+            loader = importlib.machinery.ExtensionFileLoader(fullname, so_path)
+            return importlib.util.spec_from_file_location(fullname, so_path, loader=loader)
+
+    if not any(getattr(f, "__name__", "") == "_AndroidLibPyFinder" for f in sys.meta_path):
+        sys.meta_path.append(_AndroidLibPyFinder)
+
+
+_configure_tls()
+_configure_venv()
+_configure_venv_symlinks()
+_install_native_dynload_finder()
+"""
+
+site_out = os.path.join(support_staging, "lib/python3.14/sitecustomize.py")
+os.makedirs(os.path.dirname(site_out), exist_ok=True)
+with open(site_out, "w", encoding="utf-8", newline="\n") as out:
+    out.write(sitecustomize_py)
+
+# Write python-dynload-manifest.json for ServerInstaller symlink farm
+dynload_manifest_path = os.path.join(tools_assets_dir, "python-dynload-manifest.json")
+with open(dynload_manifest_path, "w", encoding="utf-8") as f:
+    json.dump(dict(sorted(python_dynload_map.items())), f, indent=2)
+    f.write("\n")
+print(f"Generated {dynload_manifest_path} ({len(python_dynload_map)} C-extension modules).")
 
 # Write seed shell profile and env scripts (verified by bash -n)
 vsc_env_sh = """# Managed by app runtime — do not hardcode external package prefixes.
@@ -276,6 +474,65 @@ export TERM="${TERM:-xterm-256color}"
 export COLORTERM="${COLORTERM:-truecolor}"
 export PAGER="${PAGER:-less}"
 export LESS="${LESS:--R}"
+export RES_OPTIONS="${RES_OPTIONS:-timeout:3 attempts:2 rotate}"
+export UV_NATIVE_TLS="${UV_NATIVE_TLS:-true}"
+if [ -n "${VSCODIUM_TOOLS_DIR:-}" ]; then
+  export PYTHONHOME="${PYTHONHOME:-${VSCODIUM_TOOLS_DIR}}"
+  if [ -f "${VSCODIUM_TOOLS_DIR}/etc/tls/cert.pem" ]; then
+    export SSL_CERT_FILE="${SSL_CERT_FILE:-${VSCODIUM_TOOLS_DIR}/etc/tls/cert.pem}"
+    export CURL_CA_BUNDLE="${CURL_CA_BUNDLE:-${VSCODIUM_TOOLS_DIR}/etc/tls/cert.pem}"
+    export GIT_SSL_CAINFO="${GIT_SSL_CAINFO:-${VSCODIUM_TOOLS_DIR}/etc/tls/cert.pem}"
+    export REQUESTS_CA_BUNDLE="${REQUESTS_CA_BUNDLE:-${VSCODIUM_TOOLS_DIR}/etc/tls/cert.pem}"
+    export PIP_CERT="${PIP_CERT:-${VSCODIUM_TOOLS_DIR}/etc/tls/cert.pem}"
+  fi
+fi
+if [ -n "${HOME:-}" ]; then
+  case ":${PATH:-}:" in
+    *":${HOME}/.local/bin:"*) ;;
+    *) PATH="${HOME}/.local/bin:${PATH:-/system/bin}" ; export PATH ;;
+  esac
+fi
+
+_vsc_exec() {
+  _vsc_target="$1"
+  shift || return 127
+  if [ ! -e "$_vsc_target" ]; then
+    return 127
+  fi
+  if [ -x "$_vsc_target" ]; then
+    "$_vsc_target" "$@"
+    _vsc_rc=$?
+    if [ "$_vsc_rc" -ne 126 ]; then
+      return "$_vsc_rc"
+    fi
+  fi
+  _vsc_base=$(basename "$_vsc_target")
+  if [ -n "${VSCODIUM_TOOLS_BIN:-}" ] && [ -x "${VSCODIUM_TOOLS_BIN}/${_vsc_base}" ]; then
+    "${VSCODIUM_TOOLS_BIN}/${_vsc_base}" "$@"
+    return $?
+  fi
+  if [ -n "${VSCODIUM_GLIBC_LD:-}" ] && [ -x "${VSCODIUM_GLIBC_LD}" ] && [ -n "${VSCODIUM_GLIBC_LIB_DIR:-}" ]; then
+    "${VSCODIUM_GLIBC_LD}" --inhibit-cache --library-path "${VSCODIUM_GLIBC_LIB_DIR}" "$_vsc_target" "$@"
+    _vsc_rc=$?
+    if [ "$_vsc_rc" -ne 126 ] && [ "$_vsc_rc" -ne 127 ]; then
+      return "$_vsc_rc"
+    fi
+  fi
+  if [ -x "/system/bin/linker64" ]; then
+    "/system/bin/linker64" "$_vsc_target" "$@"
+    return $?
+  fi
+  return 126
+}
+
+if [ -n "${VSCODIUM_NATIVE_LIB_DIR:-}" ] && [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so" ]; then
+  if [ -n "${VSCODIUM_DNS_SERVERS:-}" ]; then
+    curl() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so" --dns-servers "${VSCODIUM_DNS_SERVERS}" --connect-timeout 15 "$@"; }
+  elif [ -n "${VSCODIUM_FALLBACK_FUNCS:-}" ]; then
+    curl() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so" --connect-timeout 15 "$@"; }
+  fi
+fi
+
 if [ -n "${VSCODIUM_FALLBACK_FUNCS:-}" ] && [ -n "${VSCODIUM_NATIVE_LIB_DIR:-}" ]; then
   _vsc_bb="${VSCODIUM_NATIVE_LIB_DIR}/libt_busybox.so"
   if [ -x "$_vsc_bb" ]; then
@@ -288,18 +545,43 @@ if [ -n "${VSCODIUM_FALLBACK_FUNCS:-}" ] && [ -n "${VSCODIUM_NATIVE_LIB_DIR:-}" 
     done
   fi
   [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_git.so" ] && git() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_git.so" "$@"; }
-  if [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so" ]; then
-    if [ -n "${VSCODIUM_DNS_SERVERS:-}" ]; then
-      curl() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so" --dns-servers "${VSCODIUM_DNS_SERVERS}" --connect-timeout 15 "$@"; }
-    else
-      curl() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_curl.so" --connect-timeout 15 "$@"; }
-    fi
-  fi
   [ -x "${VSCODIUM_NATIVE_LIB_DIR}/librg.so" ] && rg() { "${VSCODIUM_NATIVE_LIB_DIR}/librg.so" "$@"; }
   [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_ssh.so" ] && ssh() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_ssh.so" "$@"; }
   [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_scp.so" ] && scp() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_scp.so" "$@"; }
   [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_sftp.so" ] && sftp() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_sftp.so" "$@"; }
   [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_sshkeygen.so" ] && ssh-keygen() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_sshkeygen.so" "$@"; }
+  if [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_python3.so" ]; then
+    python() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_python3.so" "$@"; }
+    python3() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_python3.so" "$@"; }
+    python3.14() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_python3.so" "$@"; }
+    pip() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_python3.so" -m pip "$@"; }
+    pip3() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_python3.so" -m pip "$@"; }
+  fi
+  [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_uv.so" ] && uv() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_uv.so" "$@"; }
+  [ -x "${VSCODIUM_NATIVE_LIB_DIR}/libt_uvx.so" ] && uvx() { "${VSCODIUM_NATIVE_LIB_DIR}/libt_uvx.so" "$@"; }
+fi
+
+if [ -n "${BASH_VERSION:-}" ]; then
+  command_not_found_handle() {
+    _cnf_cmd="$1"
+    shift || true
+    case "$_cnf_cmd" in
+      */*)
+        if [ -f "$_cnf_cmd" ]; then
+          _vsc_exec "$_cnf_cmd" "$@"
+          return $?
+        fi
+        ;;
+      *)
+        if [ -n "${HOME:-}" ] && [ -f "${HOME}/.local/bin/${_cnf_cmd}" ]; then
+          _vsc_exec "${HOME}/.local/bin/${_cnf_cmd}" "$@"
+          return $?
+        fi
+        ;;
+    esac
+    printf 'bash: %s: command not found\n' "$_cnf_cmd" >&2
+    return 127
+  }
 fi
 """
 

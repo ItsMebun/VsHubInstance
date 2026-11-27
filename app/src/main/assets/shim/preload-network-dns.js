@@ -3,7 +3,8 @@
 // Preloaded via preload-platform-shim.js inside VSCodium's local Node.js server process.
 //
 // Design invariants:
-// - Uses strictly the Android system DNS resolver (libc getaddrinfo / netd via Node's orig dns.lookup).
+// - Uses strictly the Android system DNS resolver (libc getaddrinfo / netd via Node's orig dns.lookup,
+//   plus Android ConnectivityManager-discovered DNS servers via VSCODIUM_DNS_SERVERS / runtime resolv.conf).
 // - Never hardcodes IPs, never uses third-party DoH resolvers, mirrors, or proxies.
 // - Never disables or relaxes TLS certificate verification.
 // - Orders dual-stack results IPv4-first (respecting explicit family: 6) and sets fast Happy Eyeballs
@@ -12,6 +13,8 @@
 'use strict';
 
 (function installNetworkRouting() {
+  const fs = require('fs');
+  const path = require('path');
   const dns = require('dns');
   const net = require('net');
   const http = require('http');
@@ -28,6 +31,87 @@
   const KEEP_ALIVE_MSECS = 15_000;
 
   const debugTiming = () => process.env.VSCODIUM_DEBUG_TIMING === '1';
+
+  function isValidSystemDnsIp(rawIp) {
+    if (typeof rawIp !== 'string') return false;
+    const ip = rawIp.trim();
+    if (!ip || net.isIP(ip) === 0) return false;
+    const lower = ip.toLowerCase();
+    if (lower === '0.0.0.0' || lower === '::' || lower === '127.0.0.1' || lower === '::1') return false;
+    if (lower.startsWith('fe80:')) return false;
+    return true;
+  }
+
+  function resolveRuntimeResolvConfPath() {
+    const toolsDir = process.env.VSCODIUM_TOOLS_DIR;
+    if (toolsDir) {
+      return path.resolve(toolsDir, '..', 'e', 'resolv.conf');
+    }
+    const homeDir = process.env.HOME;
+    if (homeDir) {
+      const cand = path.resolve(homeDir, '..', '..', 'e', 'resolv.conf');
+      if (fs.existsSync(cand)) return cand;
+    }
+    return null;
+  }
+
+  function readConfiguredDnsServers() {
+    const servers = [];
+    const seen = new Set();
+    const pushIp = (candidate) => {
+      if (!isValidSystemDnsIp(candidate)) return;
+      const clean = candidate.trim();
+      if (!seen.has(clean)) {
+        seen.add(clean);
+        servers.push(clean);
+      }
+    };
+
+    const resolvPath = resolveRuntimeResolvConfPath();
+    if (resolvPath && fs.existsSync(resolvPath)) {
+      try {
+        const lines = fs.readFileSync(resolvPath, 'utf8').split(/\r?\n/);
+        for (const line of lines) {
+          const m = /^\s*nameserver\s+([^\s#]+)/i.exec(line);
+          if (m) pushIp(m[1]);
+        }
+      } catch (_) {}
+    }
+
+    const envDns = process.env.VSCODIUM_DNS_SERVERS || '';
+    if (envDns) {
+      for (const part of envDns.split(',')) {
+        pushIp(part);
+      }
+    }
+
+    servers.sort((a, b) => {
+      const fa = net.isIP(a);
+      const fb = net.isIP(b);
+      if (fa === fb) return 0;
+      return fa === 4 ? -1 : 1;
+    });
+    return servers;
+  }
+
+  function applyConfiguredDnsServers() {
+    const servers = readConfiguredDnsServers();
+    if (servers.length === 0 || typeof dns.setServers !== 'function') {
+      return servers;
+    }
+    try {
+      const current = typeof dns.getServers === 'function' ? dns.getServers() : [];
+      if (current.join(',') !== servers.join(',')) {
+        dns.setServers(servers);
+        if (debugTiming()) {
+          console.error(`[Timing][DNS] setServers=[${servers.join(',')}]`);
+        }
+      }
+    } catch (_) {}
+    return servers;
+  }
+
+  applyConfiguredDnsServers();
 
   // 1. Prefer IPv4 ordering & fast Happy Eyeballs attempt fallback
   try {
@@ -65,7 +149,7 @@
   // 3. Bounded-TTL, bounded-size in-memory DNS lookup cache + in-flight deduplication
   const cache = new Map();
   const inFlight = new Map();
-  const stats = { hits: 0, misses: 0, deduped: 0, errors: 0 };
+  const stats = { hits: 0, misses: 0, deduped: 0, errors: 0, caresFallbacks: 0 };
 
   function isLoopbackOrIp(hostname) {
     if (!hostname || typeof hostname !== 'string') return true;
@@ -129,6 +213,57 @@
     });
   }
 
+  function resolveViaSystemCaresServers(hostname, requestedFamily, cb) {
+    const servers = applyConfiguredDnsServers();
+    const validActive = (typeof dns.getServers === 'function' ? dns.getServers() : servers).filter(isValidSystemDnsIp);
+    if (validActive.length === 0) {
+      cb(null, []);
+      return;
+    }
+
+    const tryV4 = requestedFamily === 0 || requestedFamily === 4;
+    const tryV6 = requestedFamily === 0 || requestedFamily === 6;
+    const records = [];
+    let pending = (tryV4 ? 1 : 0) + (tryV6 ? 1 : 0);
+    if (pending === 0) {
+      cb(null, []);
+      return;
+    }
+
+    const done = () => {
+      pending--;
+      if (pending === 0) {
+        cb(null, sortAddresses(records, requestedFamily));
+      }
+    };
+
+    if (tryV4 && typeof dns.resolve4 === 'function') {
+      dns.resolve4(hostname, (err4, addrs4) => {
+        if (!err4 && Array.isArray(addrs4)) {
+          for (const a of addrs4) {
+            if (net.isIP(a) === 4) records.push({ address: a, family: 4 });
+          }
+        }
+        done();
+      });
+    } else if (tryV4) {
+      done();
+    }
+
+    if (tryV6 && typeof dns.resolve6 === 'function') {
+      dns.resolve6(hostname, (err6, addrs6) => {
+        if (!err6 && Array.isArray(addrs6)) {
+          for (const a of addrs6) {
+            if (net.isIP(a) === 6) records.push({ address: a, family: 6 });
+          }
+        }
+        done();
+      });
+    } else if (tryV6) {
+      done();
+    }
+  }
+
   function createCachedLookup(origLookup) {
     return function cachedDnsLookup(hostname, optionsOrCb, maybeCb) {
       const { options, callback } = normalizeOptions(optionsOrCb, maybeCb);
@@ -180,29 +315,12 @@
         lookupOpts.order = 'ipv4first';
       }
 
-      origLookup(hostname, lookupOpts, (err, results) => {
+      const finishSuccess = (ordered, elapsedMs) => {
         inFlight.delete(cacheKey);
-        const elapsedMs = Date.now() - t0;
-
-        if (err || !Array.isArray(results) || results.length === 0) {
-          stats.errors++;
-          if (debugTiming()) {
-            console.error(`[Timing][DNS] error host=${normalizedHost} ms=${elapsedMs} err=${err ? err.code || err.message : 'empty'}`);
-          }
-          const failureErr = err || new Error(`DNS lookup returned empty records for ${normalizedHost}`);
-          for (const w of waiters) {
-            w.callback(failureErr);
-          }
-          return;
-        }
-
-        const ordered = sortAddresses(results, requestedFamily);
         setCacheEntry(cacheKey, ordered, Date.now());
-
         if (debugTiming()) {
           console.error(`[Timing][DNS] miss host=${normalizedHost} family=${requestedFamily} resolved=${ordered[0].address} count=${ordered.length} ms=${elapsedMs}`);
         }
-
         for (const w of waiters) {
           if (w.wantsAll) {
             w.callback(null, ordered.map((r) => ({ address: r.address, family: r.family })));
@@ -210,18 +328,71 @@
             w.callback(null, ordered[0].address, ordered[0].family);
           }
         }
+      };
+
+      const finishFailure = (err, elapsedMs) => {
+        inFlight.delete(cacheKey);
+        stats.errors++;
+        if (debugTiming()) {
+          console.error(`[Timing][DNS] error host=${normalizedHost} ms=${elapsedMs} err=${err ? err.code || err.message : 'empty'}`);
+        }
+        const failureErr = err || new Error(`DNS lookup returned empty records for ${normalizedHost}`);
+        for (const w of waiters) {
+          w.callback(failureErr);
+        }
+      };
+
+      origLookup(hostname, lookupOpts, (err, results) => {
+        const elapsedMs = Date.now() - t0;
+
+        if (!err && Array.isArray(results) && results.length > 0) {
+          finishSuccess(sortAddresses(results, requestedFamily), elapsedMs);
+          return;
+        }
+
+        resolveViaSystemCaresServers(normalizedHost, requestedFamily, (_fbErr, fbResults) => {
+          if (Array.isArray(fbResults) && fbResults.length > 0) {
+            stats.caresFallbacks++;
+            if (debugTiming()) {
+              console.error(`[Timing][DNS] cares-fallback host=${normalizedHost} resolved=${fbResults[0].address}`);
+            }
+            finishSuccess(fbResults, Date.now() - t0);
+            return;
+          }
+          finishFailure(err, Date.now() - t0);
+        });
       });
     };
   }
 
   const origLookup = dns.lookup.bind(dns);
-  dns.lookup = createCachedLookup(origLookup);
+  const patchedLookup = createCachedLookup(origLookup);
+  dns.lookup = patchedLookup;
+
+  if (dns.promises && typeof dns.promises.lookup === 'function') {
+    dns.promises.lookup = function cachedPromisesLookup(hostname, options) {
+      const wantsAll = Boolean(options && typeof options === 'object' && options.all);
+      return new Promise((resolve, reject) => {
+        patchedLookup(hostname, options, (err, addressOrList, family) => {
+          if (err) {
+            reject(err);
+          } else if (wantsAll) {
+            resolve(addressOrList);
+          } else {
+            resolve({ address: addressOrList, family });
+          }
+        });
+      });
+    };
+  }
 
   const api = {
     clearDnsCache: () => {
       cache.clear();
       inFlight.clear();
     },
+    refreshDnsServers: applyConfiguredDnsServers,
+    readConfiguredDnsServers,
     getDnsCacheStats: () => Object.assign({ size: cache.size }, stats),
     createCachedLookup,
     isLoopbackOrIp,

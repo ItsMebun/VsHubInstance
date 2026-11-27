@@ -99,16 +99,115 @@ class ServerProcess(
             return try {
                 val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
                     ?: return null
-                val active = cm.activeNetwork ?: return null
-                val props = cm.getLinkProperties(active) ?: return null
-                val addrs = props.dnsServers.mapNotNull { addr ->
-                    val host = addr.hostAddress?.substringBefore('%')?.trim()
-                    if (!host.isNullOrEmpty()) host else null
-                }.distinct()
-                addrs.takeIf { it.isNotEmpty() }?.joinToString(",")
+                val candidates = buildList {
+                    cm.activeNetwork?.let { add(it) }
+                    @Suppress("DEPRECATION")
+                    cm.allNetworks.forEach { net ->
+                        if (net != cm.activeNetwork) add(net)
+                    }
+                }
+                val ipv4 = linkedSetOf<String>()
+                val ipv6 = linkedSetOf<String>()
+                for (net in candidates) {
+                    val props = try { cm.getLinkProperties(net) } catch (_: Exception) { null } ?: continue
+                    for (addr in props.dnsServers) {
+                        if (addr.isAnyLocalAddress || addr.isMulticastAddress || addr.isLinkLocalAddress) continue
+                        val host = addr.hostAddress?.substringBefore('%')?.trim() ?: continue
+                        if (host.isEmpty()) continue
+                        if (addr is java.net.Inet4Address) {
+                            ipv4.add(host)
+                        } else if (!host.startsWith("fe80:", ignoreCase = true)) {
+                            ipv6.add(host)
+                        }
+                    }
+                    if (ipv4.isNotEmpty() || ipv6.isNotEmpty()) break
+                }
+                val ordered = ipv4.toList() + ipv6.toList()
+                ordered.takeIf { it.isNotEmpty() }?.joinToString(",")
             } catch (_: Exception) {
                 null
             }
+        }
+
+        internal fun writeRuntimeDnsConfig(filesDir: File, dnsServers: String?): File {
+            val eDir = File(filesDir, "e").apply { mkdirs() }
+            val parsedServers = dnsServers
+                ?.split(',')
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() && !it.contains('\n') && !it.contains('\r') }
+                .orEmpty()
+
+            val resolvContent = buildString {
+                appendLine("# Managed by VSCodium runtime")
+                if (parsedServers.isNotEmpty()) {
+                    for (srv in parsedServers) {
+                        appendLine("nameserver $srv")
+                    }
+                }
+                appendLine("options timeout:3 attempts:2 rotate ndots:0")
+            }
+            writeFileAtomicallyIfChanged(File(eDir, "resolv.conf"), resolvContent)
+            writeFileAtomicallyIfChanged(
+                File(eDir, "nsswitch.conf"),
+                "hosts: files dns\nnetworks: files\nservices: files\nprotocols: files\n"
+            )
+            writeFileAtomicallyIfChanged(
+                File(eDir, "host.conf"),
+                "multi on\norder hosts,bind\n"
+            )
+            writeFileAtomicallyIfChanged(
+                File(eDir, "gai.conf"),
+                "precedence ::ffff:0:0/96 100\n"
+            )
+            writeFileAtomicallyIfChanged(
+                File(eDir, "hosts"),
+                "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n"
+            )
+            writeFileAtomicallyIfChanged(
+                File(eDir, "protocols"),
+                "ip 0 IP\nicmp 1 ICMP\ntcp 6 TCP\nudp 17 UDP\nipv6 41 IPv6\n"
+            )
+            writeFileAtomicallyIfChanged(
+                File(eDir, "services"),
+                "domain 53/tcp\ndomain 53/udp\nhttp 80/tcp\nhttps 443/tcp\nssh 22/tcp\n"
+            )
+
+            // Also keep filesDir/etc linked to filesDir/e so generic /etc lookups find the same files
+            try {
+                val etcLink = File(filesDir, "etc")
+                if (!etcLink.exists() || java.nio.file.Files.isSymbolicLink(etcLink.toPath())) {
+                    java.nio.file.Files.deleteIfExists(etcLink.toPath())
+                    try {
+                        android.system.Os.symlink(eDir.absolutePath, etcLink.absolutePath)
+                    } catch (_: Throwable) {}
+                    if (!java.nio.file.Files.isSymbolicLink(etcLink.toPath()) && !etcLink.exists()) {
+                        java.nio.file.Files.createSymbolicLink(etcLink.toPath(), eDir.toPath())
+                    }
+                }
+            } catch (_: Throwable) {}
+
+            return eDir
+        }
+
+        private fun writeFileAtomicallyIfChanged(target: File, content: String) {
+            try {
+                if (target.exists() && target.isFile && target.readText(Charsets.UTF_8) == content) {
+                    return
+                }
+                val tmp = File(target.parentFile, "${target.name}.tmp")
+                tmp.writeText(content, Charsets.UTF_8)
+                tmp.setReadable(true, false)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(content, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            } catch (_: Exception) {}
+        }
+
+        internal fun refreshRuntimeDnsConfig(context: Context): String? {
+            val dnsServers = resolveSystemDnsServers(context)
+            writeRuntimeDnsConfig(context.filesDir, dnsServers)
+            return dnsServers
         }
 
         internal fun writeManagedCurlConfig(
@@ -174,10 +273,12 @@ class ServerProcess(
             }
             val effectiveCaCert = listOf(dirs.toolsCaCertFile, dirs.caCertFile)
                 .firstOrNull { it.exists() && it.length() > 0L }
-            val dnsServers = resolveSystemDnsServers(context)
+            val dnsServers = refreshRuntimeDnsConfig(context)
             writeManagedCurlConfig(dirs.homeDir, effectiveCaCert, dnsServers)
 
+            val localBinDir = File(dirs.homeDir, ".local/bin").apply { mkdirs() }
             val pathEntries = buildList {
+                add(localBinDir.absolutePath)
                 if (dirs.symlinksExecutable && dirs.toolsBinDir.exists()) {
                     add(dirs.toolsBinDir.absolutePath)
                 }
@@ -205,18 +306,42 @@ class ServerProcess(
             env["GIT_TEMPLATE_DIR"] = dirs.gitTemplateDir.absolutePath
             env["GIT_CONFIG_NOSYSTEM"] = "1"
             env["OPENSSL_CONF"] = "/dev/null"
+            env["RES_OPTIONS"] = "timeout:3 attempts:2 rotate"
+            env["UV_NATIVE_TLS"] = "true"
+            env["UV_CACHE_DIR"] = File(dirs.homeDir, ".cache/uv").apply { mkdirs() }.absolutePath
+            env["PIP_CACHE_DIR"] = File(dirs.homeDir, ".cache/pip").apply { mkdirs() }.absolutePath
             if (effectiveCaCert != null) {
                 env["SSL_CERT_FILE"] = effectiveCaCert.absolutePath
                 env["CURL_CA_BUNDLE"] = effectiveCaCert.absolutePath
                 env["GIT_SSL_CAINFO"] = effectiveCaCert.absolutePath
                 env["NODE_EXTRA_CA_CERTS"] = effectiveCaCert.absolutePath
+                env["REQUESTS_CA_BUNDLE"] = effectiveCaCert.absolutePath
+                env["PIP_CERT"] = effectiveCaCert.absolutePath
             }
             if (!dnsServers.isNullOrBlank()) {
                 env["VSCODIUM_DNS_SERVERS"] = dnsServers
+            } else {
+                env.remove("VSCODIUM_DNS_SERVERS")
             }
             env["VSCODIUM_NATIVE_LIB_DIR"] = nativeLibDir
             env["VSCODIUM_TOOLS_DIR"] = dirs.toolsDir.absolutePath
             env["VSCODIUM_TOOLS_BIN"] = dirs.toolsBinDir.absolutePath
+
+            val pythonLibDir = File(dirs.toolsDir, "lib/python3.14")
+            val pythonBinary = File(nativeLibDir, "libt_python3.so")
+            if (pythonLibDir.exists() || pythonBinary.exists()) {
+                env["PYTHONHOME"] = dirs.toolsDir.absolutePath
+                env["VSCODIUM_PYTHONHOME"] = dirs.toolsDir.absolutePath
+                val preferredPython = if (dirs.symlinksExecutable) {
+                    File(dirs.toolsBinDir, "python3").takeIf { it.exists() } ?: pythonBinary
+                } else {
+                    pythonBinary
+                }
+                if (preferredPython.exists()) {
+                    env["UV_PYTHON"] = preferredPython.absolutePath
+                }
+            }
+
             if (dirs.glibcLibDir.exists()) {
                 env["VSCODIUM_GLIBC_LIB_DIR"] = dirs.glibcLibDir.absolutePath
             }
@@ -228,12 +353,10 @@ class ServerProcess(
             val vscEnvFile = File(dirs.homeDir, ".vscodium-env.sh")
             if (vscEnvFile.exists()) {
                 env["BASH_ENV"] = vscEnvFile.absolutePath
+                env["ENV"] = vscEnvFile.absolutePath
             }
             if (!dirs.symlinksExecutable) {
                 env["VSCODIUM_FALLBACK_FUNCS"] = "1"
-                if (vscEnvFile.exists()) {
-                    env["ENV"] = vscEnvFile.absolutePath
-                }
             } else {
                 env.remove("VSCODIUM_FALLBACK_FUNCS")
             }

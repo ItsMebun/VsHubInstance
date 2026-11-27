@@ -360,6 +360,151 @@
       }
     },
     {
+      "tier": "T4",
+      "package": "uv",
+      "version": "0.13.10",
+      "filename": "uv_0.13.10_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/u/uv/uv_0.13.10_aarch64.deb",
+      "sha256": "391cfdf9b1c5d1c7510769c63a9973286000a2fc0e55e9d5fe11b59daff1ce3c",
+      "size_bytes": 10694676,
+      "license": "Apache-2.0 OR MIT",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/bin/uv": "libt_uv.so",
+        "./data/data/com.termux/files/usr/bin/uvx": "libt_uvx.so"
+      }
+    },
+    {
+      "tier": "T4",
+      "package": "python",
+      "version": "3.14.10",
+      "filename": "python_3.14.10_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/p/python/python_3.14.10_aarch64.deb",
+      "sha256": "1a5a300c8d844f2c18a3bb61cafbffb2e93fba9a7106ebe967f06c9628d1e434",
+      "size_bytes": 4893180,
+      "license": "Python-2.0",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/bin/python3.14": "libt_python3.so",
+        "./data/data/com.termux/files/usr/lib/libpython3.14.so": "libpython3.14.so",
+        "./data/data/com.termux/files/usr/lib/libpython3.so": "libpython3.so"
+      }
+    },
+    {
+      "tier": "T4",
+      "package": "python-pip",
+      "version": "26.3-1",
+      "filename": "python-pip_26.3-1_all.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/p/python-pip/python-pip_26.3-1_all.deb",
+      "sha256": "c4ab1dd91a08ea7c9180be530bda56c57cfdf1ac17f6576c948224a5dc8806dc",
+      "size_bytes": 1122184,
+      "license": "MIT",
+      "elf_mappings": {}
+    },
+    {
+      "tier": "T4",
+      "package": "libandroid-posix-semaphore",
+      "version": "0.1-4",
+      "filename": "libandroid-posix-semaphore_0.1-4_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/liba/libandroid-posix-semaphore/libandroid-posix-semaphore_0.1-4_aarch64.deb",
+      "sha256": "0efa8677a0166315ba4e685863712eba0ca0a1732827492f38226e2723730c7a",
+      "size_bytes": 4076,
+      "license": "BSD-2-Clause",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libandroid-posix-semaphore.so": "libt_posix_sem.so"
+      }
+    },
+    {
+      "tier": "T4",
+      "package": "libbz2",
+      "version": "1.0.8-8",
+      "filename": "libbz2_1.0.8-8_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libb/libbz2/libbz2_1.0.8-8_aarch64.deb",
+      "sha256": "4335d7f060650b0aabef545d1334c2f9f280223d5962e13c24a00ec934b794ba",
+      "size_bytes": 26116,
+      "license": "bzip2-1.0.6",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libbz2.so.1.0.8": "libt_bz2.so"
+      }
+    },
+    {
+      "tier": "T4",
+      "package": "libexpat",
+      "version": "2.11.0",
+      "filename": "libexpat_2.11.0_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libe/libexpat/libexpat_2.11.0_aarch64.deb",
+      "sha256": "ac744cb7cd047997da4410ca11d356ca9c952aa474b14a0032414d5677e0fbf1",
+      "size_bytes": 106144,
+      "license": "MIT",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libexpat.so.1.14.0": "libt_expat.so"
+      }
+    },
+    {
+      "tier": "T4",
+      "package": "libffi",
+      "version": "3.8.2",
+      "filename": "libffi_3.8.2_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libf/libffi/libffi_3.8.2_aarch64.deb",
+      "sha256": "24e32ef321a2c8969cece066422d94928b1062f8fb4ed44b2e3d55bd85903863",
+      "size_bytes": 36100,
+      "license": "MIT",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libffi.so": "libffi.so"
+      }
+    },
+    {
+      "tier": "T4",
+      "package": "liblzma",
+      "version": "5.8.4",
+      "filename": "liblzma_5.8.4_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libl/liblzma/liblzma_5.8.4_aarch64.deb",
+      "sha256": "44e95e6e60dddb3705e60a344a4f009a1085a210797342b721eaff41b44033c0",
+      "size_bytes": 194796,
+      "license": "0BSD AND LGPL-2.1-or-later",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/liblzma.so.5.8.4": "libt_lzma.so"
+      }
+    },
+    {
+      "tier": "T4",
+      "package": "gdbm",
+      "version": "1.26-1",
+      "filename": "gdbm_1.26-1_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/g/gdbm/gdbm_1.26-1_aarch64.deb",
+      "sha256": "c378de833aae3cf41f3028491ea11836479d9833ab653edc27d0c0e0e691d5c5",
+      "size_bytes": 150284,
+      "license": "GPL-3.0-or-later",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libgdbm.so": "libgdbm.so",
+        "./data/data/com.termux/files/usr/lib/libgdbm_compat.so": "libgdbm_compat.so"
+      }
+    },
+    {
+      "tier": "T4",
+      "package": "ncurses-ui-libs",
+      "version": "6.6.20260307+really6.5.20250830",
+      "filename": "ncurses-ui-libs_6.6.20260307+really6.5.20250830_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/n/ncurses-ui-libs/ncurses-ui-libs_6.6.20260307+really6.5.20250830_aarch64.deb",
+      "sha256": "7393f369009be189b3d4ec1f9b16ebd57621d6a1b22949ae07685573950d1f37",
+      "size_bytes": 32940,
+      "license": "MIT",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libpanelw.so.6.5": "libt_panelw.so"
+      }
+    },
+    {
+      "tier": "T4",
+      "package": "zstd",
+      "version": "1.6.0",
+      "filename": "zstd_1.6.0_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/z/zstd/zstd_1.6.0_aarch64.deb",
+      "sha256": "c487af7d68664585cc5187330acc7a7a054614cb742fcbb1d8a62e214bb3368a",
+      "size_bytes": 321312,
+      "license": "BSD-3-Clause OR GPL-2.0-only",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libzstd.so.1.6.0": "libt_zstd.so"
+      }
+    },
+    {
       "tier": "glibc",
       "package": "glibc",
       "version": "2.44",
