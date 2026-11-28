@@ -95,17 +95,20 @@ body,
   width: auto !important;
 }
 
-/* View headers stay single-row; panel composite title stays compact on 1 row on mobile */
+/* Sidebar composite title wraps actions cleanly on narrow drawers; panel composite title stays compact on 1 row */
 .monaco-workbench .part.sidebar > .composite.title {
-  height: 36px !important;
+  height: auto !important;
   min-height: 36px !important;
-  flex-wrap: nowrap !important;
+  max-height: none !important;
+  flex-wrap: wrap !important;
   align-items: center !important;
   gap: 4px !important;
+  padding-top: 2px !important;
+  padding-bottom: 2px !important;
   max-width: 100% !important;
   min-width: 0 !important;
   box-sizing: border-box !important;
-  overflow: hidden !important;
+  overflow: visible !important;
 }
 
 .monaco-workbench .part.panel > .composite.title {
@@ -230,11 +233,17 @@ body,
 }
 
 .monaco-workbench .part.sidebar > .composite.title .title-actions,
+.monaco-workbench .part.sidebar > .composite.title .monaco-action-bar,
 .monaco-workbench .part.sidebar > .composite.title .actions-container {
-  flex-wrap: nowrap !important;
+  flex-wrap: wrap !important;
   align-items: center !important;
+  justify-content: flex-start !important;
   max-width: 100% !important;
   min-width: 0 !important;
+  height: auto !important;
+  overflow: visible !important;
+  row-gap: 2px !important;
+  column-gap: 2px !important;
 }
 
 .monaco-workbench .part.panel > .composite.title .global-actions .actions-container,
@@ -341,19 +350,33 @@ body,
   flex-wrap: nowrap !important;
   align-items: center !important;
   overflow: hidden !important;
+  width: 100% !important;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title > .tabs-and-actions-container > .monaco-scrollable-element {
+  flex: 1 1 0% !important;
+  min-width: 0 !important;
+  width: auto !important;
+  height: 44px !important;
+  padding-bottom: 0 !important;
+  overflow: hidden !important;
 }
 
 .monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container {
-  flex: 1 1 0% !important;
+  width: 100% !important;
+  max-width: 100% !important;
   min-width: 0 !important;
   height: 44px !important;
+  display: flex !important;
   flex-wrap: nowrap !important;
   overflow-x: auto !important;
   overflow-y: hidden !important;
   -webkit-overflow-scrolling: touch !important;
+  touch-action: pan-x !important;
 }
 
-.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab {
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab:not(.sticky-compact),
+.monaco-workbench.modern-ui-tabs .part.editor > .content .editor-group-container > .title .tabs-container > .tab.sizing-fit:not(.sticky-compact) {
   flex: 0 0 auto !important;
   width: auto !important;
   height: 44px !important;
@@ -415,10 +438,17 @@ body,
   justify-content: center !important;
 }
 
+.monaco-workbench .part.editor > .content .editor-group-container > .title .editor-toolbars {
+  flex: 0 1 auto !important;
+  min-width: 0 !important;
+  max-width: 38vw !important;
+  overflow: hidden !important;
+}
+
 .monaco-workbench .part.editor > .content .editor-group-container > .title .editor-actions {
   flex: 0 1 auto !important;
   min-width: 0 !important;
-  max-width: 46vw !important;
+  max-width: 100% !important;
   overflow-x: auto !important;
   overflow-y: hidden !important;
   -webkit-overflow-scrolling: touch !important;
@@ -1449,11 +1479,13 @@ body,
     display: none !important;
   }
 
-  .part.sidebar[data-vsc-custom-sidebar="true"] > .composite.title {
-    height: 32px !important;
+  .part.sidebar[data-vsc-custom-sidebar="true"]:not([data-vsc-hide-title="true"]) > .composite.title {
+    height: auto !important;
     min-height: 32px !important;
-    padding-left: 6px !important;
-    padding-right: 12px !important;
+    max-height: none !important;
+    padding: 3px 12px 3px 6px !important;
+    flex-wrap: wrap !important;
+    overflow: visible !important;
     border-bottom: 1px solid var(--vscode-sideBar-border, var(--vscode-widget-border, rgba(128, 128, 128, 0.2))) !important;
   }
 
@@ -1470,9 +1502,19 @@ body,
   }
 
   .part.sidebar[data-vsc-custom-sidebar="true"] > .composite.title .title-actions {
-    flex: 1 1 auto !important;
+    flex: 1 1 100% !important;
+    width: 100% !important;
     justify-content: flex-start !important;
-    overflow-x: auto !important;
+    overflow: visible !important;
+    height: auto !important;
+  }
+
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .composite.title .actions-container {
+    flex-wrap: wrap !important;
+    justify-content: flex-start !important;
+    width: 100% !important;
+    row-gap: 4px !important;
+    column-gap: 4px !important;
   }
 
   [data-vsc-role="sidebar-custom-bar"] {
@@ -1554,12 +1596,14 @@ body,
 
   [data-vsc-role="sidebar-views"] {
     display: flex !important;
+    flex-wrap: wrap !important;
     align-items: center !important;
+    align-content: flex-start !important;
     gap: 4px !important;
-    overflow-x: auto !important;
-    overflow-y: hidden !important;
+    overflow: visible !important;
     min-width: 0 !important;
     width: 100% !important;
+    height: auto !important;
     padding-bottom: 2px !important;
   }
 

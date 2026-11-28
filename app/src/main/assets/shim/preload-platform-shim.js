@@ -1781,10 +1781,10 @@
                 if (mobileDefaults) {
                   cfg.configurationDefaults = Object.assign(
                     {},
-                    mobileDefaults,
                     (cfg.configurationDefaults && typeof cfg.configurationDefaults === 'object')
                       ? cfg.configurationDefaults
-                      : {}
+                      : {},
+                    mobileDefaults
                   );
                 }
                 return prefix + escapeHtmlAttr(JSON.stringify(cfg)) + suffix;
@@ -1815,6 +1815,8 @@
         const WEBVIEW_MOBILE_CSS = [
           '/* VSCodium mobile responsive extension webview styles (D2, D3, D10) */',
           'html, body { max-width: 100%; overflow-x: hidden; box-sizing: border-box; }',
+          'html, body, div, span, p, pre, code, textarea, input { -webkit-text-size-adjust: 100% !important; text-size-adjust: 100% !important; }',
+          'textarea, input { font-family: inherit; }',
           'pre, code, kbd, samp { max-width: 100%; }',
           'pre { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-height: 45vh; overflow-y: auto; }',
           '[role="alert"], .error, [class*="error" i], [data-vsc-error-box="true"] {',
@@ -1835,6 +1837,15 @@
           '  right: 8px !important; bottom: 8px !important;',
           '  width: 28px !important; height: 28px !important;',
           '  opacity: 0.72 !important;',
+          '}',
+          '[data-vsc-webview-wrap-bar="true"] {',
+          '  flex-wrap: wrap !important;',
+          '  height: auto !important;',
+          '  min-height: 0 !important;',
+          '  max-height: none !important;',
+          '  overflow: visible !important;',
+          '  row-gap: 4px !important;',
+          '  column-gap: 4px !important;',
           '}',
           '@media (max-width: 640px) {',
           '  body { padding-left: 12px !important; padding-right: 12px !important; }',
@@ -1888,14 +1899,146 @@ function __vscodiumAdaptMobileWebview(doc, win) {
       st.textContent = ${JSON.stringify(WEBVIEW_MOBILE_CSS)};
       if (doc.head) doc.head.appendChild(st);
     }
+    var isColorTransparent = function(c) {
+      if (!c) return false;
+      var s = String(c).replace(/\\s+/g, '').toLowerCase();
+      if (s === 'transparent') return true;
+      var m = s.match(/^rgba?\\(\\d+,\\d+,\\d+,([0-9.]+)\\)$/);
+      return !!(m && parseFloat(m[1]) <= 0.05);
+    };
+    var syncOneTextareaOverlay = function(ta) {
+      if (!win || typeof win.getComputedStyle !== 'function' || !ta || !ta.isConnected) return;
+      var csTa = win.getComputedStyle(ta);
+      if (!csTa || csTa.display === 'none' || csTa.visibility === 'hidden') return;
+      var taTransparent = isColorTransparent(csTa.color) || isColorTransparent(csTa.webkitTextFillColor);
+      if (!taTransparent) return;
+      var tRect = ta.getBoundingClientRect ? ta.getBoundingClientRect() : null;
+      if (!tRect || tRect.width < 20 || tRect.height < 12) return;
+
+      var searchRoots = [];
+      if (ta.parentElement) searchRoots.push(ta.parentElement);
+      if (ta.parentElement && ta.parentElement.parentElement) searchRoots.push(ta.parentElement.parentElement);
+
+      var bestLayer = null;
+      var bestLayerCs = null;
+      var bestLayerRect = null;
+      var bestScore = -1;
+      var taVal = String(ta.value || '');
+      var taFirstWord = taVal.trim().split(/\\s+/)[0] || '';
+
+      for (var rIdx = 0; rIdx < searchRoots.length; rIdx++) {
+        var root = searchRoots[rIdx];
+        if (!root || !root.children) continue;
+        for (var cIdx = 0; cIdx < root.children.length; cIdx++) {
+          var cand = root.children[cIdx];
+          if (!cand || cand === ta || (cand.contains && cand.contains(ta)) || (ta.contains && ta.contains(cand))) continue;
+          var cTag = cand.tagName ? cand.tagName.toUpperCase() : '';
+          if (cTag !== 'DIV' && cTag !== 'PRE' && cTag !== 'P' && cTag !== 'SPAN') continue;
+          var csCand = win.getComputedStyle(cand);
+          if (!csCand || csCand.display === 'none' || csCand.visibility === 'hidden') continue;
+          if (isColorTransparent(csCand.color)) continue;
+          var clsLower = String(cand.className || '').toLowerCase();
+          if (taVal.length > 0 && clsLower.indexOf('placeholder') !== -1) continue;
+          var bRect = cand.getBoundingClientRect ? cand.getBoundingClientRect() : null;
+          if (!bRect || bRect.width < 20 || bRect.height < 12) continue;
+          if (Math.abs(bRect.left - tRect.left) > 24 || Math.abs(bRect.top - tRect.top) > 24 || Math.abs(bRect.width - tRect.width) > 36) continue;
+
+          var score = 100 - Math.abs(bRect.left - tRect.left) - Math.abs(bRect.top - tRect.top);
+          if (cand.getAttribute && cand.getAttribute('aria-hidden') === 'true') score += 15;
+          if (csCand.pointerEvents === 'none') score += 15;
+          var cText = String(cand.textContent || '');
+          if (taFirstWord && cText.indexOf(taFirstWord) !== -1) score += 25;
+          if (score > bestScore) {
+            bestScore = score;
+            bestLayer = cand;
+            bestLayerCs = csCand;
+            bestLayerRect = bRect;
+          }
+        }
+      }
+      if (!bestLayer || !bestLayerCs || !bestLayerRect) return;
+
+      var typographyProps = [
+        'font-family', 'font-size', 'font-weight', 'font-style', 'font-variant',
+        'font-kerning', 'font-feature-settings', 'font-variant-ligatures',
+        'letter-spacing', 'word-spacing', 'line-height', 'text-indent',
+        'text-transform', 'tab-size', 'white-space', 'overflow-wrap', 'word-break',
+        'text-align', 'direction', 'box-sizing'
+      ];
+      for (var pIdx = 0; pIdx < typographyProps.length; pIdx++) {
+        var prop = typographyProps[pIdx];
+        var val = bestLayerCs.getPropertyValue ? bestLayerCs.getPropertyValue(prop) : '';
+        if (val) ta.style.setProperty(prop, val, 'important');
+      }
+      ta.style.setProperty('-webkit-text-size-adjust', '100%', 'important');
+      ta.style.setProperty('text-size-adjust', '100%', 'important');
+      bestLayer.style.setProperty('-webkit-text-size-adjust', '100%', 'important');
+      bestLayer.style.setProperty('text-size-adjust', '100%', 'important');
+
+      var pFloat = function(v) { var n = parseFloat(v); return isFinite(n) ? n : 0; };
+      var bPadL = pFloat(bestLayerCs.paddingLeft);
+      var bPadT = pFloat(bestLayerCs.paddingTop);
+      var bPadR = pFloat(bestLayerCs.paddingRight);
+      var bPadB = pFloat(bestLayerCs.paddingBottom);
+      var bBrdL = pFloat(bestLayerCs.borderLeftWidth);
+      var bBrdT = pFloat(bestLayerCs.borderTopWidth);
+      var bBrdR = pFloat(bestLayerCs.borderRightWidth);
+      var tBrdL = pFloat(csTa.borderLeftWidth);
+      var tBrdT = pFloat(csTa.borderTopWidth);
+      var tBrdR = pFloat(csTa.borderRightWidth);
+
+      var alignedPadL = Math.max(0, Math.round(((bestLayerRect.left + bBrdL + bPadL) - (tRect.left + tBrdL)) * 100) / 100);
+      var alignedPadT = Math.max(0, Math.round(((bestLayerRect.top + bBrdT + bPadT) - (tRect.top + tBrdT)) * 100) / 100);
+      var alignedPadR = Math.max(0, Math.round(((tRect.right - tBrdR) - (bestLayerRect.right - bBrdR - bPadR)) * 100) / 100);
+      ta.style.setProperty('padding-left', alignedPadL + 'px', 'important');
+      ta.style.setProperty('padding-top', alignedPadT + 'px', 'important');
+      ta.style.setProperty('padding-right', alignedPadR + 'px', 'important');
+      ta.style.setProperty('padding-bottom', Math.max(0, Math.round(bPadB * 100) / 100) + 'px', 'important');
+
+      try {
+        bestLayer.scrollTop = ta.scrollTop;
+        bestLayer.scrollLeft = ta.scrollLeft;
+      } catch (_) {}
+
+      if (!ta.__vscOverlayWired) {
+        ta.__vscOverlayWired = true;
+        ta.__vscBackdropEl = bestLayer;
+        var reSyncTa = function() {
+          try {
+            if (ta.__vscBackdropEl) {
+              ta.__vscBackdropEl.scrollTop = ta.scrollTop;
+              ta.__vscBackdropEl.scrollLeft = ta.scrollLeft;
+            }
+            syncOneTextareaOverlay(ta);
+          } catch (_) {}
+        };
+        ta.addEventListener('input', reSyncTa, { passive: true });
+        ta.addEventListener('scroll', reSyncTa, { passive: true });
+        ta.addEventListener('focus', reSyncTa, { passive: true });
+        ta.addEventListener('keyup', reSyncTa, { passive: true });
+        ta.addEventListener('click', reSyncTa, { passive: true });
+      } else {
+        ta.__vscBackdropEl = bestLayer;
+      }
+    };
+    var syncTransparentTextareaOverlays = function() {
+      try {
+        if (!win || typeof win.getComputedStyle !== 'function' || !doc.body) return;
+        var textareas = doc.querySelectorAll('textarea');
+        for (var i = 0; i < textareas.length; i++) {
+          syncOneTextareaOverlay(textareas[i]);
+        }
+      } catch (_) {}
+    };
     var runLayoutAdapt = function() {
       try {
         var vw = (win && win.innerWidth) || (doc.documentElement && doc.documentElement.clientWidth) || 0;
-        var prevNav = doc.querySelectorAll('[data-vsc-webview-split],[data-vsc-webview-nav],[data-vsc-webview-main]');
+        var prevNav = doc.querySelectorAll('[data-vsc-webview-split],[data-vsc-webview-nav],[data-vsc-webview-main],[data-vsc-webview-wrap-bar]');
         for (var k = 0; k < prevNav.length; k++) {
           prevNav[k].removeAttribute('data-vsc-webview-split');
           prevNav[k].removeAttribute('data-vsc-webview-nav');
           prevNav[k].removeAttribute('data-vsc-webview-main');
+          prevNav[k].removeAttribute('data-vsc-webview-wrap-bar');
         }
         if (vw > 0 && vw <= 640 && doc.body) {
           var candidates = doc.querySelectorAll('div, section, main');
@@ -1931,6 +2074,21 @@ function __vscodiumAdaptMobileWebview(doc, win) {
             bestSplit.nav.setAttribute('data-vsc-webview-nav', 'true');
             bestSplit.main.setAttribute('data-vsc-webview-main', 'true');
           }
+          var barCandidates = doc.querySelectorAll('div, header, nav, section, [role="toolbar"]');
+          for (var tbIdx = 0; tbIdx < barCandidates.length; tbIdx++) {
+            var barEl = barCandidates[tbIdx];
+            if (barEl.hasAttribute('data-vsc-webview-nav') || barEl.hasAttribute('data-vsc-webview-split')) continue;
+            var barCs = win ? win.getComputedStyle(barEl) : null;
+            if (!barCs || (barCs.display !== 'flex' && barCs.display !== 'inline-flex')) continue;
+            if (barCs.flexDirection && barCs.flexDirection.indexOf('row') !== 0) continue;
+            var barRect = barEl.getBoundingClientRect ? barEl.getBoundingClientRect() : null;
+            if (!barRect || barRect.height < 18 || barRect.height > 64 || barRect.top < -4 || barRect.top > 160) continue;
+            if (barEl.scrollWidth <= barEl.clientWidth + 2) continue;
+            var barControls = barEl.querySelectorAll('button, [role="button"], [role="tab"], a, select');
+            if (barControls.length >= 2) {
+              barEl.setAttribute('data-vsc-webview-wrap-bar', 'true');
+            }
+          }
           var btns = doc.querySelectorAll('button');
           for (var b = 0; b < btns.length; b++) {
             var txt = (btns[b].textContent || '').trim();
@@ -1939,6 +2097,7 @@ function __vscodiumAdaptMobileWebview(doc, win) {
             }
           }
         }
+        syncTransparentTextareaOverlays();
         // Sanitize "null" error headers/details (E5)
         var errTitles = doc.querySelectorAll('.startup-error-firstline, .startup-error-title, [class*="error-title" i]');
         for (var tIdx = 0; tIdx < errTitles.length; tIdx++) {
@@ -1994,6 +2153,7 @@ function __vscodiumAdaptMobileWebview(doc, win) {
     };
     var syncFrameActiveCaret = function() {
       try {
+        syncTransparentTextareaOverlays();
         var el = doc.activeElement;
         if (!el || !el.tagName) return;
         var tag = el.tagName.toUpperCase();
@@ -2015,6 +2175,7 @@ function __vscodiumAdaptMobileWebview(doc, win) {
     runLayoutAdapt();
     setTimeout(runLayoutAdapt, 180);
     setTimeout(runLayoutAdapt, 600);
+    setTimeout(runLayoutAdapt, 1400);
     if (win && !win.__vscodiumWebviewResizeWired) {
       win.__vscodiumWebviewResizeWired = true;
       var handleResizeSync = function() {
@@ -2037,6 +2198,8 @@ function __vscodiumAdaptMobileWebview(doc, win) {
         setTimeout(runLayoutAdapt, 80);
         setTimeout(runLayoutAdapt, 280);
       };
+      doc.addEventListener('focusin', syncTransparentTextareaOverlays, { passive: true });
+      doc.addEventListener('input', syncTransparentTextareaOverlays, { passive: true });
       doc.addEventListener('click', reAdapt, { passive: true });
       doc.addEventListener('pointerup', reAdapt, { passive: true });
     }

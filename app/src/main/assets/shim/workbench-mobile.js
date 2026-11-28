@@ -554,6 +554,7 @@
     if (viewsNode) {
       syncCustomSidebarViews(viewsNode);
     }
+    syncOverlayWebviews();
   }
 
   function syncActiveInputCaret() {

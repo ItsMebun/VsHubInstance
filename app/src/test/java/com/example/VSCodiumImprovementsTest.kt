@@ -1720,7 +1720,8 @@ class VSCodiumImprovementsTest {
 
             val trackerJs = context.assets.open("extensions/vscodium-folder-tracker/extension.js").bufferedReader().use { it.readText() }
             assertTrue(trackerJs.contains("syncWorkspaceFilesFromDisk"))
-            assertTrue(trackerJs.contains("workbench.files.action.refreshFilesExplorer"))
+            assertFalse("Must never call refreshFilesExplorer because it forces Explorer view open", trackerJs.contains("workbench.files.action.refreshFilesExplorer"))
+            assertFalse("Must never steal focus from active webview via showTextDocument", trackerJs.contains("showTextDocument"))
 
             val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
             val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
@@ -1740,6 +1741,49 @@ class VSCodiumImprovementsTest {
         } finally {
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun testEditorTabsTopBarWrappingCursorOverlaySyncAndNoForcedSwitch() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Unlimited non-shrinking horizontally scrollable editor tabs (disable preview reuse & tab limits)
+        val defaultsJson = org.json.JSONObject(
+            context.assets.open("shim/mobile-defaults.json").bufferedReader().use { it.readText() }
+        )
+        assertEquals("multiple", defaultsJson.optString("workbench.editor.showTabs"))
+        assertFalse(defaultsJson.optBoolean("workbench.editor.wrapTabs", true))
+        assertEquals("fit", defaultsJson.optString("workbench.editor.tabSizing"))
+        assertFalse(defaultsJson.optBoolean("workbench.editor.enablePreview", true))
+        assertFalse(defaultsJson.optBoolean("workbench.editor.enablePreviewFromQuickOpen", true))
+        assertFalse(defaultsJson.optBoolean("workbench.editor.enablePreviewFromCodeNavigation", true))
+        assertFalse(defaultsJson.optBoolean("workbench.editor.limit.enabled", true))
+
+        val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+        assertTrue(mobileCss.contains(".tabs-and-actions-container > .monaco-scrollable-element"))
+        assertTrue(mobileCss.contains(".tabs-container > .tab:not(.sticky-compact)"))
+        assertTrue(mobileCss.contains(".modern-ui-tabs"))
+        assertTrue(mobileCss.contains("min-width: 120px !important;"))
+        assertTrue(mobileCss.contains("overflow-x: auto !important;"))
+        assertTrue(mobileCss.contains(".editor-toolbars"))
+
+        // 2. Top bar icon wrapping across sidebar views strip, composite title, and extension webview toolbars
+        assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-views"]"""))
+        assertTrue(mobileCss.contains("flex-wrap: wrap !important;"))
+        assertTrue(mobileCss.contains(""".part.sidebar[data-vsc-custom-sidebar="true"]:not([data-vsc-hide-title="true"]) > .composite.title"""))
+
+        val shimJs = context.assets.open("shim/preload-platform-shim.js").bufferedReader().use { it.readText() }
+        assertTrue(shimJs.contains("data-vsc-webview-wrap-bar"))
+        assertTrue(shimJs.contains("-webkit-text-size-adjust: 100% !important"))
+
+        // 3. Transparent textarea cursor-to-backdrop synchronization in agent webviews
+        assertTrue(shimJs.contains("syncTransparentTextareaOverlays"))
+        assertTrue(shimJs.contains("syncOneTextareaOverlay"))
+
+        // 4. Never force-switch sidebar back to Explorer or yank focus from active webview on disk sync
+        val trackerJs = context.assets.open("extensions/vscodium-folder-tracker/extension.js").bufferedReader().use { it.readText() }
+        assertFalse(trackerJs.contains("workbench.files.action.refreshFilesExplorer"))
+        assertFalse(trackerJs.contains("showTextDocument"))
     }
 }
 

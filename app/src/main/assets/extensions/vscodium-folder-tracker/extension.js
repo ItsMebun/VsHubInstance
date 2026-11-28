@@ -178,27 +178,6 @@ function computeWorkspaceSignature(folders, fsModule = fs, pathModule = path) {
     return parts.join('\n');
 }
 
-function findTabInfoForUri(vscodeApi, uriStr) {
-    try {
-        const groups = vscodeApi && vscodeApi.window && vscodeApi.window.tabGroups && vscodeApi.window.tabGroups.all;
-        if (!Array.isArray(groups)) return null;
-        for (const grp of groups) {
-            if (!grp || !Array.isArray(grp.tabs)) continue;
-            for (const tab of grp.tabs) {
-                const tabUri = tab && tab.input && tab.input.uri;
-                if (tabUri && tabUri.toString() === uriStr) {
-                    return {
-                        viewColumn: grp.viewColumn,
-                        isPreview: !!tab.isPreview,
-                        isActive: !!tab.isActive
-                    };
-                }
-            }
-        }
-    } catch (_) {}
-    return null;
-}
-
 async function syncWorkspaceFilesFromDisk(vscodeApi = vscode, fsModule = fs, pathModule = path, syncState = {}) {
     if (!vscodeApi || !vscodeApi.workspace || !vscodeApi.commands) return { explorerRefreshed: false, revertedCount: 0 };
     if (syncState.inFlight) return { explorerRefreshed: false, revertedCount: 0 };
@@ -211,11 +190,11 @@ async function syncWorkspaceFilesFromDisk(vscodeApi = vscode, fsModule = fs, pat
         if (syncState.lastTreeSig === undefined) {
             syncState.lastTreeSig = nextSig;
         } else if (nextSig !== syncState.lastTreeSig) {
+            // Do not call the built-in Explorer refresh command here: VSCodium implements it as
+            // viewsService.openView(explorer) + refresh, which steals focus from AI agent sidebars.
+            // ServerProcess passes --file-watcher-polling=1000 so Explorer updates silently.
             syncState.lastTreeSig = nextSig;
             explorerRefreshed = true;
-            try {
-                await vscodeApi.commands.executeCommand('workbench.files.action.refreshFilesExplorer');
-            } catch (_) {}
         }
 
         if (!syncState.docMeta) syncState.docMeta = new Map();
@@ -263,29 +242,10 @@ async function syncWorkspaceFilesFromDisk(vscodeApi = vscode, fsModule = fs, pat
                     revertedCount++;
                 } catch (_) {}
                 syncState.docMeta.set(key, { mtimeMs: st.mtimeMs, size: st.size });
-            } else {
-                const tabInfo = findTabInfoForUri(vscodeApi, key);
-                if (tabInfo && typeof vscodeApi.window.showTextDocument === 'function') {
-                    const prevDoc = activeEditor ? activeEditor.document : null;
-                    const prevCol = activeEditor ? activeEditor.viewColumn : undefined;
-                    try {
-                        await vscodeApi.window.showTextDocument(doc, {
-                            viewColumn: tabInfo.viewColumn,
-                            preserveFocus: false,
-                            preview: tabInfo.isPreview
-                        });
-                        await vscodeApi.commands.executeCommand('workbench.action.files.revert');
-                        revertedCount++;
-                        if (prevDoc && prevDoc !== doc) {
-                            await vscodeApi.window.showTextDocument(prevDoc, {
-                                viewColumn: prevCol,
-                                preserveFocus: false
-                            });
-                        }
-                    } catch (_) {}
-                }
-                syncState.docMeta.set(key, { mtimeMs: st.mtimeMs, size: st.size });
             }
+            // Leave background/inactive documents unmarked in docMeta so when the user switches
+            // to that tab (onDidChangeActiveTextEditor), it reverts cleanly without stealing
+            // focus away from an active webview editor (e.g. Kilo Code) or sidebar chat input.
         }
 
         for (const k of Array.from(syncState.docMeta.keys())) {
