@@ -26,6 +26,7 @@
   globalThis.__vscodiumNetworkRoutingInstalled = true;
 
   const CACHE_TTL_MS = 60_000;
+  const STALE_FALLBACK_MAX_MS = 300_000;
   const MAX_CACHE_ENTRIES = 128;
   const AUTO_SELECT_FAMILY_TIMEOUT_MS = 500;
   const KEEP_ALIVE_MSECS = 15_000;
@@ -94,6 +95,8 @@
     return servers;
   }
 
+  let lastResolvMtimeMs = -1;
+
   function applyConfiguredDnsServers() {
     const servers = readConfiguredDnsServers();
     if (servers.length === 0 || typeof dns.setServers !== 'function') {
@@ -111,6 +114,24 @@
     return servers;
   }
 
+  function syncResolvConfIfChanged() {
+    try {
+      const resolvPath = resolveRuntimeResolvConfPath();
+      if (!resolvPath || !fs.existsSync(resolvPath)) return false;
+      const st = fs.statSync(resolvPath);
+      if (st && typeof st.mtimeMs === 'number' && st.mtimeMs !== lastResolvMtimeMs) {
+        const hadPrev = lastResolvMtimeMs !== -1;
+        lastResolvMtimeMs = st.mtimeMs;
+        applyConfiguredDnsServers();
+        if (hadPrev) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  syncResolvConfIfChanged();
   applyConfiguredDnsServers();
 
   // 1. Prefer IPv4 ordering & fast Happy Eyeballs attempt fallback
@@ -149,7 +170,7 @@
   // 3. Bounded-TTL, bounded-size in-memory DNS lookup cache + in-flight deduplication
   const cache = new Map();
   const inFlight = new Map();
-  const stats = { hits: 0, misses: 0, deduped: 0, errors: 0, caresFallbacks: 0 };
+  const stats = { hits: 0, misses: 0, deduped: 0, errors: 0, caresFallbacks: 0, staleFallbacks: 0 };
 
   function isLoopbackOrIp(hostname) {
     if (!hostname || typeof hostname !== 'string') return true;
@@ -209,6 +230,7 @@
     }
     cache.set(key, {
       records,
+      cachedAt: now,
       expiresAt: now + CACHE_TTL_MS
     });
   }
@@ -275,6 +297,10 @@
         return origLookup(hostname, optionsOrCb, callback);
       }
 
+      if (syncResolvConfIfChanged()) {
+        cache.clear();
+      }
+
       const requestedFamily = options.family === 4 || options.family === 6 ? options.family : 0;
       const hints = typeof options.hints === 'number' ? options.hints : 0;
       const wantsAll = Boolean(options.all);
@@ -282,6 +308,7 @@
       const cacheKey = `${normalizedHost}|f=${requestedFamily}|h=${hints}`;
       const now = Date.now();
 
+      let staleRecords = null;
       const cached = cache.get(cacheKey);
       if (cached) {
         if (cached.expiresAt > now && cached.records.length > 0) {
@@ -294,6 +321,9 @@
           }
           deliverCached(cached.records, wantsAll, callback);
           return;
+        }
+        if (cached.records.length > 0 && cached.cachedAt && (now - cached.cachedAt) <= STALE_FALLBACK_MAX_MS) {
+          staleRecords = cached.records;
         }
         cache.delete(cacheKey);
       }
@@ -332,6 +362,21 @@
 
       const finishFailure = (err, elapsedMs) => {
         inFlight.delete(cacheKey);
+        if (staleRecords && staleRecords.length > 0) {
+          stats.staleFallbacks++;
+          setCacheEntry(cacheKey, staleRecords, Date.now());
+          if (debugTiming()) {
+            console.error(`[Timing][DNS] stale-fallback host=${normalizedHost} resolved=${staleRecords[0].address} ms=${elapsedMs}`);
+          }
+          for (const w of waiters) {
+            if (w.wantsAll) {
+              w.callback(null, staleRecords.map((r) => ({ address: r.address, family: r.family })));
+            } else {
+              w.callback(null, staleRecords[0].address, staleRecords[0].family);
+            }
+          }
+          return;
+        }
         stats.errors++;
         if (debugTiming()) {
           console.error(`[Timing][DNS] error host=${normalizedHost} ms=${elapsedMs} err=${err ? err.code || err.message : 'empty'}`);
@@ -342,14 +387,7 @@
         }
       };
 
-      origLookup(hostname, lookupOpts, (err, results) => {
-        const elapsedMs = Date.now() - t0;
-
-        if (!err && Array.isArray(results) && results.length > 0) {
-          finishSuccess(sortAddresses(results, requestedFamily), elapsedMs);
-          return;
-        }
-
+      const runCaresFallback = (origErr) => {
         resolveViaSystemCaresServers(normalizedHost, requestedFamily, (_fbErr, fbResults) => {
           if (Array.isArray(fbResults) && fbResults.length > 0) {
             stats.caresFallbacks++;
@@ -359,8 +397,31 @@
             finishSuccess(fbResults, Date.now() - t0);
             return;
           }
-          finishFailure(err, Date.now() - t0);
+          finishFailure(origErr, Date.now() - t0);
         });
+      };
+
+      origLookup(hostname, lookupOpts, (err, results) => {
+        const elapsedMs = Date.now() - t0;
+
+        if (!err && Array.isArray(results) && results.length > 0) {
+          finishSuccess(sortAddresses(results, requestedFamily), elapsedMs);
+          return;
+        }
+
+        const resolvChanged = syncResolvConfIfChanged();
+        if (resolvChanged || (err && (err.code === 'EAI_AGAIN' || err.code === 'ETIMEOUT'))) {
+          origLookup(hostname, lookupOpts, (retryErr, retryResults) => {
+            if (!retryErr && Array.isArray(retryResults) && retryResults.length > 0) {
+              finishSuccess(sortAddresses(retryResults, requestedFamily), Date.now() - t0);
+              return;
+            }
+            runCaresFallback(retryErr || err);
+          });
+          return;
+        }
+
+        runCaresFallback(err);
       });
     };
   }

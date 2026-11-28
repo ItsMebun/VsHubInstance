@@ -67,7 +67,8 @@ class ServerProcess(
                 "--extensions-dir=${dirs.extensionsDir.absolutePath}",
                 "--reconnection-grace-time=$RECONNECTION_GRACE_TIME_SECONDS",
                 "--accept-server-license-terms",
-                "--disable-telemetry"
+                "--disable-telemetry",
+                "--file-watcher-polling=1000"
             )
 
             val warnings = mutableListOf<String>()
@@ -99,24 +100,40 @@ class ServerProcess(
             return try {
                 val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
                     ?: return null
-                val candidates = buildList {
-                    cm.activeNetwork?.let { add(it) }
+                val activeNet = cm.activeNetwork
+                val rawNets = buildList {
+                    if (activeNet != null) add(activeNet)
                     @Suppress("DEPRECATION")
                     cm.allNetworks.forEach { net ->
-                        if (net != cm.activeNetwork) add(net)
+                        if (net != activeNet) add(net)
                     }
+                }
+                val candidates = rawNets.sortedByDescending { net ->
+                    val caps = try { cm.getNetworkCapabilities(net) } catch (_: Exception) { null }
+                    val hasInternet = caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                    val isValidated = caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                    val isActive = net == activeNet
+                    (if (hasInternet) 4 else 0) + (if (isValidated) 2 else 0) + (if (isActive) 1 else 0)
                 }
                 val ipv4 = linkedSetOf<String>()
                 val ipv6 = linkedSetOf<String>()
                 for (net in candidates) {
+                    val caps = try { cm.getNetworkCapabilities(net) } catch (_: Exception) { null }
+                    if (caps != null && !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        continue
+                    }
                     val props = try { cm.getLinkProperties(net) } catch (_: Exception) { null } ?: continue
+                    val hasNonLinkLocalIpv6 = props.linkAddresses.any { linkAddr ->
+                        val a = linkAddr.address
+                        a is java.net.Inet6Address && !a.isLinkLocalAddress && !a.isLoopbackAddress
+                    }
                     for (addr in props.dnsServers) {
                         if (addr.isAnyLocalAddress || addr.isMulticastAddress || addr.isLinkLocalAddress) continue
                         val host = addr.hostAddress?.substringBefore('%')?.trim() ?: continue
                         if (host.isEmpty()) continue
                         if (addr is java.net.Inet4Address) {
                             ipv4.add(host)
-                        } else if (!host.startsWith("fe80:", ignoreCase = true)) {
+                        } else if (hasNonLinkLocalIpv6 && !host.startsWith("fe80:", ignoreCase = true)) {
                             ipv6.add(host)
                         }
                     }
@@ -144,7 +161,7 @@ class ServerProcess(
                         appendLine("nameserver $srv")
                     }
                 }
-                appendLine("options timeout:3 attempts:2 rotate ndots:0")
+                appendLine("options timeout:2 attempts:2 single-request-reopen ndots:0")
             }
             writeFileAtomicallyIfChanged(File(eDir, "resolv.conf"), resolvContent)
             writeFileAtomicallyIfChanged(
@@ -306,7 +323,7 @@ class ServerProcess(
             env["GIT_TEMPLATE_DIR"] = dirs.gitTemplateDir.absolutePath
             env["GIT_CONFIG_NOSYSTEM"] = "1"
             env["OPENSSL_CONF"] = "/dev/null"
-            env["RES_OPTIONS"] = "timeout:3 attempts:2 rotate"
+            env["RES_OPTIONS"] = "timeout:2 attempts:2 single-request-reopen"
             env["UV_NATIVE_TLS"] = "true"
             env["UV_CACHE_DIR"] = File(dirs.homeDir, ".cache/uv").apply { mkdirs() }.absolutePath
             env["PIP_CACHE_DIR"] = File(dirs.homeDir, ".cache/pip").apply { mkdirs() }.absolutePath
@@ -381,7 +398,7 @@ class ServerProcess(
                 }
             } catch (_: Exception) {}
             try {
-                listOf("pick-folder.req", "pick-folder.req.tmp", "pick-folder.res", "pick-folder.res.tmp")
+                listOf("pick-folder.req", "pick-folder.req.tmp", "pick-folder.res", "pick-folder.res.tmp", "open-url.req", "open-url.req.tmp")
                     .forEach { name -> File(dirs.ipcDir, name).delete() }
             } catch (_: Exception) {}
         }

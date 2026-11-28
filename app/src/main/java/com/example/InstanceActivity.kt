@@ -370,7 +370,8 @@ class InstanceActivity : ComponentActivity(),
             ipcDir = ipcDir,
             onRequest = { reqId -> runOnUiThread { handleFolderPickerRequest(reqId) } },
             onReturnToHub = { runOnUiThread { showExitPromptSheet() } },
-            onActiveFolderReport = { report -> handleActiveFolderReport(report) }
+            onActiveFolderReport = { report -> handleActiveFolderReport(report) },
+            onOpenExternalUrl = { url -> runOnUiThread { openExternalBrowserUrl(url) } }
         ).also { it.start(lifecycleScope) }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -708,6 +709,22 @@ class InstanceActivity : ComponentActivity(),
         }
     }
 
+    internal fun openExternalBrowserUrl(url: String) {
+        try {
+            val uri = Uri.parse(url)
+            val scheme = uri.scheme?.lowercase()
+            if ((scheme != "http" && scheme != "https") || uri.host.isNullOrBlank()) {
+                return
+            }
+            val viewIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(viewIntent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to open external browser URL: $url", e)
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         touchAccessoryBar?.applyTheme(ThemeColorHelper.isNightMode(this))
@@ -801,7 +818,8 @@ class InstanceActivity : ComponentActivity(),
             drawerStateBridge = drawerBridge,
             keyInjector = keyInjector,
             pageFinishedHandler = this,
-            isAppInitiatedNavigation = { appInitiatedNavigation }
+            isAppInitiatedNavigation = { appInitiatedNavigation },
+            workbenchPortProvider = { activePort }
         )
 
         if (activePort > 0) {

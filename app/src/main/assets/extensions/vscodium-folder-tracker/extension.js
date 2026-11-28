@@ -124,10 +124,187 @@ function writeActiveFolderReport(ipcDir, capturedEpoch, vscodeApi = vscode, fsMo
     }
 }
 
+const IGNORED_SYNC_DIRS = new Set([
+    '.git', 'node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache',
+    '.mypy_cache', '.next', 'dist', 'build', '.cache', '.gradle'
+]);
+const SYNC_MAX_DEPTH = 4;
+const SYNC_MAX_ENTRIES = 1500;
+const SYNC_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const SYNC_INTERVAL_MS = 1500;
+
+function computeWorkspaceSignature(folders, fsModule = fs, pathModule = path) {
+    if (!Array.isArray(folders) || folders.length === 0) return '';
+    const parts = [];
+    let count = 0;
+
+    function walk(dirPath, depth) {
+        if (depth > SYNC_MAX_DEPTH || count >= SYNC_MAX_ENTRIES) return;
+        let entries;
+        try {
+            entries = fsModule.readdirSync(dirPath, { withFileTypes: true });
+        } catch (_) {
+            return;
+        }
+        entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        for (let i = 0; i < entries.length && count < SYNC_MAX_ENTRIES; i++) {
+            const ent = entries[i];
+            if (!ent || !ent.name || IGNORED_SYNC_DIRS.has(ent.name)) continue;
+            const fullPath = pathModule.join(dirPath, ent.name);
+            count++;
+            if (ent.isDirectory()) {
+                let dm = 0;
+                try { dm = Math.round(fsModule.statSync(fullPath).mtimeMs || 0); } catch (_) {}
+                parts.push(`D:${fullPath}:${dm}`);
+                walk(fullPath, depth + 1);
+            } else {
+                try {
+                    const st = fsModule.statSync(fullPath);
+                    parts.push(`F:${fullPath}:${Math.round(st.mtimeMs || 0)}:${st.size || 0}`);
+                } catch (_) {
+                    parts.push(`F:${fullPath}`);
+                }
+            }
+        }
+    }
+
+    for (const folder of folders) {
+        const uri = folder && folder.uri;
+        const dirPath = uri && (uri.fsPath || uri.path);
+        if (typeof dirPath === 'string' && dirPath.startsWith('/')) {
+            walk(dirPath, 0);
+        }
+    }
+    return parts.join('\n');
+}
+
+function findTabInfoForUri(vscodeApi, uriStr) {
+    try {
+        const groups = vscodeApi && vscodeApi.window && vscodeApi.window.tabGroups && vscodeApi.window.tabGroups.all;
+        if (!Array.isArray(groups)) return null;
+        for (const grp of groups) {
+            if (!grp || !Array.isArray(grp.tabs)) continue;
+            for (const tab of grp.tabs) {
+                const tabUri = tab && tab.input && tab.input.uri;
+                if (tabUri && tabUri.toString() === uriStr) {
+                    return {
+                        viewColumn: grp.viewColumn,
+                        isPreview: !!tab.isPreview,
+                        isActive: !!tab.isActive
+                    };
+                }
+            }
+        }
+    } catch (_) {}
+    return null;
+}
+
+async function syncWorkspaceFilesFromDisk(vscodeApi = vscode, fsModule = fs, pathModule = path, syncState = {}) {
+    if (!vscodeApi || !vscodeApi.workspace || !vscodeApi.commands) return { explorerRefreshed: false, revertedCount: 0 };
+    if (syncState.inFlight) return { explorerRefreshed: false, revertedCount: 0 };
+    syncState.inFlight = true;
+    let explorerRefreshed = false;
+    let revertedCount = 0;
+    try {
+        const folders = vscodeApi.workspace.workspaceFolders;
+        const nextSig = computeWorkspaceSignature(folders, fsModule, pathModule);
+        if (syncState.lastTreeSig === undefined) {
+            syncState.lastTreeSig = nextSig;
+        } else if (nextSig !== syncState.lastTreeSig) {
+            syncState.lastTreeSig = nextSig;
+            explorerRefreshed = true;
+            try {
+                await vscodeApi.commands.executeCommand('workbench.files.action.refreshFilesExplorer');
+            } catch (_) {}
+        }
+
+        if (!syncState.docMeta) syncState.docMeta = new Map();
+        const docs = Array.isArray(vscodeApi.workspace.textDocuments) ? vscodeApi.workspace.textDocuments : [];
+        const activeEditor = vscodeApi.window && vscodeApi.window.activeTextEditor;
+        const activeUriStr = activeEditor && activeEditor.document && activeEditor.document.uri
+            ? activeEditor.document.uri.toString()
+            : null;
+        const seenKeys = new Set();
+
+        for (const doc of docs) {
+            if (!doc || !doc.uri || doc.uri.scheme !== 'file' || doc.isDirty) continue;
+            const fsPath = doc.uri.fsPath || doc.uri.path;
+            if (!fsPath || typeof doc.getText !== 'function') continue;
+            const key = doc.uri.toString();
+            seenKeys.add(key);
+
+            let st;
+            try {
+                st = fsModule.statSync(fsPath);
+            } catch (_) {
+                syncState.docMeta.delete(key);
+                continue;
+            }
+            if (!st.isFile() || st.size > SYNC_MAX_FILE_BYTES) continue;
+
+            const prev = syncState.docMeta.get(key);
+            const changedStat = !prev || prev.mtimeMs !== st.mtimeMs || prev.size !== st.size;
+            if (!changedStat) continue;
+
+            let diskText;
+            try {
+                diskText = fsModule.readFileSync(fsPath, 'utf8');
+            } catch (_) {
+                continue;
+            }
+            if (diskText === doc.getText()) {
+                syncState.docMeta.set(key, { mtimeMs: st.mtimeMs, size: st.size });
+                continue;
+            }
+
+            if (activeUriStr === key) {
+                try {
+                    await vscodeApi.commands.executeCommand('workbench.action.files.revert');
+                    revertedCount++;
+                } catch (_) {}
+                syncState.docMeta.set(key, { mtimeMs: st.mtimeMs, size: st.size });
+            } else {
+                const tabInfo = findTabInfoForUri(vscodeApi, key);
+                if (tabInfo && typeof vscodeApi.window.showTextDocument === 'function') {
+                    const prevDoc = activeEditor ? activeEditor.document : null;
+                    const prevCol = activeEditor ? activeEditor.viewColumn : undefined;
+                    try {
+                        await vscodeApi.window.showTextDocument(doc, {
+                            viewColumn: tabInfo.viewColumn,
+                            preserveFocus: false,
+                            preview: tabInfo.isPreview
+                        });
+                        await vscodeApi.commands.executeCommand('workbench.action.files.revert');
+                        revertedCount++;
+                        if (prevDoc && prevDoc !== doc) {
+                            await vscodeApi.window.showTextDocument(prevDoc, {
+                                viewColumn: prevCol,
+                                preserveFocus: false
+                            });
+                        }
+                    } catch (_) {}
+                }
+                syncState.docMeta.set(key, { mtimeMs: st.mtimeMs, size: st.size });
+            }
+        }
+
+        for (const k of Array.from(syncState.docMeta.keys())) {
+            if (!seenKeys.has(k)) syncState.docMeta.delete(k);
+        }
+    } catch (_) {
+    } finally {
+        syncState.inFlight = false;
+    }
+    return { explorerRefreshed, revertedCount };
+}
+
 function activate(context) {
     const ipcDir = process.env.VSCODIUM_IPC_DIR || '';
     const capturedEpoch = readCapturedEpoch(ipcDir);
+    const syncState = { lastTreeSig: undefined, docMeta: new Map(), inFlight: false };
     let debounceTimer = null;
+    let fileSyncTimer = null;
+    let disposed = false;
 
     function flushNow() {
         if (debounceTimer) {
@@ -147,12 +324,44 @@ function activate(context) {
         }, DEBOUNCE_MS);
     }
 
+    function scheduleFileSyncLoop() {
+        if (disposed) return;
+        fileSyncTimer = setTimeout(async () => {
+            if (disposed) return;
+            await syncWorkspaceFilesFromDisk(vscode, fs, path, syncState);
+            scheduleFileSyncLoop();
+        }, SYNC_INTERVAL_MS);
+        if (fileSyncTimer.unref) fileSyncTimer.unref();
+    }
+
     flushNow();
+    syncWorkspaceFilesFromDisk(vscode, fs, path, syncState);
+    scheduleFileSyncLoop();
 
     if (vscode.workspace && typeof vscode.workspace.onDidChangeWorkspaceFolders === 'function') {
         context.subscriptions.push(
             vscode.workspace.onDidChangeWorkspaceFolders(() => {
+                syncState.lastTreeSig = undefined;
                 scheduleFlush();
+                syncWorkspaceFilesFromDisk(vscode, fs, path, syncState);
+            })
+        );
+    }
+
+    if (vscode.window && typeof vscode.window.onDidChangeActiveTextEditor === 'function') {
+        context.subscriptions.push(
+            vscode.window.onDidChangeActiveTextEditor(() => {
+                syncWorkspaceFilesFromDisk(vscode, fs, path, syncState);
+            })
+        );
+    }
+
+    if (vscode.window && typeof vscode.window.onDidChangeWindowState === 'function') {
+        context.subscriptions.push(
+            vscode.window.onDidChangeWindowState((e) => {
+                if (e && e.focused) {
+                    syncWorkspaceFilesFromDisk(vscode, fs, path, syncState);
+                }
             })
         );
     }
@@ -194,9 +403,14 @@ function activate(context) {
 
     context.subscriptions.push({
         dispose() {
+            disposed = true;
             if (debounceTimer) {
                 clearTimeout(debounceTimer);
                 debounceTimer = null;
+            }
+            if (fileSyncTimer) {
+                clearTimeout(fileSyncTimer);
+                fileSyncTimer = null;
             }
             if (watcher) {
                 try { watcher.close(); } catch (_) {}
@@ -217,5 +431,7 @@ module.exports = {
     deactivate,
     readCapturedEpoch,
     resolveWorkspaceTarget,
-    writeActiveFolderReport
+    writeActiveFolderReport,
+    computeWorkspaceSignature,
+    syncWorkspaceFilesFromDisk
 };

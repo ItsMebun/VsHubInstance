@@ -73,7 +73,7 @@
 
   function minOpenSidebarWidthPx(vw) {
     var w = typeof vw === 'number' && vw > 0 ? vw : Math.max(240, window.innerWidth || 390);
-    return Math.max(150, Math.min(180, w - 48));
+    return Math.max(176, Math.min(200, w - 48));
   }
 
   function getWideSidebarWidthPx(vw) {
@@ -222,6 +222,10 @@
       syncMobileUi();
       try {
         window.dispatchEvent(new Event('resize'));
+      } catch (_) {}
+      try {
+        syncActiveInputCaret();
+        notifyWebviewsResizeSync(resolveSidebarWidthPx(getOrientationKey()));
       } catch (_) {}
       try {
         if (typeof window.__vscodiumReportThemeColor === 'function') {
@@ -489,14 +493,105 @@
     if (customTitleNode && titleNode && titleNode.textContent) {
       customTitleNode.textContent = titleNode.textContent.trim();
     }
+    var actionsRowNode = existingBar.querySelector('[data-vsc-role="sidebar-custom-actions"]');
+    var widthToggleNode = actionsRowNode ? actionsRowNode.querySelector('[data-vsc-role="sidebar-width-toggle"]') : null;
+    if (actionsRowNode) {
+      var oldProxied = actionsRowNode.querySelectorAll('[data-vsc-role="sidebar-proxied-action"]');
+      for (var pIdx = 0; pIdx < oldProxied.length; pIdx++) {
+        oldProxied[pIdx].remove();
+      }
+      var titleActionItems = sidebar.querySelectorAll(':scope > .composite.title .title-actions .action-item');
+      var visibleTitleActions = [];
+      for (var aIdx = 0; aIdx < titleActionItems.length; aIdx++) {
+        var aItem = titleActionItems[aIdx];
+        if (!aItem || (aItem.classList && aItem.classList.contains('disabled'))) continue;
+        var aLabel = aItem.querySelector('.action-label');
+        if (!aLabel || (aLabel.classList && aLabel.classList.contains('separator'))) continue;
+        try {
+          var aCs = window.getComputedStyle ? window.getComputedStyle(aItem) : null;
+          if (aCs && (aCs.display === 'none' || aCs.visibility === 'hidden')) continue;
+        } catch (_) {}
+        visibleTitleActions.push({ item: aItem, label: aLabel });
+      }
+      if (visibleTitleActions.length <= 2) {
+        for (var vIdx = 0; vIdx < visibleTitleActions.length; vIdx++) {
+          (function(srcLabel) {
+            var pBtn = document.createElement('button');
+            pBtn.type = 'button';
+            pBtn.setAttribute('data-vsc-role', 'sidebar-proxied-action');
+            var pTitle = srcLabel.getAttribute('aria-label') || srcLabel.getAttribute('title') || srcLabel.textContent || 'Action';
+            pBtn.setAttribute('aria-label', pTitle);
+            pBtn.setAttribute('title', pTitle);
+            var pSpan = document.createElement('span');
+            pSpan.setAttribute('aria-hidden', 'true');
+            if (srcLabel.className) {
+              pSpan.className = srcLabel.className;
+            }
+            if (!pSpan.classList.contains('codicon')) {
+              pSpan.textContent = pTitle.trim().slice(0, 2);
+            }
+            pBtn.appendChild(pSpan);
+            pBtn.addEventListener('click', function(ev) {
+              if (ev && ev.cancelable) ev.preventDefault();
+              ev.stopPropagation();
+              try { srcLabel.click(); } catch (_) {}
+              scheduleSync(60);
+              scheduleSync(220);
+            });
+            if (widthToggleNode) {
+              actionsRowNode.insertBefore(pBtn, widthToggleNode);
+            } else {
+              actionsRowNode.appendChild(pBtn);
+            }
+          })(visibleTitleActions[vIdx].label);
+        }
+        sidebar.setAttribute('data-vsc-hide-title', 'true');
+      } else {
+        sidebar.removeAttribute('data-vsc-hide-title');
+      }
+    }
     var viewsNode = existingBar.querySelector('[data-vsc-role="sidebar-views"]');
     if (viewsNode) {
       syncCustomSidebarViews(viewsNode);
     }
   }
 
+  function syncActiveInputCaret() {
+    if (dragSession && dragSession.dragging) return;
+    try {
+      var active = document.activeElement;
+      if (!active || !active.tagName) return;
+      var tag = active.tagName.toUpperCase();
+      if ((tag === 'INPUT' || tag === 'TEXTAREA') &&
+          !(active.classList && active.classList.contains('xterm-helper-textarea'))) {
+        var sStart = active.selectionStart;
+        var sEnd = active.selectionEnd;
+        var sDir = active.selectionDirection;
+        if (typeof active.setSelectionRange === 'function' && typeof sStart === 'number' && typeof sEnd === 'number') {
+          active.setSelectionRange(sStart, sEnd, sDir || 'none');
+        }
+        var curScroll = active.scrollTop;
+        active.scrollTop = curScroll + 1;
+        active.scrollTop = curScroll;
+      }
+    } catch (_) {}
+  }
+
+  function notifyWebviewsResizeSync(sidebarWidthPx) {
+    try {
+      var frames = document.querySelectorAll('iframe.webview, iframe');
+      for (var i = 0; i < frames.length; i++) {
+        var f = frames[i];
+        if (f && f.contentWindow && typeof f.contentWindow.postMessage === 'function') {
+          f.contentWindow.postMessage({ type: 'vscodium-resize-sync', width: sidebarWidthPx || 0 }, '*');
+        }
+      }
+    } catch (_) {}
+  }
+
   var sidebarObserver = null;
   var lastObservedSidebarWidth = 0;
+  var RESIZE_NOTIFY_TIMER = null;
   function observeSidebar() {
     if (typeof ResizeObserver === 'undefined') return;
     var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
@@ -505,11 +600,16 @@
         updateHandlePosition();
         syncAllTouchScrollbars();
         var w = entries && entries[0] && entries[0].contentRect ? entries[0].contentRect.width : sidebar.getBoundingClientRect().width;
-        if (lastObservedSidebarWidth <= 20 && w > 20 && !FORCE_LAYOUT_GUARD) {
-          setTimeout(function() {
+        if (w > 20 && !FORCE_LAYOUT_GUARD && Math.abs(w - lastObservedSidebarWidth) >= 2) {
+          if (RESIZE_NOTIFY_TIMER) clearTimeout(RESIZE_NOTIFY_TIMER);
+          RESIZE_NOTIFY_TIMER = setTimeout(function() {
+            RESIZE_NOTIFY_TIMER = null;
             try { window.dispatchEvent(new Event('resize')); } catch (_) {}
             syncOverlayWebviews();
-          }, 50);
+            syncAllTouchScrollbars();
+            syncActiveInputCaret();
+            notifyWebviewsResizeSync(Math.round(w));
+          }, 55);
         }
         lastObservedSidebarWidth = w;
       });
@@ -1375,22 +1475,43 @@
     window.open = function(url, target, features) {
       if (url != null) {
         var s = String(url).trim();
-        if (/^https?:\/\//i.test(s) && s.indexOf(window.location.origin) !== 0) {
+        if (/^https?:\/\//i.test(s)) {
+          var isSameOrigin = false;
           try {
-            var a = document.createElement('a');
-            a.href = s;
-            a.rel = 'noopener noreferrer';
-            if (document.body) {
-              document.body.appendChild(a);
-              a.click();
-              a.remove();
-            }
-            return null;
-          } catch (_) {}
+            isSameOrigin = new URL(s, window.location.href).origin === window.location.origin;
+          } catch (_) {
+            isSameOrigin = s.indexOf(window.location.origin) === 0;
+          }
+          if (!isSameOrigin) {
+            try {
+              var a = document.createElement('a');
+              a.href = s;
+              a.rel = 'noopener noreferrer';
+              if (document.body) {
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+              }
+              return null;
+            } catch (_) {}
+          }
         }
       }
       return origOpen ? origOpen.call(window, url, target, features) : null;
     };
+  }
+
+  function dismissStaleHoverTooltips(target) {
+    try {
+      if (target && target.closest && target.closest('.monaco-hover')) return;
+      var hovers = document.querySelectorAll('.monaco-hover');
+      for (var i = 0; i < hovers.length; i++) {
+        var h = hovers[i];
+        if (h && h.style) {
+          h.style.display = 'none';
+        }
+      }
+    } catch (_) {}
   }
 
   // Event-driven touch gestures:
@@ -1436,6 +1557,7 @@
     if (!e.touches || e.touches.length !== 1) return;
     var t = e.touches[0];
     var target = e.target;
+    dismissStaleHoverTooltips(target);
 
     activeStrip = (target && target.closest)
       ? target.closest('.part.statusbar > .right-items')

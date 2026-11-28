@@ -1392,7 +1392,7 @@ class VSCodiumImprovementsTest {
         // C3, D1, D4, D5, D6, D7, D8, F in CSS/JS
         val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
         val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
-        assertTrue(mobileCss.contains("height: 38px !important;"))
+        assertTrue(mobileCss.contains("height: 44px !important;"))
         assertTrue(mobileCss.contains(".notification-list-item-message"))
         assertTrue(mobileCss.contains("overflow-wrap: anywhere !important;"))
         assertTrue(mobileCss.contains(".tab > .tab-actions"))
@@ -1403,7 +1403,7 @@ class VSCodiumImprovementsTest {
         assertTrue(mobileCss.contains("""[data-vsc-wv-bounds="true"]"""))
         assertTrue(mobileCss.contains("""[data-vsc-wv-hidden="true"]"""))
         assertFalse(mobileCss.contains(".monaco-workbench > div:has(> .webview-overlay-content[style*=\"z-index\"])"))
-        assertTrue(mobileCss.contains("padding-right: 30px !important;"))
+        assertTrue(mobileCss.contains("padding-right: 34px !important;"))
         assertTrue(mobileCss.contains("[id=\"status.editor.encoding\"]"))
         assertTrue(mobileJs.contains("targetRight - 16"))
         assertTrue(mobileJs.contains("window.visualViewport"))
@@ -1612,7 +1612,7 @@ class VSCodiumImprovementsTest {
             assertEquals(toolsDirs.toolsDir.absolutePath, env["PYTHONHOME"])
             assertEquals(File(toolsDirs.toolsBinDir, "python3").absolutePath, env["UV_PYTHON"])
             assertEquals("true", env["UV_NATIVE_TLS"])
-            assertEquals("timeout:3 attempts:2 rotate", env["RES_OPTIONS"])
+            assertEquals("timeout:2 attempts:2 single-request-reopen", env["RES_OPTIONS"])
             assertEquals(File(homeDir, ".vscodium-env.sh").absolutePath, env["BASH_ENV"])
             assertEquals(File(homeDir, ".vscodium-env.sh").absolutePath, env["ENV"])
             assertTrue(env["PATH"]!!.startsWith(File(homeDir, ".local/bin").absolutePath + File.pathSeparator))
@@ -1649,6 +1649,95 @@ class VSCodiumImprovementsTest {
             )
         } finally {
             ServerInstaller.toolsExecTestOverride = null
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testLiveServerIpcPetShimDnsResyncFileWatcherAndUiPolish() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempRoot = File(context.cacheDir, "polish-fixes-test-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            // 1. ServerProcess command includes --file-watcher-polling=1000 & faster resolv.conf options
+            val fakeDirs = ServerInstaller.ServerDirs(
+                serverDir = File(tempRoot, "server").apply { mkdirs() },
+                homeDir = File(tempRoot, "home").apply { mkdirs() },
+                tmpDir = File(tempRoot, "tmp").apply { mkdirs() },
+                userDataDir = File(tempRoot, "user").apply { mkdirs() },
+                extensionsDir = File(tempRoot, "ext").apply { mkdirs() },
+                serverDataDir = File(tempRoot, "data").apply { mkdirs() },
+                workspaceDir = File(tempRoot, "ws").apply { mkdirs() },
+                shimFile = File(tempRoot, "shim.js").apply { writeText("") },
+                caCertFile = File(tempRoot, "ca.pem").apply { writeText("") },
+                toolsDir = File(tempRoot, "tools").apply { mkdirs() },
+                toolsBinDir = File(tempRoot, "tools/bin").apply { mkdirs() },
+                gitExecDir = File(tempRoot, "git-core").apply { mkdirs() },
+                terminfoDir = File(tempRoot, "terminfo").apply { mkdirs() },
+                gitTemplateDir = File(tempRoot, "git-tpl").apply { mkdirs() },
+                toolsCaCertFile = File(tempRoot, "tools/cert.pem").apply { writeText("") },
+                glibcLibDir = File(tempRoot, "tools/glibc-lib").apply { mkdirs() },
+                symlinksExecutable = true
+            )
+            val cmd = ServerProcess.buildServerCommand(
+                nodeExecutable = File(tempRoot, "libnode.so"),
+                serverMainJs = File(tempRoot, "server-main.js"),
+                dirs = fakeDirs,
+                port = 42123,
+                tokenFile = File(tempRoot, "token.txt"),
+                instance = null
+            )
+            assertTrue(cmd.contains("--file-watcher-polling=1000"))
+
+            val eDir = ServerProcess.writeRuntimeDnsConfig(tempRoot, "1.1.1.1")
+            assertTrue(File(eDir, "resolv.conf").readText().contains("options timeout:2 attempts:2 single-request-reopen ndots:0"))
+
+            // 2. FolderPickerIpc validates open-url.req and blocks non-http(s) schemes
+            val ipc = FolderPickerIpc(File(tempRoot, "ipc").apply { mkdirs() }, {})
+            assertEquals(
+                "http://127.0.0.1:5500/CarRent.html",
+                ipc.parseOpenUrlRequest("""{"id":"1","action":"openUrl","url":"http://127.0.0.1:5500/CarRent.html"}""")
+            )
+            assertNull(ipc.parseOpenUrlRequest("""{"id":"2","action":"openUrl","url":"file:///etc/passwd"}"""))
+            assertNull(ipc.parseOpenUrlRequest("""{"id":"3","action":"openUrl","url":"javascript:alert(1)"}"""))
+
+            // 3. WebViewConfigurator routes non-workbench loopback ports externally while keeping workbench/webview internal
+            assertFalse(WebViewConfigurator.shouldOpenUrlExternally(android.net.Uri.parse("http://127.0.0.1:42123/?tkn=abc"), 42123))
+            assertFalse(WebViewConfigurator.shouldOpenUrlExternally(android.net.Uri.parse("http://uuid123.localhost:42123/pre/index.html"), 42123))
+            assertTrue(WebViewConfigurator.shouldOpenUrlExternally(android.net.Uri.parse("http://127.0.0.1:5500/CarRent.html"), 42123))
+            assertTrue(WebViewConfigurator.shouldOpenUrlExternally(android.net.Uri.parse("https://open-vsx.org/"), 42123))
+
+            // 4. Assets checks for PET shim, networkInterfaces guard, xdg-open IPC, DNS resync, file sync, and UI fixes
+            val shimJs = context.assets.open("shim/preload-platform-shim.js").bufferedReader().use { it.readText() }
+            assertTrue(shimJs.contains("patchedNetworkInterfaces"))
+            assertTrue(shimJs.contains("buildPetShimInvocation"))
+            assertTrue(shimJs.contains("resolveXdgOpenUrl"))
+            assertTrue(shimJs.contains("emitOpenUrlIpc"))
+            assertTrue(shimJs.contains("vscodium-resize-sync"))
+
+            val dnsJs = context.assets.open("shim/preload-network-dns.js").bufferedReader().use { it.readText() }
+            assertTrue(dnsJs.contains("syncResolvConfIfChanged"))
+            assertTrue(dnsJs.contains("STALE_FALLBACK_MAX_MS"))
+
+            val trackerJs = context.assets.open("extensions/vscodium-folder-tracker/extension.js").bufferedReader().use { it.readText() }
+            assertTrue(trackerJs.contains("syncWorkspaceFilesFromDisk"))
+            assertTrue(trackerJs.contains("workbench.files.action.refreshFilesExplorer"))
+
+            val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+            val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+            assertTrue(mobileCss.contains(".restart-required"))
+            assertTrue(mobileCss.contains(".extension-restart-required-label"))
+            assertTrue(mobileCss.contains("""data-vsc-hide-title="true""""))
+            assertTrue(mobileCss.contains(".monaco-workbench .monaco-grid-view"))
+            assertTrue(mobileJs.contains("vscodium-resize-sync"))
+            assertTrue(mobileJs.contains("syncActiveInputCaret"))
+            assertTrue(mobileJs.contains("dismissStaleHoverTooltips"))
+
+            val defaultsJson = org.json.JSONObject(
+                context.assets.open("shim/mobile-defaults.json").bufferedReader().use { it.readText() }
+            )
+            assertEquals(1800, defaultsJson.optInt("workbench.hover.delay", 0))
+            assertEquals(14, defaultsJson.optInt("workbench.tabs.experimental.fontSize", 0))
+        } finally {
             tempRoot.deleteRecursively()
         }
     }

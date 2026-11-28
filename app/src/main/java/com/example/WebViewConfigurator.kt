@@ -128,7 +128,8 @@ object WebViewConfigurator {
         drawerStateBridge: DrawerStateBridge? = null,
         keyInjector: WebKeyInjector? = null,
         pageFinishedHandler: PageFinishedHandler? = null,
-        isAppInitiatedNavigation: (() -> Boolean)? = null
+        isAppInitiatedNavigation: (() -> Boolean)? = null,
+        workbenchPortProvider: (() -> Int)? = null
     ) {
         val context = webView.context
 
@@ -204,7 +205,8 @@ object WebViewConfigurator {
                     }
                 }
 
-                if (WebViewCrashGuard.isLoopbackHost(url.host)) {
+                val workbenchPort = workbenchPortProvider?.invoke() ?: 0
+                if (!shouldOpenUrlExternally(url, workbenchPort)) {
                     return false
                 }
 
@@ -309,6 +311,22 @@ object WebViewConfigurator {
                 return super.onConsoleMessage(consoleMessage)
             }
         }
+    }
+
+    internal fun shouldOpenUrlExternally(url: Uri?, workbenchPort: Int): Boolean {
+        if (url == null) return false
+        val host = url.host?.lowercase()?.trimEnd('.')
+        if (host != null && host.endsWith(".localhost")) {
+            return false
+        }
+        if (WebViewCrashGuard.isLoopbackHost(host)) {
+            val targetPort = url.port
+            if (workbenchPort <= 0 || targetPort == -1 || targetPort == workbenchPort) {
+                return false
+            }
+            return true
+        }
+        return true
     }
 
     /**

@@ -8,6 +8,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -106,9 +110,52 @@ class ServerService : Service() {
     private val _serverState = MutableStateFlow<ServerState>(ServerState.Idle)
     val serverState: StateFlow<ServerState> = _serverState.asStateFlow()
 
+    private var dnsNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        registerDnsNetworkCallback()
+    }
+
+    private fun refreshDnsAsync() {
+        serviceScope.launch(Dispatchers.IO) {
+            ServerProcess.refreshRuntimeDnsConfig(applicationContext)
+        }
+    }
+
+    private fun registerDnsNetworkCallback() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    refreshDnsAsync()
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    refreshDnsAsync()
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    refreshDnsAsync()
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(callback)
+                dnsNetworkCallback = callback
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to register DNS network callback", t)
+        }
+    }
+
+    private fun unregisterDnsNetworkCallback() {
+        val cb = dnsNetworkCallback ?: return
+        dnsNetworkCallback = null
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
+        } catch (_: Throwable) {}
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -542,6 +589,7 @@ class ServerService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        unregisterDnsNetworkCallback()
         val processes = mutableListOf<ServerProcess>()
         val jobs = mutableListOf<Job>()
         synchronized(stateLock) {

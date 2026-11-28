@@ -103,6 +103,28 @@
       };
       Object.defineProperty(os, '__vscodiumPlatformPatched', { value: true });
     }
+    if (!os.__vscodiumNetIfPatched && typeof os.networkInterfaces === 'function') {
+      const origNetworkInterfaces = os.networkInterfaces.bind(os);
+      os.networkInterfaces = function patchedNetworkInterfaces() {
+        try {
+          const ifaces = origNetworkInterfaces();
+          if (ifaces && typeof ifaces === 'object' && Object.keys(ifaces).length > 0) {
+            return ifaces;
+          }
+        } catch (_) {}
+        return {
+          lo: [{
+            address: '127.0.0.1',
+            netmask: '255.0.0.0',
+            family: 'IPv4',
+            mac: '00:00:00:00:00:00',
+            internal: true,
+            cidr: '127.0.0.1/8'
+          }]
+        };
+      };
+      Object.defineProperty(os, '__vscodiumNetIfPatched', { value: true });
+    }
   } catch (err) {
     if (typeof console !== 'undefined' && console.error) {
       console.error('[platform-shim] Warning: Could not patch platform descriptor:', err);
@@ -262,6 +284,9 @@
     'PAGER',
     'LESS',
     'LANG',
+    'VSCODIUM_APP_WORKSPACE_DIR',
+    'VSCODIUM_IPC_DIR',
+    'VSCODIUM_FOLDER_EPOCH',
     'BASH_ENV',
     'ENV'
   ];
@@ -789,6 +814,251 @@
       return null;
     }
 
+    const PET_SHIM_SCRIPT = [
+      "'use strict';",
+      "const fs = require('fs');",
+      "const path = require('path');",
+      "const cp = require('child_process');",
+      "const args = process.argv.slice(1);",
+      "let configuredWorkspaces = [];",
+      "let configuredEnvDirs = [];",
+      "const versionCache = new Map();",
+      "function readPyvenvCfg(venvRoot) {",
+      "  try {",
+      "    const cfgPath = path.join(venvRoot, 'pyvenv.cfg');",
+      "    if (!fs.existsSync(cfgPath)) return null;",
+      "    const out = {};",
+      "    for (const line of fs.readFileSync(cfgPath, 'utf8').split(/\\r?\\n/)) {",
+      "      const idx = line.indexOf('=');",
+      "      if (idx > 0) out[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();",
+      "    }",
+      "    return out;",
+      "  } catch (_) { return null; }",
+      "}",
+      "function queryPythonMeta(exePath) {",
+      "  const key = exePath;",
+      "  if (versionCache.has(key)) return versionCache.get(key);",
+      "  let version = '3.14.10';",
+      "  let prefix = path.dirname(path.dirname(exePath));",
+      "  const cfg = readPyvenvCfg(prefix);",
+      "  if (cfg && (cfg.version_info || cfg.version)) {",
+      "    const m = String(cfg.version_info || cfg.version).match(/(\\d+\\.\\d+\\.\\d+)/);",
+      "    if (m) version = m[1];",
+      "    const res = { version, prefix };",
+      "    versionCache.set(key, res);",
+      "    return res;",
+      "  }",
+      "  try {",
+      "    const raw = cp.execFileSync(exePath, ['-c', 'import sys;print(f\"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}|{sys.prefix}\")'], { timeout: 2500, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();",
+      "    const parts = raw.split('|');",
+      "    if (parts[0] && /^\\d+\\.\\d+\\.\\d+/.test(parts[0])) version = parts[0];",
+      "    if (parts[1]) prefix = parts[1];",
+      "  } catch (_) {",
+      "    if (process.env.VSCODIUM_TOOLS_DIR && (exePath.includes('libt_python3.so') || exePath.startsWith(process.env.VSCODIUM_TOOLS_BIN || '\\0'))) {",
+      "      prefix = process.env.VSCODIUM_TOOLS_DIR;",
+      "    }",
+      "  }",
+      "  const res = { version, prefix };",
+      "  versionCache.set(key, res);",
+      "  return res;",
+      "}",
+      "function makeEnvEntry(exePath, isVenv, projectDir) {",
+      "  const meta = queryPythonMeta(exePath);",
+      "  const prefix = isVenv ? path.dirname(path.dirname(exePath)) : meta.prefix;",
+      "  const symlinks = [exePath];",
+      "  try {",
+      "    const dir = path.dirname(exePath);",
+      "    for (const alias of ['python', 'python3', 'python3.14']) {",
+      "      const cand = path.join(dir, alias);",
+      "      if (cand !== exePath && fs.existsSync(cand)) symlinks.push(cand);",
+      "    }",
+      "  } catch (_) {}",
+      "  const name = isVenv ? path.basename(prefix) : ('Python ' + meta.version);",
+      "  const entry = {",
+      "    executable: exePath,",
+      "    kind: isVenv ? 'Venv' : 'LinuxGlobal',",
+      "    prefix: prefix,",
+      "    version: meta.version,",
+      "    arch: 'x64',",
+      "    name: name,",
+      "    displayName: isVenv ? (name + ' (' + meta.version + ')') : ('Python ' + meta.version),",
+      "    symlinks: symlinks",
+      "  };",
+      "  if (isVenv && projectDir) entry.project = projectDir;",
+      "  return entry;",
+      "}",
+      "function discoverEnvs(extraSearchPaths) {",
+      "  const envs = [];",
+      "  const seenKeys = new Set();",
+      "  function addCandidate(exePath, projectDir) {",
+      "    if (!exePath || typeof exePath !== 'string') return;",
+      "    try { if (!fs.existsSync(exePath)) return; } catch (_) { return; }",
+      "    const venvRoot = path.basename(path.dirname(exePath)) === 'bin' ? path.dirname(path.dirname(exePath)) : null;",
+      "    const isVenv = !!(venvRoot && fs.existsSync(path.join(venvRoot, 'pyvenv.cfg')));",
+      "    let realKey = exePath;",
+      "    try { realKey = isVenv ? ('venv:' + path.resolve(venvRoot)) : ('global:' + fs.realpathSync(exePath)); } catch (_) {}",
+      "    if (seenKeys.has(realKey)) return;",
+      "    seenKeys.add(realKey);",
+      "    envs.push(makeEnvEntry(exePath, isVenv, projectDir || (isVenv ? path.dirname(venvRoot) : null)));",
+      "  }",
+      "  function scanVenvParent(parentDir, isProject) {",
+      "    if (!parentDir) return;",
+      "    for (const sub of ['.venv', 'venv', 'env', '.env']) {",
+      "      const root = path.join(parentDir, sub);",
+      "      if (!fs.existsSync(path.join(root, 'pyvenv.cfg'))) continue;",
+      "      for (const pyName of ['python3', 'python', 'python3.14']) {",
+      "        const cand = path.join(root, 'bin', pyName);",
+      "        if (fs.existsSync(cand)) { addCandidate(cand, isProject ? parentDir : null); break; }",
+      "      }",
+      "    }",
+      "  }",
+      "  if (process.env.VIRTUAL_ENV) {",
+      "    for (const pyName of ['python3', 'python', 'python3.14']) {",
+      "      addCandidate(path.join(process.env.VIRTUAL_ENV, 'bin', pyName), null);",
+      "    }",
+      "  }",
+      "  const wsDirs = [].concat(configuredWorkspaces, extraSearchPaths || [], process.env.VSCODIUM_APP_WORKSPACE_DIR ? [process.env.VSCODIUM_APP_WORKSPACE_DIR] : []);",
+      "  for (const ws of wsDirs) scanVenvParent(ws, true);",
+      "  for (const ed of configuredEnvDirs) {",
+      "    if (ed && fs.existsSync(path.join(ed, 'pyvenv.cfg'))) {",
+      "      for (const pyName of ['python3', 'python']) addCandidate(path.join(ed, 'bin', pyName), null);",
+      "    } else { scanVenvParent(ed, false); }",
+      "  }",
+      "  if (process.env.HOME) scanVenvParent(process.env.HOME, false);",
+      "  if (process.env.UV_PYTHON) addCandidate(process.env.UV_PYTHON, null);",
+      "  if (process.env.VSCODIUM_TOOLS_BIN) {",
+      "    for (const pyName of ['python3', 'python3.14', 'python']) addCandidate(path.join(process.env.VSCODIUM_TOOLS_BIN, pyName), null);",
+      "  }",
+      "  if (process.env.VSCODIUM_NATIVE_LIB_DIR) addCandidate(path.join(process.env.VSCODIUM_NATIVE_LIB_DIR, 'libt_python3.so'), null);",
+      "  return envs;",
+      "}",
+      "if (args.includes('--version') || args.includes('-V')) {",
+      "  process.stdout.write('pet 0.1.0\\n');",
+      "  process.exit(0);",
+      "}",
+      "if (args[0] === 'find') {",
+      "  const envs = discoverEnvs(args.slice(1).filter((a) => !a.startsWith('-')));",
+      "  process.stdout.write((args.includes('--json') ? JSON.stringify(envs) : envs.map((e) => e.executable).join('\\n')) + '\\n');",
+      "  process.exit(0);",
+      "}",
+      "function writeRpc(obj) {",
+      "  const json = JSON.stringify(obj);",
+      "  const byteLen = Buffer.byteLength(json, 'utf8');",
+      "  process.stdout.write('Content-Length: ' + byteLen + '\\r\\n\\r\\n' + json);",
+      "}",
+      "let inBuf = Buffer.alloc(0);",
+      "function handleRpc(msg) {",
+      "  if (!msg || typeof msg !== 'object') return;",
+      "  const id = msg.id;",
+      "  const method = msg.method;",
+      "  const params = msg.params || {};",
+      "  if (method === 'configure') {",
+      "    if (Array.isArray(params.workspaceDirectories)) configuredWorkspaces = params.workspaceDirectories.filter((s) => typeof s === 'string');",
+      "    if (Array.isArray(params.environmentDirectories)) configuredEnvDirs = params.environmentDirectories.filter((s) => typeof s === 'string');",
+      "    if (id !== undefined) writeRpc({ jsonrpc: '2.0', id, result: {} });",
+      "    return;",
+      "  }",
+      "  if (method === 'refresh') {",
+      "    const t0 = Date.now();",
+      "    const extra = Array.isArray(params.searchPaths) ? params.searchPaths : [];",
+      "    const envs = discoverEnvs(extra);",
+      "    for (const env of envs) writeRpc({ jsonrpc: '2.0', method: 'environment', params: env });",
+      "    if (id !== undefined) writeRpc({ jsonrpc: '2.0', id, result: { duration: Date.now() - t0 } });",
+      "    return;",
+      "  }",
+      "  if (method === 'resolve') {",
+      "    const target = typeof params.executable === 'string' ? params.executable : '';",
+      "    const envs = discoverEnvs([]);",
+      "    let found = envs.find((e) => e.executable === target || (Array.isArray(e.symlinks) && e.symlinks.includes(target))) || null;",
+      "    if (!found && target && fs.existsSync(target)) {",
+      "      const vr = path.basename(path.dirname(target)) === 'bin' ? path.dirname(path.dirname(target)) : null;",
+      "      found = makeEnvEntry(target, !!(vr && fs.existsSync(path.join(vr, 'pyvenv.cfg'))), null);",
+      "    }",
+      "    if (id !== undefined) writeRpc({ jsonrpc: '2.0', id, result: found });",
+      "    return;",
+      "  }",
+      "  if (method === 'clear') {",
+      "    versionCache.clear();",
+      "    if (id !== undefined) writeRpc({ jsonrpc: '2.0', id, result: {} });",
+      "    return;",
+      "  }",
+      "  if (id !== undefined) writeRpc({ jsonrpc: '2.0', id, result: {} });",
+      "}",
+      "process.stdin.on('data', function(chunk) {",
+      "  inBuf = Buffer.concat([inBuf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);",
+      "  while (true) {",
+      "    let sepIdx = inBuf.indexOf('\\r\\n\\r\\n');",
+      "    let sepLen = 4;",
+      "    if (sepIdx === -1) { sepIdx = inBuf.indexOf('\\n\\n'); sepLen = 2; }",
+      "    if (sepIdx === -1) break;",
+      "    const hdr = inBuf.slice(0, sepIdx).toString('ascii');",
+      "    const m = hdr.match(/Content-Length:\\s*(\\d+)/i);",
+      "    if (!m) { inBuf = inBuf.slice(sepIdx + sepLen); continue; }",
+      "    const contentLen = parseInt(m[1], 10);",
+      "    const bodyStart = sepIdx + sepLen;",
+      "    if (inBuf.length < bodyStart + contentLen) break;",
+      "    const bodyStr = inBuf.slice(bodyStart, bodyStart + contentLen).toString('utf8');",
+      "    inBuf = inBuf.slice(bodyStart + contentLen);",
+      "    try { handleRpc(JSON.parse(bodyStr)); } catch (_) {}",
+      "  }",
+      "});",
+      "process.stdin.resume();"
+    ].join('\n');
+
+    function shouldInterceptPet(origFile, envObj) {
+      if (!origFile || typeof origFile !== 'string') return false;
+      if (path.basename(origFile) !== 'pet') return false;
+      return origFile.includes('python-env-tools') || isAppDataPath(origFile, envObj) || !isUsableExecutable(origFile);
+    }
+
+    function buildPetShimInvocation(origFile, origArgs, envObj) {
+      if (!shouldInterceptPet(origFile, envObj)) return null;
+      return {
+        file: process.execPath,
+        args: ['-e', PET_SHIM_SCRIPT, '--'].concat(Array.isArray(origArgs) ? origArgs : [])
+      };
+    }
+
+    const BROWSER_OPENERS = new Set(['xdg-open', 'x-www-browser', 'sensible-browser', 'gnome-open', 'kde-open']);
+
+    function resolveXdgOpenUrl(file, args) {
+      if (!file || typeof file !== 'string') return null;
+      if (!BROWSER_OPENERS.has(path.basename(file))) return null;
+      const list = Array.isArray(args) ? args : [];
+      for (const a of list) {
+        if (typeof a !== 'string') continue;
+        const trimmed = a.trim();
+        if (!trimmed || trimmed.startsWith('-')) continue;
+        try {
+          const u = new URL(trimmed);
+          if (u.protocol === 'http:' || u.protocol === 'https:') {
+            return u.toString();
+          }
+        } catch (_) {}
+      }
+      return null;
+    }
+
+    function emitOpenUrlIpc(url, envObj) {
+      const ipcDir = (envObj && envObj.VSCODIUM_IPC_DIR) || process.env.VSCODIUM_IPC_DIR;
+      if (!ipcDir || !url) return false;
+      try {
+        if (!fs.existsSync(ipcDir)) fs.mkdirSync(ipcDir, { recursive: true });
+        const reqPath = path.join(ipcDir, 'open-url.req');
+        const tmpPath = path.join(ipcDir, 'open-url.req.tmp');
+        const payload = JSON.stringify({
+          id: Date.now() + '_' + Math.random().toString(16).slice(2, 10),
+          action: 'openUrl',
+          url: url
+        });
+        fs.writeFileSync(tmpPath, payload, 'utf8');
+        fs.renameSync(tmpPath, reqPath);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
     function resolveSpawnInvocation(file, args, options) {
       const origFile = typeof file === 'string' ? file : '';
       let nextFile = origFile;
@@ -816,6 +1086,17 @@
         nextOpts.shell = resolveAndroidShell('sh');
       } else if (typeof nextOpts.shell === 'string') {
         nextOpts.shell = resolveAndroidShell(nextOpts.shell);
+      }
+
+      const petShim = buildPetShimInvocation(origFile, nextArgs, nextOpts.env);
+      if (petShim) {
+        return { file: petShim.file, args: petShim.args, options: nextOpts, diag: null };
+      }
+
+      const openUrlTarget = resolveXdgOpenUrl(origFile, nextArgs);
+      if (openUrlTarget) {
+        emitOpenUrlIpc(openUrlTarget, nextOpts.env);
+        return { file: process.execPath, args: ['-e', ''], options: nextOpts, diag: null };
       }
 
       if (!nextOpts.shell && origFile) {
@@ -973,6 +1254,13 @@
         return "'" + String(s).replace(/'/g, "'\"'\"'") + "'";
       };
 
+      const envObj = (options && options.env) || process.env;
+      const xdgShellMatch = trimmed.match(/^(?:\/usr\/bin\/)?(?:xdg-open|x-www-browser|sensible-browser)\s+(['"]?)(https?:\/\/[^\s'"]+)\1(?:\s*>.*)?$/);
+      if (xdgShellMatch) {
+        emitOpenUrlIpc(xdgShellMatch[2], envObj);
+        return ':';
+      }
+
       // Case 1: simple single binary invocation (no shell metacharacters) requiring H1/H2 trampoline
       if (!/[|;&><$`"'\\()\n\r]/.test(trimmed)) {
         const parts = trimmed.split(/\s+/);
@@ -989,7 +1277,6 @@
       let inSingle = false;
       let inDouble = false;
       let escaped = false;
-      const envObj = (options && options.env) || process.env;
       const resolvedSh = resolveAndroidShell('sh');
       const resolvedBash = resolveAndroidShell('bash');
       const replacementTable = [
@@ -1186,7 +1473,10 @@
           isGlibcInterp,
           resolveGlibcTrampolinePaths,
           translateShellCommandString,
-          rewriteSimpleExecCommand: translateShellCommandString
+          rewriteSimpleExecCommand: translateShellCommandString,
+          buildPetShimInvocation,
+          resolveXdgOpenUrl,
+          emitOpenUrlIpc
         };
       }
     }
@@ -1702,12 +1992,47 @@ function __vscodiumAdaptMobileWebview(doc, win) {
         }
       } catch (_) {}
     };
+    var syncFrameActiveCaret = function() {
+      try {
+        var el = doc.activeElement;
+        if (!el || !el.tagName) return;
+        var tag = el.tagName.toUpperCase();
+        if ((tag === 'TEXTAREA' || (tag === 'INPUT' && (!el.type || /^(text|search|url|email|tel|password|number)$/i.test(el.type)))) &&
+            typeof el.setSelectionRange === 'function') {
+          var sStart = el.selectionStart;
+          var sEnd = el.selectionEnd;
+          var sTop = el.scrollTop;
+          if (typeof sStart === 'number' && typeof sEnd === 'number') {
+            el.setSelectionRange(sStart, sEnd);
+          }
+          if (typeof sTop === 'number') {
+            el.scrollTop = sTop + 1;
+            el.scrollTop = sTop;
+          }
+        }
+      } catch (_) {}
+    };
     runLayoutAdapt();
     setTimeout(runLayoutAdapt, 180);
     setTimeout(runLayoutAdapt, 600);
     if (win && !win.__vscodiumWebviewResizeWired) {
       win.__vscodiumWebviewResizeWired = true;
-      win.addEventListener('resize', function() { setTimeout(runLayoutAdapt, 60); }, { passive: true });
+      var handleResizeSync = function() {
+        runLayoutAdapt();
+        setTimeout(function() {
+          runLayoutAdapt();
+          syncFrameActiveCaret();
+        }, 60);
+      };
+      win.addEventListener('resize', handleResizeSync, { passive: true });
+      if (win.visualViewport && typeof win.visualViewport.addEventListener === 'function') {
+        win.visualViewport.addEventListener('resize', handleResizeSync, { passive: true });
+      }
+      win.addEventListener('message', function(ev) {
+        if (ev && ev.data && ev.data.type === 'vscodium-resize-sync') {
+          handleResizeSync();
+        }
+      });
       var reAdapt = function() {
         setTimeout(runLayoutAdapt, 80);
         setTimeout(runLayoutAdapt, 280);

@@ -841,6 +841,7 @@ internal fun InstanceEditorScreen(
         navBottomPx
     }
     val neededBottomDp = with(density) { neededBottomPx.toDp() }
+    val editorScrollState = rememberScrollState()
 
     Scaffold(
         containerColor = colors.background,
@@ -848,39 +849,44 @@ internal fun InstanceEditorScreen(
             .exclude(WindowInsets.ime)
             .exclude(WindowInsets.navigationBars),
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = if (state.editingId == null) {
-                            stringResource(R.string.hub_editor_create_title)
-                        } else {
-                            stringResource(R.string.hub_editor_edit_title)
-                        },
-                        style = MaterialTheme.typography.titleLarge,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                },
-                navigationIcon = {
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .testTag("editor_back_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.hub_editor_back_cd),
-                            tint = colors.text
+            Column(modifier = Modifier.fillMaxWidth()) {
+                TopAppBar(
+                    title = {
+                        Text(
+                            text = if (state.editingId == null) {
+                                stringResource(R.string.hub_editor_create_title)
+                            } else {
+                                stringResource(R.string.hub_editor_edit_title)
+                            },
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = colors.background,
-                    scrolledContainerColor = colors.background,
-                    titleContentColor = colors.text
+                    },
+                    navigationIcon = {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("editor_back_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = stringResource(R.string.hub_editor_back_cd),
+                                tint = colors.text
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = colors.background,
+                        scrolledContainerColor = colors.background,
+                        titleContentColor = colors.text
+                    )
                 )
-            )
+                if (editorScrollState.value > 0) {
+                    HorizontalDivider(thickness = 1.dp, color = colors.outline)
+                }
+            }
         }
     ) { innerPadding ->
         val actionBar: @Composable () -> Unit = {
@@ -955,9 +961,9 @@ internal fun InstanceEditorScreen(
                         .weight(1f)
                         .widthIn(max = 640.dp)
                         .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                        .verticalScroll(editorScrollState)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                 if (state.editingId != null && isEditingRunning) {
                     Text(
@@ -1075,7 +1081,7 @@ internal fun InstanceEditorScreen(
                     textStyle = monospaceStyle,
                     shape = fieldShape,
                     colors = fieldColors,
-                    minLines = 3,
+                    minLines = 2,
                     maxLines = 8,
                     isError = state.settingsJsonError != null,
                     supportingText = {

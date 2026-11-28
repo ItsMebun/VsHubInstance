@@ -260,6 +260,30 @@ Workspace note: No `.git` repository is initialized in `/app/applet` (GitHub pus
   - `compile_applet` + `gradle --no-daemon :app:assembleDebug` + `bash scripts/verify-apk.sh`: `BUILD SUCCESSFUL`, `All APK verifications PASSED` (`136` APK libs, `4-byte` zipalign OK, `app-debug.apk` = `220,352,880` bytes).
 - **Device Runtime `UNVERIFIED`**: Physical Android device execution of Kilo Code sidebar rendering, live Kilo chat/API calls over Android `ConnectivityManager` DNS, `python3`/`pip`/`uv` and compound task shell translation in live terminal/extensions, and touch drag of the custom half-width sidebar + synced rail.
 
+## Sidebar/Tab/Hub UI Polish, DNS Stability, Live Server, Python PET, File Sync & Caret Resync (`DONE` — Node/CI/JVM/APK verified; physical device runtime `UNVERIFIED`)
+- **Right-Half Void, Dead Sidebar Subheader, Extension Overlap, Hub Divider, Editor Tabs & Hover Tooltip (`workbench-mobile.css`, `workbench-mobile.js`, `mobile-defaults.json`, `HubActivity.kt`)**:
+  - Removed forced `left: 0 !important; width: 100vw !important;` on outer `.split-view-view:has(> .part.editor|panel)` and themed `.monaco-workbench .monaco-grid-view` to eliminate the `#272727` right-half gap; raised `minOpenSidebarWidthPx` floor to `176px`.
+  - Proxied `<= 2` visible `.composite.title` actions into `[data-vsc-role="sidebar-custom-actions"]` and collapsed redundant `.composite.title` rows when `[data-vsc-hide-title="true"]`.
+  - Forced `.extension-list-item > .details > .header-container` to single-row nowrap with `flex: 1 1 0%` name ellipsis and non-overlapping `.restart-required` / `.extension-restart-required-label` wrapping separately from `.footer`.
+  - Enlarged Editor Tabs (`44px` height, `min-width: 120px`, `padding: 0 34px 0 10px`, `tabs.experimental.fontSize: 14`), bounded `.editor-actions` to `max-width: 46vw`, raised `workbench.hover.delay` to `1800ms`, and added global `touchstart` hover tooltip dismissal (`dismissStaleHoverTooltips`).
+  - Lifted `editorScrollState` in `HubActivity.kt`, tightened vertical spacing, and rendered a `1dp` `HorizontalDivider` below `TopAppBar` when scrolled (`editorScrollState.value > 0`).
+- **Kilo Code Intermittent DNS Failure Mitigation (`ServerProcess.kt`, `ServerService.kt`, `preload-network-dns.js`)**:
+  - Updated `resolveSystemDnsServers` to prioritize `NET_CAPABILITY_INTERNET` + `NET_CAPABILITY_VALIDATED` networks and gate IPv6 DNS servers on non-link-local IPv6 addresses, lowered `resolv.conf`/`RES_OPTIONS` timeouts (`timeout:2 attempts:2 single-request-reopen ndots:0`), added `ConnectivityManager.NetworkCallback` in `ServerService.kt`, and added `syncResolvConfIfChanged()` + retry + bounded `300s` stale fallback (zero hardcoded DNS IPs) in `preload-network-dns.js`.
+- **Live Server (`ritwickdey.LiveServer`) & Python `pet` CLI/JSON-RPC (`preload-platform-shim.js`, `FolderPickerIpc.kt`, `WebViewConfigurator.kt`, `InstanceActivity.kt`)**:
+  - Guarded `os.networkInterfaces()` with loopback `127.0.0.1` fallback when Android netlink fails/returns empty; intercepted `xdg-open` / browser launchers to emit validated `http(s)` `open-url.req` IPC processed by `FolderPickerIpc` -> `InstanceActivity.openExternalBrowserUrl`; updated `WebViewConfigurator.shouldOpenUrlExternally` so loopback URLs on non-workbench ports (e.g. `:5500`) launch external browsers while keeping workbench and `*.localhost` webview frames inside WebView.
+  - Added Node `PET_SHIM_SCRIPT` interception for static/app-data `pet` (`--version`, `find [--json]`, and `Content-Length` JSON-RPC `server` supporting `configure`, `refresh` + `environment` notifications, `resolve`, `clear`) and exposed `VSCODIUM_IPC_DIR` in `RUNTIME_INHERITED_ENV_KEYS`.
+- **Workspace File Sync & Sidebar Resize / Caret Synchronization (`ServerProcess.kt`, `vscodium-folder-tracker/extension.js`, `workbench-mobile.js`, `preload-platform-shim.js`)**:
+  - Added `--file-watcher-polling=1000` in `ServerProcess.kt` plus workspace directory signature polling + clean active/background tab revert (`workbench.files.action.refreshFilesExplorer` & `workbench.action.files.revert` preserving dirty docs) on interval/focus/editor switch in `vscodium-folder-tracker/extension.js`.
+  - Wired debounced `resize`, `syncActiveInputCaret()`, `syncAllTouchScrollbars()`, and `vscodium-resize-sync` `postMessage` synchronization across `workbench-mobile.js` and `WEBVIEW_MOBILE_HELPER_FN` (including inner iframe `visualViewport` & `syncFrameActiveCaret()`).
+- **Verification**:
+  - `node --check` on `workbench-mobile.js`, `preload-platform-shim.js`, `preload-network-dns.js`, and `vscodium-folder-tracker/extension.js`: `PASS`.
+  - `node scripts/playwright-harness/verify-single-source.mjs` (`SINGLE_SOURCE_SYNC_OK`) & `VSCODIUM_SERVER_DIR=.cache/server-x64/1.143.17232 node scripts/verify-ci-guards.mjs` (`CI_GUARDS_PASS`: `37` settings, `221` CSS classes).
+  - Node behavioral checks (`ALL_BEHAVIORAL_CHECKS_PASS`: `os.networkInterfaces()`, `xdg-open` spawn/exec IPC, `pet` `--version`/`find --json`/JSON-RPC `configure`/`refresh`/`resolve`/`clear`, and `vscodium-folder-tracker` file sync).
+  - `gradle --no-daemon :app:testDebugUnitTest`: `BUILD SUCCESSFUL` (**65/65** unit/Robolectric tests passing: `ExampleRobolectricTest`: 14, `ExampleUnitTest`: 3, `InstanceHubTest`: 18, `VSCodiumImprovementsTest`: 30 including `testLiveServerIpcPetShimDnsResyncFileWatcherAndUiPolish`).
+  - `compile_applet`, `gradle --no-daemon :app:assembleDebug`, and `bash scripts/verify-apk.sh`: `BUILD SUCCESSFUL`, `All APK verifications PASSED` (`136` `arm64-v8a` libs verified, 4-byte zipaligned).
+- **Device Runtime `UNVERIFIED`**: Physical phone verification of sidebar/tab/extension/Hub visual fixes, Live Server browser launch from `"Go Live"`, Python interpreter discovery via `pet` shim, live Kilo DNS stability across network changes, agent file edit live tab refresh, and caret alignment during sidebar resize.
+
+
 
 
 

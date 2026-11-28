@@ -24,18 +24,19 @@ class FolderPickerIpc(
     private val ipcDir: File,
     private val onRequest: (requestId: String) -> Unit,
     private val onReturnToHub: (() -> Unit)?,
-    private val onActiveFolderReport: ((report: ActiveFolderReport) -> Unit)? = null
+    private val onActiveFolderReport: ((report: ActiveFolderReport) -> Unit)? = null,
+    private val onOpenExternalUrl: ((url: String) -> Unit)? = null
 ) {
     constructor(
         ipcDir: File,
         onRequest: (requestId: String) -> Unit,
         onReturnToHub: (() -> Unit)?
-    ) : this(ipcDir, onRequest, onReturnToHub, null)
+    ) : this(ipcDir, onRequest, onReturnToHub, null, null)
 
     constructor(
         ipcDir: File,
         onRequest: (requestId: String) -> Unit
-    ) : this(ipcDir, onRequest, null, null)
+    ) : this(ipcDir, onRequest, null, null, null)
 
     data class ActiveFolderReport(
         val folder: ActiveFolder?,
@@ -47,6 +48,7 @@ class FolderPickerIpc(
         private const val REQ_FILE = "pick-folder.req"
         private const val RES_FILE = "pick-folder.res"
         private const val RES_TMP_FILE = "pick-folder.res.tmp"
+        const val OPEN_URL_REQ_FILE = "open-url.req"
 
         const val ACTIVE_FOLDER_FILE = "active-folder.json"
         const val SESSION_EPOCH_FILE = "session-epoch.txt"
@@ -56,6 +58,7 @@ class FolderPickerIpc(
         const val MODE_DIALOG = "dialog"
         const val ACTION_PICK_FOLDER = "pickFolder"
         const val ACTION_RETURN_TO_HUB = "returnToHub"
+        const val ACTION_OPEN_URL = "openUrl"
 
         fun writeAtomicText(target: File, content: String) {
             target.parentFile?.mkdirs()
@@ -176,6 +179,7 @@ class FolderPickerIpc(
         ensureIpcDir()
 
         val targetFile = File(ipcDir, REQ_FILE)
+        val openUrlReqFile = File(ipcDir, OPEN_URL_REQ_FILE)
         val activeFolderFile = File(ipcDir, ACTIVE_FOLDER_FILE)
         val eventMask = FileObserver.CREATE or FileObserver.MOVED_TO or FileObserver.CLOSE_WRITE
 
@@ -188,6 +192,9 @@ class FolderPickerIpc(
                 if (targetFile.exists()) {
                     checkAndProcessRequest()
                 }
+                if (openUrlReqFile.exists()) {
+                    checkAndProcessOpenUrlRequest()
+                }
                 if (activeFolderFile.exists()) {
                     checkActiveFolderReport()
                 }
@@ -197,6 +204,7 @@ class FolderPickerIpc(
 
         scope.launch(Dispatchers.IO) {
             checkAndProcessRequest()
+            checkAndProcessOpenUrlRequest()
             checkActiveFolderReport()
         }
     }
@@ -223,6 +231,8 @@ class FolderPickerIpc(
         if (!currentPoller.isActive) return
         if (path == REQ_FILE) {
             checkAndProcessRequest()
+        } else if (path == OPEN_URL_REQ_FILE) {
+            checkAndProcessOpenUrlRequest()
         } else if (path == ACTIVE_FOLDER_FILE) {
             checkActiveFolderReport()
         }
@@ -332,6 +342,43 @@ class FolderPickerIpc(
         }
     }
 
+    private fun checkAndProcessOpenUrlRequest() {
+        val urlToOpen: String? = synchronized(lock) {
+            val reqFile = File(ipcDir, OPEN_URL_REQ_FILE)
+            if (!reqFile.exists()) return
+
+            val content = try {
+                reqFile.readText(Charsets.UTF_8)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to read open-url request file", e)
+                return
+            }
+
+            val parsedUrl = parseOpenUrlRequest(content)
+            if (parsedUrl == null) {
+                val ageMs = System.currentTimeMillis() - reqFile.lastModified()
+                if (ageMs in 0L..250L) {
+                    return
+                }
+                try {
+                    reqFile.delete()
+                } catch (_: Exception) {}
+                Log.w(TAG, "Ignored malformed open-url IPC request: $content")
+                return
+            }
+
+            try {
+                reqFile.delete()
+            } catch (_: Exception) {}
+            parsedUrl
+        }
+
+        if (urlToOpen != null) {
+            Log.i(TAG, "Received openUrl IPC request: $urlToOpen")
+            onOpenExternalUrl?.invoke(urlToOpen)
+        }
+    }
+
     private fun ensureIpcDir() {
         if (!ipcDir.exists()) {
             ipcDir.mkdirs()
@@ -349,6 +396,22 @@ class FolderPickerIpc(
             val id = json.optString("id").takeIf { it.isNotBlank() } ?: return null
             val action = json.optString("action", ACTION_PICK_FOLDER).ifBlank { ACTION_PICK_FOLDER }
             ParsedIpcRequest(id = id, action = action)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun parseOpenUrlRequest(jsonStr: String): String? {
+        return try {
+            val json = JSONObject(jsonStr)
+            val url = json.optString("url").trim()
+            if (url.isEmpty()) return null
+            val uri = java.net.URI(url)
+            val scheme = uri.scheme?.lowercase()
+            if ((scheme != "http" && scheme != "https") || uri.host.isNullOrBlank()) {
+                return null
+            }
+            url
         } catch (_: Exception) {
             null
         }
