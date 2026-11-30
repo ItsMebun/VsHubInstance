@@ -376,11 +376,11 @@
     {
       "tier": "T4",
       "package": "python",
-      "version": "3.14.10",
-      "filename": "python_3.14.10_aarch64.deb",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/p/python/python_3.14.10_aarch64.deb",
-      "sha256": "1a5a300c8d844f2c18a3bb61cafbffb2e93fba9a7106ebe967f06c9628d1e434",
-      "size_bytes": 4893180,
+      "version": "3.14.10-1",
+      "filename": "python_3.14.10-1_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/p/python/python_3.14.10-1_aarch64.deb",
+      "sha256": "ebb1206a033e314759725f9e006c9a2d6066040c302c1ba7fa2014038e94d673",
+      "size_bytes": 4890900,
       "license": "Python-2.0",
       "elf_mappings": {
         "./data/data/com.termux/files/usr/bin/python3.14": "libt_python3.so",
@@ -502,6 +502,19 @@
       "license": "BSD-3-Clause OR GPL-2.0-only",
       "elf_mappings": {
         "./data/data/com.termux/files/usr/lib/libzstd.so.1.6.0": "libt_zstd.so"
+      }
+    },
+    {
+      "tier": "T4",
+      "package": "libuuid",
+      "version": "2.42.4",
+      "filename": "libuuid_2.42.4_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libu/libuuid/libuuid_2.42.4_aarch64.deb",
+      "sha256": "ecbaab0afd7f4c2c84d687c8e4ba46794d71001866efc261a7015f663eec4e85",
+      "size_bytes": 15456,
+      "license": "BSD-3-Clause",
+      "elf_mappings": {
+        "./data/data/com.termux/files/usr/lib/libuuid.so": "libuuid.so"
       }
     },
     {

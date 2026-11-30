@@ -14,6 +14,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
@@ -79,6 +81,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
@@ -98,6 +101,7 @@ class InstanceActivity : ComponentActivity(),
     WebViewConfigurator.DiagnosticCopyHandler,
     WebViewConfigurator.ThemeColorHandler,
     WebViewConfigurator.DrawerStateHandler,
+    WebViewConfigurator.ImportActionHandler,
     WebViewConfigurator.PageFinishedHandler {
 
     companion object {
@@ -148,6 +152,35 @@ class InstanceActivity : ComponentActivity(),
                 ActiveFolder.Kind.WORKSPACE_FILE -> "$base?workspace=${Uri.encode(validPath)}&tkn=$token"
             }
         }
+
+        internal fun sanitizeImportSegment(raw: String?, fallback: String = "imported_item"): String {
+            val cleaned = (raw ?: "")
+                .replace('\u0000', '_')
+                .replace('/', '_')
+                .replace('\\', '_')
+                .trim()
+            if (cleaned.isEmpty() || cleaned == "." || cleaned == ".." ||
+                (cleaned.contains("..") && cleaned.all { it == '.' || it == '_' })
+            ) {
+                return fallback
+            }
+            return cleaned
+        }
+
+        internal fun resolveContainedImportDestination(workspaceCanonicalDir: File, relativeSegments: List<String>): File {
+            val cleanSegments = relativeSegments.map { sanitizeImportSegment(it) }
+            var current = workspaceCanonicalDir
+            for (seg in cleanSegments) {
+                current = File(current, seg)
+            }
+            val canonicalDest = current.canonicalFile
+            val rootPath = workspaceCanonicalDir.canonicalPath
+            val expectedPrefix = if (rootPath.endsWith(File.separator)) rootPath else rootPath + File.separator
+            if (!canonicalDest.path.startsWith(expectedPrefix)) {
+                throw SecurityException("Illegal import path traversal outside workspace: ${canonicalDest.path}")
+            }
+            return canonicalDest
+        }
     }
 
     private lateinit var instanceRecord: InstanceRecord
@@ -185,6 +218,8 @@ class InstanceActivity : ComponentActivity(),
     private var pendingFolderRequestId: String? = null
     private var awaitingPermissionForFolderRequest: Boolean = false
 
+    private var awaitingImportPicker: Boolean = false
+
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris: List<Uri>? ->
@@ -200,6 +235,22 @@ class InstanceActivity : ComponentActivity(),
             Log.e(TAG, "Failed to copy picked files to cache", e)
             callback.onReceiveValue(uris.toTypedArray())
         }
+    }
+
+    private val importFilesLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri>? ->
+        awaitingImportPicker = false
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        importFileUrisToWorkspace(uris)
+    }
+
+    private val importFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        awaitingImportPicker = false
+        if (treeUri == null) return@registerForActivityResult
+        importFolderTreeToWorkspace(treeUri)
     }
 
     private val folderPickerLauncher = registerForActivityResult(
@@ -621,7 +672,7 @@ class InstanceActivity : ComponentActivity(),
             val action = WebViewCrashGuard.decideResumeAction(
                 backgroundDurationMs = bgDuration,
                 hasLoadedWorkbench = currentLoadedUrl != null,
-                hasPendingExternalFlow = pendingFolderRequestId != null || filePathCallback != null
+                hasPendingExternalFlow = pendingFolderRequestId != null || filePathCallback != null || awaitingImportPicker
             )
             if (action != WebViewCrashGuard.ResumeAction.NONE) {
                 verifyHealthAfterResume(action)
@@ -806,6 +857,7 @@ class InstanceActivity : ComponentActivity(),
         val clipboardBridge = ClipboardBridge(this, sessionBridgeToken)
         val themeBridge = WebViewConfigurator.ThemeColorBridge(sessionBridgeToken, this)
         val drawerBridge = WebViewConfigurator.DrawerStateBridge(sessionBridgeToken, this)
+        val importBridge = WebViewConfigurator.ImportActionBridge(sessionBridgeToken, this)
         WebViewConfigurator.configure(
             webView = wv,
             fileChooserHandler = this,
@@ -819,7 +871,8 @@ class InstanceActivity : ComponentActivity(),
             keyInjector = keyInjector,
             pageFinishedHandler = this,
             isAppInitiatedNavigation = { appInitiatedNavigation },
-            workbenchPortProvider = { activePort }
+            workbenchPortProvider = { activePort },
+            importActionBridge = importBridge
         )
 
         if (activePort > 0) {
@@ -1023,10 +1076,203 @@ class InstanceActivity : ComponentActivity(),
         }
     }
 
+    override fun onRequestImportFiles() {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            try {
+                awaitingImportPicker = true
+                importFilesLauncher.launch(arrayOf("*/*"))
+            } catch (e: Exception) {
+                awaitingImportPicker = false
+                Log.e(TAG, "Failed to launch file import picker", e)
+                Toast.makeText(this, "Unable to open file picker", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    override fun onRequestImportFolder() {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            try {
+                awaitingImportPicker = true
+                importFolderLauncher.launch(AllFilesAccessHelper.buildInitialDocumentsTreeUri())
+            } catch (e: Exception) {
+                awaitingImportPicker = false
+                Log.e(TAG, "Failed to launch folder import picker", e)
+                Toast.makeText(this, "Unable to open folder picker", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    internal fun resolveActiveImportTargetDir(): File {
+        val ipcDir = InstanceStore.resolvePaths(this, instanceRecord).ipcDir
+        val report = FolderPickerIpc.readActiveFolderReport(ipcDir)
+        val active = report?.folder
+        val candidatePath: String? = when (active?.kind) {
+            ActiveFolder.Kind.FOLDER -> active.path
+            ActiveFolder.Kind.WORKSPACE_FILE -> File(active.path).parent
+            null -> {
+                val target = instanceRecord.resolveOpenTarget()
+                when (target?.kind) {
+                    ActiveFolder.Kind.FOLDER -> target.path
+                    ActiveFolder.Kind.WORKSPACE_FILE -> File(target.path).parent
+                    null -> null
+                }
+            }
+        }
+        if (!candidatePath.isNullOrBlank()) {
+            val dir = File(candidatePath)
+            if (dir.exists() && dir.isDirectory && dir.canWrite()) {
+                return dir.canonicalFile
+            }
+        }
+        return File(filesDir, "workspace").apply { mkdirs() }.canonicalFile
+    }
+
+    private fun queryDisplayName(uri: Uri, fallbackPrefix: String = "imported"): String {
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = cursor.getString(idx)
+                        if (!name.isNullOrBlank()) return sanitizeImportSegment(name, fallbackPrefix)
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        val tail = uri.lastPathSegment?.substringAfterLast('/')
+        return sanitizeImportSegment(tail, "${fallbackPrefix}_${System.currentTimeMillis()}")
+    }
+
+    private fun importFileUrisToWorkspace(uris: List<Uri>) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            var importedCount = 0
+            val targetRoot = resolveActiveImportTargetDir()
+            for (uri in uris) {
+                try {
+                    val cleanName = queryDisplayName(uri, "imported_file")
+                    val destFile = resolveContainedImportDestination(targetRoot, listOf(cleanName))
+                    destFile.parentFile?.mkdirs()
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(destFile).use { output ->
+                            input.copyTo(output)
+                        }
+                    } ?: continue
+                    importedCount++
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed importing URI $uri: ${e.message}")
+                }
+            }
+            withContext(Dispatchers.Main) {
+                val msg = if (importedCount > 0) {
+                    "Imported $importedCount file(s) to ${targetRoot.name}"
+                } else {
+                    "No files were imported"
+                }
+                Toast.makeText(this@InstanceActivity, msg, Toast.LENGTH_SHORT).show()
+                webView?.evaluateJavascript(
+                    "window.__vscodiumSyncMobileUi && window.__vscodiumSyncMobileUi();",
+                    null
+                )
+            }
+        }
+    }
+
+    private fun importFolderTreeToWorkspace(treeUri: Uri) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            var importedCount = 0
+            val targetRoot = resolveActiveImportTargetDir()
+            try {
+                val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+                var rootFolderName = "imported_folder"
+                contentResolver.query(
+                    rootDocUri,
+                    arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val raw = cursor.getString(0)
+                        if (!raw.isNullOrBlank()) {
+                            rootFolderName = sanitizeImportSegment(raw, rootFolderName)
+                        }
+                    }
+                }
+                val folderDest = resolveContainedImportDestination(targetRoot, listOf(rootFolderName))
+                folderDest.mkdirs()
+
+                val queue = ArrayDeque<Pair<String, List<String>>>()
+                queue.addLast(treeDocId to listOf(rootFolderName))
+                val maxFiles = 2000
+                val maxDepth = 16
+
+                while (queue.isNotEmpty() && importedCount < maxFiles) {
+                    val (docId, relSegments) = queue.removeFirst()
+                    if (relSegments.size > maxDepth) continue
+                    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+                    contentResolver.query(
+                        childrenUri,
+                        arrayOf(
+                            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                            DocumentsContract.Document.COLUMN_MIME_TYPE
+                        ),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                        val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                        val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                        while (cursor.moveToNext() && importedCount < maxFiles) {
+                            if (idIdx < 0 || nameIdx < 0) continue
+                            val childDocId = cursor.getString(idIdx) ?: continue
+                            val childName = sanitizeImportSegment(cursor.getString(nameIdx))
+                            val childMime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else ""
+                            val nextSegments = relSegments + childName
+                            val dest = resolveContainedImportDestination(targetRoot, nextSegments)
+                            if (childMime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                                dest.mkdirs()
+                                queue.addLast(childDocId to nextSegments)
+                            } else {
+                                dest.parentFile?.mkdirs()
+                                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId)
+                                contentResolver.openInputStream(docUri)?.use { input ->
+                                    FileOutputStream(dest).use { output ->
+                                        input.copyTo(output)
+                                    }
+                                } ?: continue
+                                importedCount++
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed importing folder tree $treeUri: ${e.message}")
+            }
+            withContext(Dispatchers.Main) {
+                val msg = if (importedCount > 0) {
+                    "Imported $importedCount file(s) to ${targetRoot.name}"
+                } else {
+                    "No files were imported from folder"
+                }
+                Toast.makeText(this@InstanceActivity, msg, Toast.LENGTH_SHORT).show()
+                webView?.evaluateJavascript(
+                    "window.__vscodiumSyncMobileUi && window.__vscodiumSyncMobileUi();",
+                    null
+                )
+            }
+        }
+    }
+
     private fun copyUriToCache(uri: Uri): Uri {
         val inputStream = contentResolver.openInputStream(uri) ?: return uri
-        val fileName = "upload_${System.currentTimeMillis()}_${uri.lastPathSegment ?: "file"}"
-        val cacheFile = File(cacheDir, fileName)
+        val cleanName = queryDisplayName(uri, "upload")
+        val batchDir = File(cacheDir, "uploads/${System.currentTimeMillis()}").apply { mkdirs() }
+        val cacheFile = File(batchDir, cleanName)
         inputStream.use { input -> FileOutputStream(cacheFile).use { output -> input.copyTo(output) } }
         return Uri.fromFile(cacheFile)
     }

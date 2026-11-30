@@ -39,6 +39,7 @@ object WebViewConfigurator {
     private const val TAG = "WebViewConfigurator"
     const val THEME_JS_INTERFACE_NAME = "VSCodiumThemeBridge"
     const val DRAWER_JS_INTERFACE_NAME = "VSCodiumDrawerBridge"
+    const val IMPORT_JS_INTERFACE_NAME = "VSCodiumImportBridge"
 
     interface FileChooserHandler {
         fun onShowFileChooser(
@@ -73,6 +74,11 @@ object WebViewConfigurator {
 
     interface DrawerStateHandler {
         fun onSidebarDrawerStateChanged(isOpen: Boolean)
+    }
+
+    interface ImportActionHandler {
+        fun onRequestImportFiles()
+        fun onRequestImportFolder()
     }
 
     class ThemeColorBridge(
@@ -115,6 +121,32 @@ object WebViewConfigurator {
         }
     }
 
+    class ImportActionBridge(
+        private val bridgeToken: String,
+        private val handler: ImportActionHandler
+    ) {
+        @JavascriptInterface
+        fun requestImportFiles(authToken: String?) {
+            if (!isAuthorized(authToken)) return
+            handler.onRequestImportFiles()
+        }
+
+        @JavascriptInterface
+        fun requestImportFolder(authToken: String?) {
+            if (!isAuthorized(authToken)) return
+            handler.onRequestImportFolder()
+        }
+
+        internal fun isAuthorized(authToken: String?): Boolean {
+            if (authToken.isNullOrEmpty() || authToken.length != bridgeToken.length) return false
+            var diff = 0
+            for (i in bridgeToken.indices) {
+                diff = diff or (authToken[i].code xor bridgeToken[i].code)
+            }
+            return diff == 0
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     fun configure(
         webView: WebView,
@@ -129,7 +161,8 @@ object WebViewConfigurator {
         keyInjector: WebKeyInjector? = null,
         pageFinishedHandler: PageFinishedHandler? = null,
         isAppInitiatedNavigation: (() -> Boolean)? = null,
-        workbenchPortProvider: (() -> Int)? = null
+        workbenchPortProvider: (() -> Int)? = null,
+        importActionBridge: ImportActionBridge? = null
     ) {
         val context = webView.context
 
@@ -183,6 +216,9 @@ object WebViewConfigurator {
         }
         if (keyInjector != null) {
             webView.addJavascriptInterface(keyInjector, WebKeyInjector.JS_INTERFACE_NAME)
+        }
+        if (importActionBridge != null) {
+            webView.addJavascriptInterface(importActionBridge, IMPORT_JS_INTERFACE_NAME)
         }
 
         installResponsiveDocumentStartScript(webView)

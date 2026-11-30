@@ -1785,6 +1785,138 @@ class VSCodiumImprovementsTest {
         assertFalse(trackerJs.contains("workbench.files.action.refreshFilesExplorer"))
         assertFalse(trackerJs.contains("showTextDocument"))
     }
+
+    @Test
+    fun testFloatingUiLayeringDiffHunksLiveServerTouchAndSidebarOverflow() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Floating UI Layering: modals, overlays, quick input, context view, dialogs must sit at z-index 2530–2595 (above drawer 60, webview 61, edge tab 65, rail 70)
+        val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+        assertTrue(mobileCss.contains("z-index: 2540 !important;"))
+        assertTrue(mobileCss.contains("z-index: 2570 !important;"))
+        assertTrue(mobileCss.contains("z-index: 2580 !important;"))
+        assertTrue(mobileCss.contains("z-index: 2590 !important;"))
+        assertTrue(mobileCss.contains("z-index: 2595 !important;"))
+        assertTrue(mobileCss.contains(".quick-input-widget"))
+        assertTrue(mobileCss.contains(".monaco-dialog-modal-block"))
+        assertTrue(mobileCss.contains(".monaco-hover"))
+
+        // 2. Editor actions bar in vertical view: row 1 next to tabs with horizontal scrolling
+        assertTrue(mobileCss.contains(".tabs-and-actions-container > .editor-toolbars"))
+        assertTrue(mobileCss.contains("overflow-x: auto !important;"))
+        assertTrue(mobileCss.contains("-webkit-overflow-scrolling: touch !important;"))
+        assertTrue(mobileCss.contains("max-width: min(50vw, 320px) !important;"))
+
+        // 3. Activity Bar and Pane Header overflow collapse/expand styling
+        assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-views-overflow"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-views-overflow-menu"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-role="pane-header-overflow"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-role="pane-header-overflow-menu"]"""))
+
+        // 4. Mobile JS: Import File button injection, touch-to-mouseup direct dispatch for Live Server context menu, and pane header overflow layout
+        val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+        assertTrue(mobileJs.contains("ensureImportFileAction"))
+        assertTrue(mobileJs.contains("import-action-item"))
+        assertTrue(mobileJs.contains("togglePaneHeaderImportMenu"))
+        assertTrue(mobileJs.contains("layoutPaneHeaderActionsOverflow"))
+        assertTrue(mobileJs.contains("layoutAllPaneHeaderActionsOverflow"))
+        assertTrue(mobileJs.contains("layoutCustomSidebarViewsOverflow"))
+        assertTrue(mobileJs.contains("__vscTouchDispatchWired"))
+        assertTrue(mobileJs.contains("new MouseEvent('mouseup'"))
+
+        // 5. Preload Platform Shim: diff code pre exemption, diff container fluidity, isDiffOrCollapsibleEl guard, gio open support, and streaming workbench.js patch
+        val shimJs = context.assets.open("shim/preload-platform-shim.js").bufferedReader().use { it.readText() }
+        assertTrue(shimJs.contains("details pre, [class*=\"diff\" i] pre, [data-diff] pre, [data-diffs] pre"))
+        assertTrue(shimJs.contains("max-height: none !important; overflow-y: visible !important;"))
+        assertTrue(shimJs.contains("diffs-container, [data-diff], [data-diffs], [class*=\"diff\" i]"))
+        assertTrue(shimJs.contains("isDiffOrCollapsibleEl"))
+        assertTrue(shimJs.contains("'gio'"))
+        assertTrue(shimJs.contains("patchWorkbenchJsStreamResponse"))
+        assertTrue(shimJs.contains("4096"))
+    }
+
+    @Test
+    fun testPolishImportBridgeLayeringResizeHysteresisAndCompressionGuard() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Native ImportActionBridge authorization & workspace containment helpers
+        assertEquals("VSCodiumImportBridge", WebViewConfigurator.IMPORT_JS_INTERFACE_NAME)
+        var requestedFiles = 0
+        var requestedFolders = 0
+        val bridge = WebViewConfigurator.ImportActionBridge(
+            bridgeToken = "secret-import-token-1234",
+            handler = object : WebViewConfigurator.ImportActionHandler {
+                override fun onRequestImportFiles() { requestedFiles++ }
+                override fun onRequestImportFolder() { requestedFolders++ }
+            }
+        )
+        assertFalse(bridge.isAuthorized(null))
+        assertFalse(bridge.isAuthorized(""))
+        assertFalse(bridge.isAuthorized("secret-import-token-123"))
+        assertFalse(bridge.isAuthorized("wrong-import-token-12345"))
+        assertTrue(bridge.isAuthorized("secret-import-token-1234"))
+
+        bridge.requestImportFiles("wrong-token")
+        bridge.requestImportFolder("wrong-token")
+        assertEquals(0, requestedFiles)
+        assertEquals(0, requestedFolders)
+
+        bridge.requestImportFiles("secret-import-token-1234")
+        bridge.requestImportFolder("secret-import-token-1234")
+        assertEquals(1, requestedFiles)
+        assertEquals(1, requestedFolders)
+
+        assertEquals("imported_item", InstanceActivity.sanitizeImportSegment("../.."))
+        assertEquals("imported_item", InstanceActivity.sanitizeImportSegment(".."))
+        assertEquals("imported_item", InstanceActivity.sanitizeImportSegment("."))
+        assertEquals(".gitignore", InstanceActivity.sanitizeImportSegment(".gitignore"))
+        assertEquals("__init__.py", InstanceActivity.sanitizeImportSegment("__init__.py"))
+        assertEquals("a_b.txt", InstanceActivity.sanitizeImportSegment("a/b.txt"))
+        val tempWorkspace = java.nio.file.Files.createTempDirectory("vsc_import_test").toFile()
+        try {
+            val dest = InstanceActivity.resolveContainedImportDestination(
+                tempWorkspace,
+                listOf("sub/dir", "../escape", "hello.py")
+            )
+            assertTrue(dest.canonicalPath.startsWith(tempWorkspace.canonicalPath + java.io.File.separator))
+            assertEquals("hello.py", dest.name)
+        } finally {
+            tempWorkspace.deleteRecursively()
+        }
+
+        // 2. CSS: Floating UI top-layer widgets, portrait Editor Actions Bar non-clipping, expanded pane-header actions
+        val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+        assertTrue(mobileCss.contains(".overflowingContentWidgets > div"))
+        assertTrue(mobileCss.contains(".context-view.fixed"))
+        assertTrue(mobileCss.contains(".action-widget"))
+        assertTrue(mobileCss.contains(".action-list-submenu-panel"))
+        assertTrue(mobileCss.contains(".monaco-select-box-dropdown-container"))
+        assertTrue(mobileCss.contains("overflow-x: clip !important;"))
+        assertTrue(mobileCss.contains(".tabs-and-actions-container.wrapping .editor-toolbars"))
+        assertTrue(mobileCss.contains("position: static !important;"))
+        assertTrue(mobileCss.contains("max-width: min(46vw, 240px) !important;"))
+        assertTrue(mobileCss.contains(".monaco-pane-view .pane.expanded > .pane-header > .actions"))
+
+        // 3. JS: Native/browser import bridge, resize hysteresis intrinsic title fix, 110ms ActionMenuItem guard, rail clearance
+        val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+        assertTrue(mobileJs.contains("VSCodiumImportBridge"))
+        assertTrue(mobileJs.contains("uploadImportedFileList"))
+        assertTrue(mobileJs.contains("/__vscodium_import"))
+        assertTrue(mobileJs.contains("titleEl.style.flex = '0 0 auto'"))
+        assertTrue(mobileJs.contains("view.__vscOpenedAt"))
+        assertTrue(mobileJs.contains("110 - elapsedSinceOpen"))
+        assertTrue(mobileJs.contains("Math.round(overrideWidth) - 28"))
+
+        // 4. Shim: Radix/accordion diff exemption, uncompressed stream/HTML patching, authenticated import endpoint
+        val shimJs = context.assets.open("shim/preload-platform-shim.js").bufferedReader().use { it.readText() }
+        assertTrue(shimJs.contains("[data-radix-collapsible-content]"))
+        assertTrue(shimJs.contains("[data-state=\"open\"]"))
+        assertTrue(shimJs.contains("cur.nodeType === 3"))
+        assertTrue(shimJs.contains("delete req.headers['accept-encoding']"))
+        assertTrue(shimJs.contains("handleWorkspaceImportRequest"))
+        assertTrue(shimJs.contains("writeImportedFilesToWorkspace"))
+        assertTrue(shimJs.contains("sanitizeImportRelativePath"))
+    }
 }
 
 

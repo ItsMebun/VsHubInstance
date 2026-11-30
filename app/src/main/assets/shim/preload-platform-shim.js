@@ -1019,7 +1019,7 @@
       };
     }
 
-    const BROWSER_OPENERS = new Set(['xdg-open', 'x-www-browser', 'sensible-browser', 'gnome-open', 'kde-open']);
+    const BROWSER_OPENERS = new Set(['xdg-open', 'x-www-browser', 'sensible-browser', 'gnome-open', 'kde-open', 'gio']);
 
     function resolveXdgOpenUrl(file, args) {
       if (!file || typeof file !== 'string') return null;
@@ -1028,7 +1028,7 @@
       for (const a of list) {
         if (typeof a !== 'string') continue;
         const trimmed = a.trim();
-        if (!trimmed || trimmed.startsWith('-')) continue;
+        if (!trimmed || trimmed.startsWith('-') || trimmed === 'open') continue;
         try {
           const u = new URL(trimmed);
           if (u.protocol === 'http:' || u.protocol === 'https:') {
@@ -1255,9 +1255,14 @@
       };
 
       const envObj = (options && options.env) || process.env;
-      const xdgShellMatch = trimmed.match(/^(?:\/usr\/bin\/)?(?:xdg-open|x-www-browser|sensible-browser)\s+(['"]?)(https?:\/\/[^\s'"]+)\1(?:\s*>.*)?$/);
+      const xdgShellMatch = trimmed.match(/^(?:nohup\s+)?(?:\/usr\/(?:local\/)?bin\/)?(?:xdg-open|x-www-browser|sensible-browser|gnome-open|kde-open|gio\s+open)\s+(?:--?[^\s]+\s+)*(['"]?)(https?:\/\/[^\s'"]+)\1(?:\s*&|\s*>.*)*$/);
       if (xdgShellMatch) {
         emitOpenUrlIpc(xdgShellMatch[2], envObj);
+        return ':';
+      }
+      const generalOpenMatch = trimmed.match(/(?:xdg-open|x-www-browser|sensible-browser|gnome-open|kde-open|gio\s+open)\s+(?:--?[^\s]+\s+)*(['"]?)(https?:\/\/[^\s'"]+)\1/);
+      if (generalOpenMatch) {
+        emitOpenUrlIpc(generalOpenMatch[2], envObj);
         return ':';
       }
 
@@ -1814,11 +1819,16 @@
 
         const WEBVIEW_MOBILE_CSS = [
           '/* VSCodium mobile responsive extension webview styles (D2, D3, D10) */',
-          'html, body { max-width: 100%; overflow-x: hidden; box-sizing: border-box; }',
+          'html, body { max-width: 100%; overflow-x: hidden; overflow-x: clip; box-sizing: border-box; }',
           'html, body, div, span, p, pre, code, textarea, input { -webkit-text-size-adjust: 100% !important; text-size-adjust: 100% !important; }',
           'textarea, input { font-family: inherit; }',
           'pre, code, kbd, samp { max-width: 100%; }',
           'pre { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-height: 45vh; overflow-y: auto; }',
+          'details pre, [class*="diff" i] pre, [data-diff] pre, [data-diffs] pre { max-height: none !important; overflow-y: visible !important; }',
+          '[data-radix-collapsible-content] pre, [data-state="open"] pre, [class*="accordion" i] pre, [class*="collapsible" i] pre { max-height: none !important; overflow-y: visible !important; }',
+          'diffs-container, [data-diff], [data-diffs], [class*="diff" i] { max-width: 100% !important; min-width: 0 !important; }',
+          '[data-radix-collapsible-content], [data-radix-accordion-item], [class*="accordion" i], [class*="collapsible" i] { max-width: 100% !important; min-width: 0 !important; }',
+          'details[data-diff], details[data-diffs], [class*="diff" i] details { max-width: 100% !important; }',
           '[role="alert"], .error, [class*="error" i], [data-vsc-error-box="true"] {',
           '  max-width: 100% !important;',
           '  box-sizing: border-box !important;',
@@ -1905,6 +1915,19 @@ function __vscodiumAdaptMobileWebview(doc, win) {
       if (s === 'transparent') return true;
       var m = s.match(/^rgba?\\(\\d+,\\d+,\\d+,([0-9.]+)\\)$/);
       return !!(m && parseFloat(m[1]) <= 0.05);
+    };
+    var isDiffOrCollapsibleEl = function(el) {
+      var cur = el;
+      if (cur && cur.nodeType === 3) {
+        cur = cur.parentElement || cur.parentNode;
+      }
+      if (!cur) return false;
+      if (typeof cur.closest === 'function') {
+        return !!cur.closest(
+          'details, summary, [aria-expanded], [data-state="open"], [data-state="closed"], [data-radix-collapsible-content], [data-radix-accordion-item], [class*="diff" i], [class*="accordion" i], [class*="collapsible" i], [class*="file-change" i], [data-diff], [data-diffs], .diffs-container'
+        );
+      }
+      return false;
     };
     var syncOneTextareaOverlay = function(ta) {
       if (!win || typeof win.getComputedStyle !== 'function' || !ta || !ta.isConnected) return;
@@ -2046,6 +2069,7 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           var bestScore = -1;
           for (var i = 0; i < candidates.length; i++) {
             var parent = candidates[i];
+            if (isDiffOrCollapsibleEl(parent)) continue;
             if (!parent.children || parent.children.length < 2 || parent.children.length > 3) continue;
             var cs = win ? win.getComputedStyle(parent) : null;
             if (!cs || (cs.display !== 'flex' && cs.display !== 'grid')) continue;
@@ -2077,6 +2101,7 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           var barCandidates = doc.querySelectorAll('div, header, nav, section, [role="toolbar"]');
           for (var tbIdx = 0; tbIdx < barCandidates.length; tbIdx++) {
             var barEl = barCandidates[tbIdx];
+            if (isDiffOrCollapsibleEl(barEl)) continue;
             if (barEl.hasAttribute('data-vsc-webview-nav') || barEl.hasAttribute('data-vsc-webview-split')) continue;
             var barCs = win ? win.getComputedStyle(barEl) : null;
             if (!barCs || (barCs.display !== 'flex' && barCs.display !== 'inline-flex')) continue;
@@ -2194,7 +2219,10 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           handleResizeSync();
         }
       });
-      var reAdapt = function() {
+      var reAdapt = function(ev) {
+        if (ev && ev.target && isDiffOrCollapsibleEl(ev.target)) {
+          return;
+        }
         setTimeout(runLayoutAdapt, 80);
         setTimeout(runLayoutAdapt, 280);
       };
@@ -2241,6 +2269,90 @@ function __vscodiumAdaptMobileWebview(doc, win) {
 
         const PRE_STATIC_RE = /^\/[^/]+\/static\/out\/vs\/workbench\/contrib\/webview\/browser\/pre\/.*$/;
         const WEBVIEW_HOST_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.localhost(?::\d+)?$/i;
+
+        function patchWorkbenchJsStreamResponse(res) {
+          const origSetHeader = res.setHeader.bind(res);
+          const origWriteHead = res.writeHead.bind(res);
+          const origWrite = res.write.bind(res);
+          const origEnd = res.end.bind(res);
+
+          const target = 'i=this.contentDimension.width-e-t;';
+          const replacement = 'i=(this.partId==="workbench.parts.sidebar"&&this.contentDimension.width<=1024)?4096:(this.contentDimension.width-e-t);';
+          const TAIL_LEN = 512;
+
+          let found = false;
+          let tail = '';
+          let intercepted = false;
+
+          res.setHeader = function(name, value) {
+            if (typeof name === 'string' && name.toLowerCase() === 'content-length') {
+              return;
+            }
+            return origSetHeader(name, value);
+          };
+
+          res.writeHead = function(statusCode, statusMessage, headersObj) {
+            let msg = statusMessage;
+            let hdrs = headersObj;
+            if (typeof statusMessage === 'object' && statusMessage !== null) {
+              hdrs = statusMessage;
+              msg = undefined;
+            }
+            if (statusCode === 200) {
+              intercepted = true;
+              if (hdrs) {
+                delete hdrs['Content-Length'];
+                delete hdrs['content-length'];
+              }
+              res.removeHeader('content-length');
+            }
+            if (msg !== undefined) {
+              return origWriteHead.call(res, statusCode, msg, hdrs);
+            }
+            return hdrs ? origWriteHead.call(res, statusCode, hdrs) : origWriteHead.call(res, statusCode);
+          };
+
+          res.write = function(chunk, encoding, cb) {
+            if (!intercepted || !chunk) {
+              return origWrite.apply(res, arguments);
+            }
+            const chunkStr = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+            let str = tail + chunkStr;
+            if (!found && str.includes(target)) {
+              str = str.replace(target, replacement);
+              found = true;
+            }
+            if (str.length > TAIL_LEN) {
+              const emit = str.slice(0, str.length - TAIL_LEN);
+              tail = str.slice(str.length - TAIL_LEN);
+              return origWrite.call(res, Buffer.from(emit, 'utf8'), typeof encoding === 'function' ? encoding : cb);
+            } else {
+              tail = str;
+              if (typeof encoding === 'function') encoding();
+              else if (typeof cb === 'function') cb();
+              return true;
+            }
+          };
+
+          res.end = function(chunk, encoding, cb) {
+            if (!intercepted) {
+              return origEnd.apply(res, arguments);
+            }
+            let str = tail;
+            if (chunk && typeof chunk !== 'function') {
+              const chunkStr = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+              str += chunkStr;
+            }
+            if (!found && str.includes(target)) {
+              str = str.replace(target, replacement);
+              found = true;
+            }
+            const buf = Buffer.from(str, 'utf8');
+            if (typeof chunk === 'function') return origEnd.call(res, buf, chunk);
+            if (typeof encoding === 'function') return origEnd.call(res, buf, encoding);
+            return origEnd.call(res, buf, cb);
+          };
+        }
 
         function bufferAndPatchHtmlResponse(res, transformFn) {
           const origSetHeader = res.setHeader.bind(res);
@@ -2321,6 +2433,261 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           };
         }
 
+        function parseCookieMap(cookieHeader) {
+          const out = Object.create(null);
+          if (typeof cookieHeader !== 'string' || !cookieHeader) return out;
+          const parts = cookieHeader.split(';');
+          for (let i = 0; i < parts.length; i++) {
+            const p = parts[i];
+            const eq = p.indexOf('=');
+            if (eq === -1) continue;
+            const k = p.slice(0, eq).trim();
+            const v = p.slice(eq + 1).trim();
+            if (k) {
+              try {
+                out[k] = decodeURIComponent(v);
+              } catch (_) {
+                out[k] = v;
+              }
+            }
+          }
+          return out;
+        }
+
+        function extractRequestToken(req) {
+          if (!req) return '';
+          const hdrs = req.headers || {};
+          const hdrTok = hdrs['x-vscode-token'] || hdrs['vscode-tkn'];
+          if (typeof hdrTok === 'string' && hdrTok.trim()) {
+            return hdrTok.trim();
+          }
+          const rawUrl = req.url || '';
+          const qIdx = rawUrl.indexOf('?');
+          if (qIdx !== -1) {
+            try {
+              const qs = new URLSearchParams(rawUrl.slice(qIdx + 1));
+              const qTok = qs.get('tkn');
+              if (qTok && qTok.trim()) return qTok.trim();
+            } catch (_) {}
+          }
+          const cookies = parseCookieMap(hdrs.cookie || '');
+          if (cookies['vscode-tkn']) return String(cookies['vscode-tkn']).trim();
+          return '';
+        }
+
+        function constantTimeTokenEquals(a, b) {
+          if (typeof a !== 'string' || typeof b !== 'string' || !a || a.length !== b.length) return false;
+          try {
+            const crypto = require('crypto');
+            return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+          } catch (_) {
+            let diff = 0;
+            for (let i = 0; i < a.length; i++) {
+              diff |= (a.charCodeAt(i) ^ b.charCodeAt(i));
+            }
+            return diff === 0;
+          }
+        }
+
+        function isLoopbackRemoteAddress(addr) {
+          if (!addr) return true;
+          const s = String(addr).trim();
+          return s === '127.0.0.1' || s === '::1' || s === '::ffff:127.0.0.1';
+        }
+
+        function resolveActiveWorkspaceRoot(options) {
+          const opts = options || {};
+          if (opts.workspaceRoot && fs.existsSync(opts.workspaceRoot)) {
+            return fs.realpathSync(opts.workspaceRoot);
+          }
+          const ipcDir = opts.ipcDir || process.env.VSCODIUM_IPC_DIR || '';
+          if (ipcDir) {
+            try {
+              const reportPath = path.join(ipcDir, 'active-folder.json');
+              if (fs.existsSync(reportPath)) {
+                const parsed = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+                if (parsed && typeof parsed.path === 'string' && parsed.path.startsWith('/')) {
+                  if (parsed.kind === 'folder' && fs.existsSync(parsed.path) && fs.statSync(parsed.path).isDirectory()) {
+                    return fs.realpathSync(parsed.path);
+                  }
+                  if (parsed.kind === 'workspaceFile') {
+                    const wsDir = path.dirname(parsed.path);
+                    if (fs.existsSync(wsDir) && fs.statSync(wsDir).isDirectory()) {
+                      return fs.realpathSync(wsDir);
+                    }
+                  }
+                }
+              }
+            } catch (_) {}
+          }
+          const candidates = [
+            process.env.VSCODIUM_APP_WORKSPACE_DIR,
+            process.env.HOME ? path.join(process.env.HOME, 'workspace') : null
+          ].filter(Boolean);
+          for (const dir of candidates) {
+            try {
+              if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+                return fs.realpathSync(dir);
+              }
+            } catch (_) {}
+          }
+          return null;
+        }
+
+        function sanitizeImportRelativePath(rawRel) {
+          if (typeof rawRel !== 'string') return null;
+          const trimmed = rawRel.trim();
+          if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\')) return null;
+          if (trimmed.startsWith('/') || /^[A-Za-z]:/.test(trimmed)) return null;
+          const parts = trimmed.split('/');
+          const clean = [];
+          for (let i = 0; i < parts.length; i++) {
+            const seg = parts[i].trim();
+            if (!seg || seg === '.' || seg === '..') return null;
+            clean.push(seg);
+          }
+          if (clean.length === 0) return null;
+          return clean.join(path.sep);
+        }
+
+        function writeImportedFilesToWorkspace(workspaceRoot, files) {
+          if (!workspaceRoot || !fs.existsSync(workspaceRoot)) {
+            throw new Error('Active workspace directory is unavailable.');
+          }
+          if (!Array.isArray(files) || files.length === 0) {
+            throw new Error('No files supplied for import.');
+          }
+          if (files.length > 2000) {
+            throw new Error('Too many files in single import request.');
+          }
+          const realRoot = fs.realpathSync(workspaceRoot);
+          const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : (realRoot + path.sep);
+          const writtenPaths = [];
+
+          for (let i = 0; i < files.length; i++) {
+            const item = files[i];
+            if (!item || typeof item !== 'object') {
+              throw new Error('Invalid file entry.');
+            }
+            const cleanRel = sanitizeImportRelativePath(item.relativePath || item.name);
+            if (!cleanRel) {
+              throw new Error('Rejected unsafe relative path.');
+            }
+            const destPath = path.resolve(realRoot, cleanRel);
+            if (!destPath.startsWith(rootPrefix)) {
+              throw new Error('Path traversal outside workspace root rejected.');
+            }
+            // Verify deepest existing ancestor is contained inside realRoot (blocks symlink escapes).
+            let probe = path.dirname(destPath);
+            while (probe && probe.length >= realRoot.length) {
+              if (fs.existsSync(probe)) {
+                const realProbe = fs.realpathSync(probe);
+                if (realProbe !== realRoot && !realProbe.startsWith(rootPrefix)) {
+                  throw new Error('Symlink ancestor outside workspace root rejected.');
+                }
+                break;
+              }
+              const parentProbe = path.dirname(probe);
+              if (parentProbe === probe) break;
+              probe = parentProbe;
+            }
+            if (fs.existsSync(destPath) && fs.lstatSync(destPath).isSymbolicLink()) {
+              throw new Error('Refusing to overwrite symlink during import.');
+            }
+            const b64 = typeof item.contentBase64 === 'string' ? item.contentBase64 : '';
+            const buf = Buffer.from(b64, 'base64');
+            if (buf.length > 25 * 1024 * 1024) {
+              throw new Error('Imported file exceeds 25 MB limit.');
+            }
+            fs.mkdirSync(path.dirname(destPath), { recursive: true });
+            fs.writeFileSync(destPath, buf);
+            writtenPaths.push(cleanRel.split(path.sep).join('/'));
+          }
+
+          return {
+            ok: true,
+            workspaceDir: realRoot,
+            importedCount: writtenPaths.length,
+            paths: writtenPaths
+          };
+        }
+
+        function sendJsonResponse(res, statusCode, payload) {
+          const body = JSON.stringify(payload);
+          res.writeHead(statusCode, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': Buffer.byteLength(body, 'utf8'),
+            'Cache-Control': 'no-store'
+          });
+          res.end(body);
+        }
+
+        function handleWorkspaceImportRequest(req, res, options) {
+          if (!req || req.method !== 'POST') {
+            sendJsonResponse(res, 405, { ok: false, error: 'Method Not Allowed' });
+            return;
+          }
+          const remoteAddr = req.socket && req.socket.remoteAddress;
+          if (!isLoopbackRemoteAddress(remoteAddr)) {
+            sendJsonResponse(res, 403, { ok: false, error: 'Forbidden' });
+            return;
+          }
+          const expectedToken = (options && options.expectedToken !== undefined)
+            ? options.expectedToken
+            : getExpectedServerToken();
+          if (expectedToken) {
+            const supplied = extractRequestToken(req);
+            if (!constantTimeTokenEquals(supplied, expectedToken)) {
+              sendJsonResponse(res, 403, { ok: false, error: 'Unauthorized import token' });
+              return;
+            }
+          }
+
+          const MAX_BODY_BYTES = 32 * 1024 * 1024;
+          const chunks = [];
+          let totalBytes = 0;
+          let aborted = false;
+
+          req.on('data', function(chunk) {
+            if (aborted) return;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+            totalBytes += buf.length;
+            if (totalBytes > MAX_BODY_BYTES) {
+              aborted = true;
+              sendJsonResponse(res, 413, { ok: false, error: 'Import payload too large' });
+              return;
+            }
+            chunks.push(buf);
+          });
+
+          req.on('end', function() {
+            if (aborted) return;
+            try {
+              const raw = Buffer.concat(chunks).toString('utf8');
+              const body = JSON.parse(raw || '{}');
+              const workspaceRoot = resolveActiveWorkspaceRoot(options);
+              if (!workspaceRoot) {
+                sendJsonResponse(res, 400, { ok: false, error: 'No active workspace directory found' });
+                return;
+              }
+              const result = writeImportedFilesToWorkspace(workspaceRoot, body.files);
+              sendJsonResponse(res, 200, result);
+            } catch (err) {
+              sendJsonResponse(res, 400, {
+                ok: false,
+                error: (err && err.message) ? err.message : 'Import failed'
+              });
+            }
+          });
+
+          req.on('error', function() {
+            if (!aborted) {
+              aborted = true;
+              sendJsonResponse(res, 400, { ok: false, error: 'Request stream error' });
+            }
+          });
+        }
+
         function wrapRequestListener(listener) {
           if (typeof listener !== 'function') return listener;
           return function patchedHttpListener(req, res) {
@@ -2328,6 +2695,10 @@ function __vscodiumAdaptMobileWebview(doc, win) {
             const qIdx = rawUrl.indexOf('?');
             const pathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
             const host = (req && req.headers && req.headers.host) || '';
+
+            if (pathname === '/__vscodium_import' || pathname.endsWith('/__vscodium_import')) {
+              return handleWorkspaceImportRequest(req, res);
+            }
 
             // Supply connection token cookie ONLY for isolated *.localhost subdomain requests to
             // the public static webview harness assets (cookies on 127.0.0.1 do not span *.localhost).
@@ -2340,8 +2711,15 @@ function __vscodiumAdaptMobileWebview(doc, win) {
                 }
               }
               if (req.method === 'GET' && pathname.endsWith('/pre/index.html')) {
+                if (req.headers) delete req.headers['accept-encoding'];
                 bufferAndPatchHtmlResponse(res, patchWebviewPreIndexHtml);
               }
+              return listener.call(this, req, res);
+            }
+
+            if (req && req.method === 'GET' && pathname.endsWith('/out/vs/code/browser/workbench/workbench.js')) {
+              if (req.headers) delete req.headers['accept-encoding'];
+              patchWorkbenchJsStreamResponse(res);
               return listener.call(this, req, res);
             }
 
@@ -2349,6 +2727,7 @@ function __vscodiumAdaptMobileWebview(doc, win) {
               return listener.call(this, req, res);
             }
 
+            if (req.headers) delete req.headers['accept-encoding'];
             const port = (req.socket && req.socket.localPort) ||
               parseInt(process.env.VSCODIUM_SERVER_PORT || '0', 10) || 0;
             if (port > 0) {
@@ -2402,6 +2781,11 @@ function __vscodiumAdaptMobileWebview(doc, win) {
         Object.defineProperty(http, '__vscodiumWebviewPatched', { value: true });
         if (typeof globalThis !== 'undefined') {
           globalThis.__vscodiumPatchWebviewPreIndexHtml = patchWebviewPreIndexHtml;
+          globalThis.__vscodiumPatchWorkbenchJsStreamResponse = patchWorkbenchJsStreamResponse;
+          globalThis.__vscodiumHandleWorkspaceImportRequest = handleWorkspaceImportRequest;
+          globalThis.__vscodiumResolveActiveWorkspaceRoot = resolveActiveWorkspaceRoot;
+          globalThis.__vscodiumWriteImportedFilesToWorkspace = writeImportedFilesToWorkspace;
+          globalThis.__vscodiumWrapRequestListener = wrapRequestListener;
         }
       }
     } catch (err) {
@@ -2419,6 +2803,11 @@ function __vscodiumAdaptMobileWebview(doc, win) {
       findPtySoPath,
       WorkerAsChildProcess,
       patchWebviewPreIndexHtml: globalThis.__vscodiumPatchWebviewPreIndexHtml || null,
+      patchWorkbenchJsStreamResponse: globalThis.__vscodiumPatchWorkbenchJsStreamResponse || null,
+      handleWorkspaceImportRequest: globalThis.__vscodiumHandleWorkspaceImportRequest || null,
+      resolveActiveWorkspaceRoot: globalThis.__vscodiumResolveActiveWorkspaceRoot || null,
+      writeImportedFilesToWorkspace: globalThis.__vscodiumWriteImportedFilesToWorkspace || null,
+      wrapRequestListener: globalThis.__vscodiumWrapRequestListener || null,
       shimFile: __filename
     }, globalThis.__vscodiumSpawnHelpers || {});
   }

@@ -183,6 +183,9 @@
   }
 
   function closeSidebarDrawer(reason) {
+    closeSidebarViewsOverflowMenu();
+    closePaneHeaderOverflowMenu();
+    closePaneHeaderImportMenu();
     var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
     if (sidebar) {
       sidebar.style.transition = '';
@@ -360,59 +363,686 @@
     }
   }
 
-  function syncCustomSidebarViews(viewsStrip) {
+  function getDrawerChromeMountParent() {
+    return document.querySelector('.monaco-workbench') || document.body;
+  }
+
+  function closeSidebarViewsOverflowMenu() {
+    var existingMenu = document.querySelector('[data-vsc-role="sidebar-views-overflow-menu"]');
+    if (existingMenu) {
+      try { existingMenu.remove(); } catch (_) {}
+    }
+    var overflowBtn = document.querySelector('[data-vsc-role="sidebar-views-overflow"]');
+    if (overflowBtn) {
+      overflowBtn.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  function createViewButtonIconSpan(meta) {
+    var iconSpan = document.createElement('span');
+    iconSpan.setAttribute('aria-hidden', 'true');
+    if (meta.iconClass) {
+      iconSpan.className = meta.iconClass;
+    }
+    if (meta.backgroundImage) iconSpan.style.backgroundImage = meta.backgroundImage;
+    if (meta.webkitMaskImage) iconSpan.style.webkitMaskImage = meta.webkitMaskImage;
+    if (meta.maskImage) iconSpan.style.maskImage = meta.maskImage;
+    if (!iconSpan.classList.contains('codicon') &&
+        !iconSpan.style.backgroundImage &&
+        !iconSpan.style.maskImage &&
+        !iconSpan.style.webkitMaskImage) {
+      iconSpan.textContent = meta.fallbackText || '•';
+    }
+    return iconSpan;
+  }
+
+  function populateSidebarViewsOverflowMenu(menu, viewsStrip) {
+    if (!menu || !viewsStrip) return;
+    menu.textContent = '';
+    var overflowedBtns = viewsStrip.querySelectorAll('[data-vsc-role="sidebar-view-btn"][data-vsc-overflowed="true"]');
+    for (var i = 0; i < overflowedBtns.length; i++) {
+      (function(srcBtn) {
+        var meta = srcBtn.__vscViewMeta || {};
+        var itemBtn = document.createElement('button');
+        itemBtn.type = 'button';
+        itemBtn.setAttribute('role', 'menuitem');
+        itemBtn.setAttribute('data-vsc-role', 'sidebar-views-overflow-item');
+        if (srcBtn.getAttribute('data-vsc-active') === 'true') {
+          itemBtn.setAttribute('data-vsc-active', 'true');
+        }
+        itemBtn.appendChild(createViewButtonIconSpan(meta));
+        var textSpan = document.createElement('span');
+        textSpan.textContent = meta.title || srcBtn.getAttribute('title') || 'View';
+        itemBtn.appendChild(textSpan);
+        itemBtn.addEventListener('click', function(ev) {
+          if (ev && ev.cancelable) ev.preventDefault();
+          ev.stopPropagation();
+          closeSidebarViewsOverflowMenu();
+          try { srcBtn.click(); } catch (_) {}
+        });
+        menu.appendChild(itemBtn);
+      })(overflowedBtns[i]);
+    }
+  }
+
+  function positionSidebarViewsOverflowMenu(menu, overflowBtn) {
+    if (!menu || !overflowBtn || !overflowBtn.getBoundingClientRect) return;
+    var rect = overflowBtn.getBoundingClientRect();
+    var vw = Math.max(240, window.innerWidth || 390);
+    var vh = Math.max(240, window.innerHeight || 800);
+    var leftPx = Math.max(8, Math.min(vw - 188, Math.round(rect.right - 176)));
+    var topPx = Math.max(8, Math.min(vh - 80, Math.round(rect.bottom + 4)));
+    menu.style.left = leftPx + 'px';
+    menu.style.top = topPx + 'px';
+  }
+
+  function toggleSidebarViewsOverflowMenu(viewsStrip, overflowBtn) {
+    var existingMenu = document.querySelector('[data-vsc-role="sidebar-views-overflow-menu"]');
+    if (existingMenu) {
+      closeSidebarViewsOverflowMenu();
+      return;
+    }
+    var overflowed = viewsStrip ? viewsStrip.querySelectorAll('[data-vsc-role="sidebar-view-btn"][data-vsc-overflowed="true"]') : [];
+    if (!overflowed || overflowed.length === 0) {
+      closeSidebarViewsOverflowMenu();
+      return;
+    }
+    var mountParent = getDrawerChromeMountParent();
+    if (!mountParent) return;
+    var menu = document.createElement('div');
+    menu.setAttribute('data-vsc-role', 'sidebar-views-overflow-menu');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', 'More Sidebar Views');
+    populateSidebarViewsOverflowMenu(menu, viewsStrip);
+    positionSidebarViewsOverflowMenu(menu, overflowBtn);
+    mountParent.appendChild(menu);
+    if (overflowBtn) {
+      overflowBtn.setAttribute('aria-expanded', 'true');
+    }
+  }
+
+  function layoutCustomSidebarViewsOverflow(viewsStrip, overrideWidth) {
     if (!viewsStrip) return;
-    var items = document.querySelectorAll('.part.activitybar .monaco-action-bar .action-item');
-    viewsStrip.textContent = '';
+    var buttons = viewsStrip.querySelectorAll('[data-vsc-role="sidebar-view-btn"]');
+    var overflowBtn = viewsStrip.querySelector('[data-vsc-role="sidebar-views-overflow"]');
+    if (!overflowBtn) return;
+
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].removeAttribute('data-vsc-overflowed');
+    }
+    if (buttons.length === 0) {
+      overflowBtn.hidden = true;
+      overflowBtn.setAttribute('data-vsc-active', 'false');
+      closeSidebarViewsOverflowMenu();
+      return;
+    }
+
+    var availableW = 0;
+    if (typeof overrideWidth === 'number' && overrideWidth > 20) {
+      availableW = Math.max(40, Math.round(overrideWidth) - 28);
+    } else {
+      try {
+        availableW = Math.round((viewsStrip.getBoundingClientRect && viewsStrip.getBoundingClientRect().width) || viewsStrip.clientWidth || 0);
+      } catch (_) {}
+      if (availableW <= 0) {
+        var sidebarEl = viewsStrip.closest ? viewsStrip.closest('.part.sidebar') : document.querySelector('.monaco-workbench .part.sidebar');
+        if (sidebarEl && sidebarEl.getBoundingClientRect) {
+          var sw = Math.round(sidebarEl.getBoundingClientRect().width);
+          if (sw > 20) availableW = Math.max(40, sw - 28);
+        }
+      }
+      if (availableW <= 0) {
+        availableW = Math.max(120, resolveSidebarWidthPx(getOrientationKey()) - 28);
+      }
+    }
+
+    var gap = 4;
+    var totalWidth = 0;
+    var widths = [];
+    for (var j = 0; j < buttons.length; j++) {
+      var rectW = 0;
+      try {
+        rectW = buttons[j].getBoundingClientRect ? buttons[j].getBoundingClientRect().width : 0;
+      } catch (_) {}
+      var w = Math.max(28, Math.ceil(rectW || buttons[j].offsetWidth || 32));
+      widths.push(w);
+      totalWidth += (j > 0 ? gap : 0) + w;
+    }
+
+    if (totalWidth <= availableW + 1) {
+      overflowBtn.hidden = true;
+      overflowBtn.setAttribute('data-vsc-active', 'false');
+      closeSidebarViewsOverflowMenu();
+      return;
+    }
+
+    overflowBtn.hidden = false;
+    var overflowRectW = 0;
+    try {
+      overflowRectW = overflowBtn.getBoundingClientRect ? overflowBtn.getBoundingClientRect().width : 0;
+    } catch (_) {}
+    var overflowReserve = Math.max(32, Math.ceil(overflowRectW || overflowBtn.offsetWidth || 34)) + gap;
+    var budget = Math.max(0, availableW - overflowReserve);
+
+    var used = 0;
+    var visibleCount = 0;
+    for (var k = 0; k < buttons.length; k++) {
+      var needed = (k > 0 ? gap : 0) + widths[k];
+      if (used + needed <= budget || (k === 0 && budget >= widths[0])) {
+        used += needed;
+        visibleCount++;
+      } else {
+        break;
+      }
+    }
+
+    var anyOverflowActive = false;
+    for (var m = visibleCount; m < buttons.length; m++) {
+      buttons[m].setAttribute('data-vsc-overflowed', 'true');
+      if (buttons[m].getAttribute('data-vsc-active') === 'true') {
+        anyOverflowActive = true;
+      }
+    }
+
+    overflowBtn.hidden = visibleCount >= buttons.length;
+    overflowBtn.setAttribute('data-vsc-active', anyOverflowActive ? 'true' : 'false');
+
+    var openMenu = document.querySelector('[data-vsc-role="sidebar-views-overflow-menu"]');
+    if (openMenu) {
+      if (visibleCount >= buttons.length) {
+        closeSidebarViewsOverflowMenu();
+      } else {
+        populateSidebarViewsOverflowMenu(openMenu, viewsStrip);
+        positionSidebarViewsOverflowMenu(openMenu, overflowBtn);
+      }
+    }
+  }
+
+  var activePaneHeaderOverflowMenu = null;
+  var activePaneHeaderImportMenu = null;
+
+  function closePaneHeaderOverflowMenu() {
+    if (activePaneHeaderOverflowMenu) {
+      try { activePaneHeaderOverflowMenu.remove(); } catch (_) {}
+      activePaneHeaderOverflowMenu = null;
+    }
+  }
+
+  function closePaneHeaderImportMenu() {
+    if (activePaneHeaderImportMenu) {
+      try { activePaneHeaderImportMenu.remove(); } catch (_) {}
+      activePaneHeaderImportMenu = null;
+    }
+  }
+
+  function getWorkbenchConnectionToken() {
+    try {
+      var qs = new URLSearchParams(window.location.search || '');
+      var qTok = qs.get('tkn');
+      if (qTok) return qTok;
+    } catch (_) {}
+    try {
+      var m = String(document.cookie || '').match(/(?:^|;\s*)vscode-tkn=([^;]+)/);
+      if (m) return decodeURIComponent(m[1]);
+    } catch (_) {}
+    return '';
+  }
+
+  function arrayBufferToBase64(buf) {
+    var bytes = new Uint8Array(buf);
+    var chunkSize = 8192;
+    var parts = [];
+    for (var i = 0; i < bytes.length; i += chunkSize) {
+      var slice = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
+      parts.push(String.fromCharCode.apply(null, slice));
+    }
+    return btoa(parts.join(''));
+  }
+
+  function uploadImportedFileList(fileList, isFolder) {
+    if (!fileList || fileList.length === 0) return Promise.resolve({ ok: false, importedCount: 0 });
+    var token = getWorkbenchConnectionToken();
+    var endpoint = '/__vscodium_import' + (token ? ('?tkn=' + encodeURIComponent(token)) : '');
+    var filesArr = [];
+    for (var i = 0; i < fileList.length; i++) {
+      filesArr.push(fileList[i]);
+    }
+
+    var idx = 0;
+    var totalImported = 0;
+    function sendNextBatch() {
+      if (idx >= filesArr.length) {
+        scheduleSync(120);
+        scheduleSync(450);
+        return Promise.resolve({ ok: true, importedCount: totalImported });
+      }
+      var batch = [];
+      var approxBytes = 0;
+      while (idx < filesArr.length && batch.length < 40 && approxBytes < 3 * 1024 * 1024) {
+        var f = filesArr[idx++];
+        approxBytes += Math.max(1024, f.size || 0);
+        batch.push(f);
+      }
+      return Promise.all(batch.map(function(file) {
+        var rel = (isFolder && file.webkitRelativePath) ? file.webkitRelativePath : file.name;
+        var readPromise = typeof file.arrayBuffer === 'function'
+          ? file.arrayBuffer()
+          : new Promise(function(resolve, reject) {
+              var fr = new FileReader();
+              fr.onload = function() { resolve(fr.result); };
+              fr.onerror = function() { reject(fr.error || new Error('read failed')); };
+              fr.readAsArrayBuffer(file);
+            });
+        return readPromise.then(function(ab) {
+          return {
+            relativePath: rel,
+            contentBase64: arrayBufferToBase64(ab)
+          };
+        });
+      })).then(function(payloadFiles) {
+        var hdrs = { 'Content-Type': 'application/json' };
+        if (token) hdrs['x-vscode-token'] = token;
+        return fetch(endpoint, {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ files: payloadFiles })
+        });
+      }).then(function(resp) {
+        if (!resp || !resp.ok) {
+          throw new Error('Import HTTP ' + (resp ? resp.status : 'error'));
+        }
+        return resp.json();
+      }).then(function(resJson) {
+        if (resJson && typeof resJson.importedCount === 'number') {
+          totalImported += resJson.importedCount;
+        }
+        return sendNextBatch();
+      });
+    }
+
+    return sendNextBatch().catch(function(err) {
+      traceInput('import-error', 'upload-failed', { error: String(err && err.message || err) });
+      return { ok: false, importedCount: totalImported };
+    });
+  }
+
+  function togglePaneHeaderImportMenu(anchorBtn) {
+    if (activePaneHeaderImportMenu) {
+      closePaneHeaderImportMenu();
+      return;
+    }
+    closePaneHeaderOverflowMenu();
+    closeSidebarViewsOverflowMenu();
+
+    var menu = document.createElement('div');
+    menu.setAttribute('data-vsc-role', 'pane-header-overflow-menu');
+    menu.setAttribute('role', 'menu');
+
+    var rect = anchorBtn ? anchorBtn.getBoundingClientRect() : null;
+    var top = rect ? Math.min(window.innerHeight - 120, Math.max(10, rect.bottom + 4)) : 60;
+    var left = rect ? Math.max(8, Math.min(window.innerWidth - 200, rect.left - 100)) : 20;
+    menu.style.top = top + 'px';
+    menu.style.left = left + 'px';
+
+    var filesBtn = document.createElement('button');
+    filesBtn.type = 'button';
+    filesBtn.setAttribute('data-vsc-role', 'pane-header-overflow-item');
+    filesBtn.textContent = 'Import Files...';
+    filesBtn.addEventListener('click', function(ev) {
+      if (ev && ev.cancelable) ev.preventDefault();
+      ev.stopPropagation();
+      closePaneHeaderImportMenu();
+      try {
+        if (window.VSCodiumImportBridge &&
+            typeof window.VSCodiumImportBridge.requestImportFiles === 'function' &&
+            window.__vscodiumDrawerToken) {
+          window.VSCodiumImportBridge.requestImportFiles(window.__vscodiumDrawerToken);
+          return;
+        }
+      } catch (_) {}
+      var fi = document.createElement('input');
+      fi.type = 'file';
+      fi.multiple = true;
+      fi.style.display = 'none';
+      document.body.appendChild(fi);
+      fi.addEventListener('change', function() {
+        var picked = fi.files;
+        uploadImportedFileList(picked, false).finally(function() {
+          try { fi.remove(); } catch (_) {}
+        });
+      });
+      fi.click();
+    });
+
+    var folderBtn = document.createElement('button');
+    folderBtn.type = 'button';
+    folderBtn.setAttribute('data-vsc-role', 'pane-header-overflow-item');
+    folderBtn.textContent = 'Import Folder...';
+    folderBtn.addEventListener('click', function(ev) {
+      if (ev && ev.cancelable) ev.preventDefault();
+      ev.stopPropagation();
+      closePaneHeaderImportMenu();
+      try {
+        if (window.VSCodiumImportBridge &&
+            typeof window.VSCodiumImportBridge.requestImportFolder === 'function' &&
+            window.__vscodiumDrawerToken) {
+          window.VSCodiumImportBridge.requestImportFolder(window.__vscodiumDrawerToken);
+          return;
+        }
+      } catch (_) {}
+      var fi = document.createElement('input');
+      fi.type = 'file';
+      fi.setAttribute('webkitdirectory', '');
+      fi.setAttribute('directory', '');
+      fi.multiple = true;
+      fi.style.display = 'none';
+      document.body.appendChild(fi);
+      fi.addEventListener('change', function() {
+        var picked = fi.files;
+        uploadImportedFileList(picked, true).finally(function() {
+          try { fi.remove(); } catch (_) {}
+        });
+      });
+      fi.click();
+    });
+
+    menu.appendChild(filesBtn);
+    menu.appendChild(folderBtn);
+    (document.querySelector('.monaco-workbench') || document.body).appendChild(menu);
+    activePaneHeaderImportMenu = menu;
+  }
+
+  function togglePaneHeaderOverflowMenu(overflowLi) {
+    if (activePaneHeaderOverflowMenu) {
+      closePaneHeaderOverflowMenu();
+      return;
+    }
+    closePaneHeaderImportMenu();
+    closeSidebarViewsOverflowMenu();
+
+    var paneHeader = overflowLi ? overflowLi.closest('.pane-header') : null;
+    if (!paneHeader) return;
+    var overflowedItems = paneHeader.querySelectorAll('.action-item[data-vsc-overflowed="true"]');
+    if (!overflowedItems || overflowedItems.length === 0) return;
+
+    var menu = document.createElement('div');
+    menu.setAttribute('data-vsc-role', 'pane-header-overflow-menu');
+    menu.setAttribute('role', 'menu');
+
+    var rect = overflowLi.getBoundingClientRect();
+    var top = Math.min(window.innerHeight - 180, Math.max(10, rect.bottom + 4));
+    var left = Math.max(8, Math.min(window.innerWidth - 210, rect.left - 120));
+    menu.style.top = top + 'px';
+    menu.style.left = left + 'px';
+
+    for (var i = 0; i < overflowedItems.length; i++) {
+      (function(srcItem) {
+        var srcBtn = srcItem.querySelector('a.action-label, button');
+        if (!srcBtn) return;
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('data-vsc-role', 'pane-header-overflow-item');
+        var label = srcBtn.getAttribute('aria-label') || srcBtn.getAttribute('title') || srcBtn.textContent || 'Action';
+        btn.textContent = label;
+
+        var iconSpan = document.createElement('span');
+        iconSpan.setAttribute('aria-hidden', 'true');
+        if (srcBtn.className) iconSpan.className = srcBtn.className;
+        btn.insertBefore(iconSpan, btn.firstChild);
+
+        btn.addEventListener('click', function(ev) {
+          if (ev && ev.cancelable) ev.preventDefault();
+          ev.stopPropagation();
+          closePaneHeaderOverflowMenu();
+          try { srcBtn.click(); } catch (_) {}
+          scheduleSync(60);
+          scheduleSync(200);
+        });
+        menu.appendChild(btn);
+      })(overflowedItems[i]);
+    }
+
+    (document.querySelector('.monaco-workbench') || document.body).appendChild(menu);
+    activePaneHeaderOverflowMenu = menu;
+  }
+
+  function ensureImportFileAction(actionsUl) {
+    if (!actionsUl || actionsUl.querySelector('[data-vsc-role="import-action-item"]')) return;
+    var isExplorer = !!actionsUl.querySelector('.codicon-new-file, .codicon-new-folder, [aria-label*="New File"], [aria-label*="New Folder"]');
+    if (!isExplorer) return;
+
+    var importLi = document.createElement('li');
+    importLi.className = 'action-item';
+    importLi.setAttribute('role', 'presentation');
+    importLi.setAttribute('data-vsc-role', 'import-action-item');
+
+    var importBtn = document.createElement('a');
+    importBtn.className = 'action-label codicon';
+    importBtn.setAttribute('role', 'button');
+    importBtn.setAttribute('tabindex', '0');
+    importBtn.setAttribute('aria-label', 'Import Files or Folders...');
+    importBtn.setAttribute('title', 'Import Files or Folders...');
+    importBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" style="display:block;pointer-events:none;"><path d="M7.646 1.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1-.708.708L8.5 2.707V10.5a.5.5 0 0 1-1 0V2.707L5.354 4.854a.5.5 0 1 1-.708-.708l3-3z"/><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/></svg>';
+
+    importBtn.addEventListener('click', function(e) {
+      if (e && e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      togglePaneHeaderImportMenu(importBtn);
+    });
+
+    var newFolderEl = actionsUl.querySelector('.codicon-new-folder, [aria-label*="New Folder"]');
+    var anchorLi = newFolderEl ? newFolderEl.closest('.action-item') : null;
+    if (anchorLi && anchorLi.nextSibling) {
+      actionsUl.insertBefore(importLi, anchorLi.nextSibling);
+    } else {
+      actionsUl.appendChild(importLi);
+    }
+  }
+
+  function layoutPaneHeaderActionsOverflow(paneHeader, overrideWidth) {
+    if (!paneHeader || !paneHeader.isConnected) return;
+    var actionsUl = paneHeader.querySelector('.actions .actions-container');
+    if (!actionsUl) return;
+    ensureImportFileAction(actionsUl);
+
+    var headerW = (typeof overrideWidth === 'number' && overrideWidth > 20)
+      ? overrideWidth
+      : paneHeader.getBoundingClientRect().width;
+    if (!headerW || headerW <= 20) return;
+
+    var titleEl = paneHeader.querySelector('.title, h3.title');
+    var titleW = 80;
+    if (titleEl) {
+      var prevFlex = titleEl.style.flex;
+      var prevW = titleEl.style.width;
+      titleEl.style.flex = '0 0 auto';
+      titleEl.style.width = 'auto';
+      var intrinsicW = (titleEl.getBoundingClientRect && titleEl.getBoundingClientRect().width) || titleEl.scrollWidth || 80;
+      titleEl.style.flex = prevFlex;
+      titleEl.style.width = prevW;
+      titleW = Math.min(Math.round(headerW * 0.45), Math.max(48, Math.ceil(intrinsicW) + 22));
+    }
+
+    var maxActionsW = Math.max(32, headerW - titleW - 36);
+
+    var overflowLi = actionsUl.querySelector('[data-vsc-role="pane-header-overflow"]');
+    if (!overflowLi) {
+      overflowLi = document.createElement('li');
+      overflowLi.className = 'action-item';
+      overflowLi.setAttribute('role', 'presentation');
+      overflowLi.setAttribute('data-vsc-role', 'pane-header-overflow');
+      overflowLi.hidden = true;
+
+      var moreBtn = document.createElement('a');
+      moreBtn.className = 'action-label codicon codicon-more';
+      moreBtn.setAttribute('role', 'button');
+      moreBtn.setAttribute('tabindex', '0');
+      moreBtn.setAttribute('aria-label', 'More View Actions...');
+      moreBtn.setAttribute('title', 'More View Actions...');
+      moreBtn.textContent = '...';
+      moreBtn.addEventListener('click', function(e) {
+        if (e && e.cancelable) e.preventDefault();
+        e.stopPropagation();
+        togglePaneHeaderOverflowMenu(overflowLi);
+      });
+      overflowLi.appendChild(moreBtn);
+      actionsUl.appendChild(overflowLi);
+    }
+
+    var items = actionsUl.querySelectorAll('.action-item:not([data-vsc-role="pane-header-overflow"])');
+    var itemWidths = [];
+    var totalW = 0;
     for (var i = 0; i < items.length; i++) {
-      var item = items[i];
-      if (!item || !item.querySelector) continue;
-      var labelEl = item.querySelector('.action-label');
-      if (!labelEl) continue;
-      if (labelEl.classList && labelEl.classList.contains('separator')) continue;
-      if (item.classList && item.classList.contains('disabled') && !labelEl.getAttribute('aria-label')) continue;
+      items[i].style.display = '';
+      items[i].removeAttribute('data-vsc-overflowed');
+      var w = items[i].getBoundingClientRect().width || 28;
+      itemWidths.push(w);
+      totalW += w;
+    }
 
-      var btn = document.createElement('button');
-      btn.type = 'button';
-      btn.setAttribute('data-vsc-role', 'sidebar-view-btn');
-      var titleText = labelEl.getAttribute('aria-label') || labelEl.getAttribute('title') || labelEl.textContent || ('View ' + (i + 1));
-      btn.setAttribute('aria-label', titleText);
-      btn.setAttribute('title', titleText);
+    if (totalW <= maxActionsW) {
+      overflowLi.hidden = true;
+      closePaneHeaderOverflowMenu();
+      return;
+    }
 
-      var isActive = (item.classList && item.classList.contains('checked')) ||
-        labelEl.getAttribute('aria-checked') === 'true' ||
-        labelEl.getAttribute('aria-selected') === 'true';
-      if (isActive) {
-        btn.setAttribute('data-vsc-active', 'true');
+    overflowLi.hidden = false;
+    var budget = Math.max(28, maxActionsW - 28);
+    var accum = 0;
+    for (var j = 0; j < items.length; j++) {
+      accum += itemWidths[j];
+      if (accum > budget) {
+        items[j].style.display = 'none';
+        items[j].setAttribute('data-vsc-overflowed', 'true');
+      } else {
+        items[j].style.display = '';
+        items[j].removeAttribute('data-vsc-overflowed');
       }
+    }
+  }
 
-      var iconSpan = document.createElement('span');
-      iconSpan.setAttribute('aria-hidden', 'true');
-      if (labelEl.className) {
-        iconSpan.className = labelEl.className;
-      }
-      if (labelEl.style) {
-        if (labelEl.style.backgroundImage) iconSpan.style.backgroundImage = labelEl.style.backgroundImage;
-        if (labelEl.style.webkitMaskImage) iconSpan.style.webkitMaskImage = labelEl.style.webkitMaskImage;
-        if (labelEl.style.maskImage) iconSpan.style.maskImage = labelEl.style.maskImage;
-      }
-      if (!iconSpan.classList.contains('codicon') && !iconSpan.style.backgroundImage && !iconSpan.style.maskImage && !iconSpan.style.webkitMaskImage) {
-        iconSpan.textContent = titleText.trim().slice(0, 2).toUpperCase();
-      }
-      btn.appendChild(iconSpan);
+  function layoutAllPaneHeaderActionsOverflow(overrideWidth) {
+    var headers = document.querySelectorAll('.monaco-workbench .part.sidebar .monaco-pane-view .pane > .pane-header');
+    for (var i = 0; i < headers.length; i++) {
+      layoutPaneHeaderActionsOverflow(headers[i], overrideWidth);
+    }
+  }
 
-      (function(srcLabel) {
+  function collectSidebarSourceControls() {
+    var entries = [];
+    var seenClickTargets = [];
+
+    function addMenuBarButtons(selector) {
+      var nodes = document.querySelectorAll(selector);
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        if (!el || seenClickTargets.indexOf(el) !== -1) continue;
+        seenClickTargets.push(el);
+        var label = el.getAttribute('aria-label') || el.getAttribute('title') || 'Application Menu';
+        var iconChild = el.querySelector('.codicon') || el;
+        entries.push({
+          clickTarget: el,
+          title: label,
+          active: el.getAttribute('aria-expanded') === 'true',
+          iconClass: iconChild.className || 'codicon codicon-menu',
+          backgroundImage: iconChild.style ? iconChild.style.backgroundImage : '',
+          webkitMaskImage: iconChild.style ? iconChild.style.webkitMaskImage : '',
+          maskImage: iconChild.style ? iconChild.style.maskImage : '',
+          fallbackText: '\u2261'
+        });
+      }
+    }
+
+    addMenuBarButtons('.part.activitybar .menubar .menubar-menu-button, .part.sidebar > .header-or-footer .menubar .menubar-menu-button');
+
+    var actionSelectors = [
+      '.part.activitybar .composite-bar .monaco-action-bar .action-item',
+      '.part.activitybar .monaco-action-bar .action-item',
+      '.part.sidebar > .header-or-footer .composite-bar .monaco-action-bar .action-item',
+      '.part.sidebar > .header-or-footer .monaco-action-bar .action-item',
+      '.part.sidebar > .composite.title > .composite-bar-container .monaco-action-bar .action-item'
+    ];
+    for (var s = 0; s < actionSelectors.length; s++) {
+      var items = document.querySelectorAll(actionSelectors[s]);
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i];
+        if (!item || !item.querySelector) continue;
+        var labelEl = item.querySelector('.action-label');
+        if (!labelEl || seenClickTargets.indexOf(labelEl) !== -1) continue;
+        if (labelEl.classList && labelEl.classList.contains('separator')) continue;
+        if (item.classList && item.classList.contains('disabled') && !labelEl.getAttribute('aria-label')) continue;
+        var titleText = labelEl.getAttribute('aria-label') || labelEl.getAttribute('title') || labelEl.textContent || ('View ' + (entries.length + 1));
+        if ((labelEl.classList && labelEl.classList.contains('codicon-more')) || /additional\s+views/i.test(titleText)) {
+          continue;
+        }
+        seenClickTargets.push(labelEl);
+        var isActive = (item.classList && item.classList.contains('checked')) ||
+          labelEl.getAttribute('aria-checked') === 'true' ||
+          labelEl.getAttribute('aria-selected') === 'true';
+        entries.push({
+          clickTarget: labelEl,
+          title: titleText,
+          active: isActive,
+          iconClass: labelEl.className || '',
+          backgroundImage: labelEl.style ? labelEl.style.backgroundImage : '',
+          webkitMaskImage: labelEl.style ? labelEl.style.webkitMaskImage : '',
+          maskImage: labelEl.style ? labelEl.style.maskImage : '',
+          fallbackText: titleText.trim().slice(0, 2).toUpperCase()
+        });
+      }
+    }
+    return entries;
+  }
+
+  function syncCustomSidebarViews(viewsStrip, overrideWidth) {
+    if (!viewsStrip) return;
+    var entries = collectSidebarSourceControls();
+    viewsStrip.textContent = '';
+    for (var i = 0; i < entries.length; i++) {
+      (function(meta) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('data-vsc-role', 'sidebar-view-btn');
+        btn.setAttribute('aria-label', meta.title);
+        btn.setAttribute('title', meta.title);
+        if (meta.active) {
+          btn.setAttribute('data-vsc-active', 'true');
+        }
+        btn.__vscViewMeta = meta;
+        btn.appendChild(createViewButtonIconSpan(meta));
         btn.addEventListener('click', function(e) {
           if (e && e.cancelable) e.preventDefault();
           e.stopPropagation();
-          try { srcLabel.click(); } catch (_) {}
+          closeSidebarViewsOverflowMenu();
+          try { meta.clickTarget.click(); } catch (_) {}
           scheduleSync(40);
           scheduleSync(180);
           scheduleSync(420);
         });
-      })(labelEl);
-      viewsStrip.appendChild(btn);
+        viewsStrip.appendChild(btn);
+      })(entries[i]);
     }
+
+    var overflowBtn = document.createElement('button');
+    overflowBtn.type = 'button';
+    overflowBtn.setAttribute('data-vsc-role', 'sidebar-views-overflow');
+    overflowBtn.setAttribute('aria-label', 'More Sidebar Views');
+    overflowBtn.setAttribute('title', 'More Views');
+    overflowBtn.setAttribute('aria-haspopup', 'menu');
+    overflowBtn.setAttribute('aria-expanded', 'false');
+    overflowBtn.hidden = true;
+    var overflowIcon = document.createElement('span');
+    overflowIcon.setAttribute('aria-hidden', 'true');
+    overflowIcon.className = 'codicon codicon-more';
+    overflowBtn.appendChild(overflowIcon);
+    overflowBtn.addEventListener('click', function(e) {
+      if (e && e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      toggleSidebarViewsOverflowMenu(viewsStrip, overflowBtn);
+    });
+    viewsStrip.appendChild(overflowBtn);
+
+    layoutCustomSidebarViewsOverflow(viewsStrip, overrideWidth);
   }
 
   function ensureCustomSidebarChrome() {
@@ -598,9 +1228,9 @@
     var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
     if (sidebar && !sidebarObserver) {
       sidebarObserver = new ResizeObserver(function(entries) {
-        updateHandlePosition();
-        syncAllTouchScrollbars();
         var w = entries && entries[0] && entries[0].contentRect ? entries[0].contentRect.width : sidebar.getBoundingClientRect().width;
+        updateHandlePosition(w > 20 ? w : undefined);
+        syncAllTouchScrollbars();
         if (w > 20 && !FORCE_LAYOUT_GUARD && Math.abs(w - lastObservedSidebarWidth) >= 2) {
           if (RESIZE_NOTIFY_TIMER) clearTimeout(RESIZE_NOTIFY_TIMER);
           RESIZE_NOTIFY_TIMER = setTimeout(function() {
@@ -666,11 +1296,17 @@
       }
     }
 
+    var viewsStrip = document.querySelector('[data-vsc-role="sidebar-views"]');
+    if (viewsStrip) {
+      layoutCustomSidebarViewsOverflow(viewsStrip, measuredWidth);
+    }
+    layoutAllPaneHeaderActionsOverflow(measuredWidth);
     syncOverlayWebviews(overrideWidth);
   }
 
   function ensureDrawerChrome() {
-    if (!document.body) return;
+    var mountParent = getDrawerChromeMountParent();
+    if (!mountParent) return;
     var handle = document.querySelector('[data-vsc-role="sidebar-handle"]');
     if (!handle) {
       handle = document.createElement('button');
@@ -691,7 +1327,9 @@
         if (e && e.cancelable) e.preventDefault();
         closeSidebarDrawer('rail-double-tap');
       });
-      document.body.appendChild(handle);
+    }
+    if (handle.parentElement !== mountParent) {
+      mountParent.appendChild(handle);
     }
     var edgeTab = document.querySelector('[data-vsc-role="sidebar-edge-tab"]');
     if (!edgeTab) {
@@ -714,7 +1352,9 @@
         saveSidebarPreset(getOrientationKey(), 'half');
         openSidebarDrawer('edge-tab-tap');
       });
-      document.body.appendChild(edgeTab);
+    }
+    if (edgeTab.parentElement !== mountParent) {
+      mountParent.appendChild(edgeTab);
     }
     ensureCustomSidebarChrome();
     observeSidebar();
@@ -792,9 +1432,40 @@
     return result;
   }
 
-  function isTargetInsideMenuPopup(target) {
-    if (!target || !target.closest) return false;
-    return !!target.closest(MENU_POPUP_SELECTOR);
+  function getDeepEventTarget(ev) {
+    if (!ev) return null;
+    try {
+      if (typeof ev.composedPath === 'function') {
+        var path = ev.composedPath();
+        if (path && path.length > 0 && path[0]) {
+          return path[0];
+        }
+      }
+    } catch (_) {}
+    return ev.target || null;
+  }
+
+  function isEventPathMatching(ev, selector) {
+    if (!ev || typeof ev.composedPath !== 'function') return false;
+    try {
+      var path = ev.composedPath();
+      for (var i = 0; i < path.length; i++) {
+        var node = path[i];
+        if (node && node.matches && node.matches(selector)) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function isTargetInsideMenuPopup(target, ev) {
+    if (isEventPathMatching(ev, MENU_POPUP_SELECTOR + ', .action-menu-item')) {
+      return true;
+    }
+    var deepTarget = getDeepEventTarget(ev) || target;
+    if (!deepTarget || !deepTarget.closest) return false;
+    return !!deepTarget.closest(MENU_POPUP_SELECTOR + ', .action-menu-item');
   }
 
   function dismissContextView(reason, view) {
@@ -868,10 +1539,34 @@
     }, 16);
   }
 
+  function wireShadowRootMenuTouchIsolation(host) {
+    if (!host || !host.shadowRoot || host.shadowRoot.__vscMenuTouchIsolated) return;
+    host.shadowRoot.__vscMenuTouchIsolated = true;
+    function isolateTouch(e) {
+      if (findOpenContextViews().length === 0) return;
+      if (isTargetInsideMenuPopup(getDeepEventTarget(e), e)) {
+        // Isolate touch events inside Shadow DOM menus so document-level Gesture (Rx) on
+        // .monaco-editor never intercepts the tap or suppresses synthesized click activation.
+        e.stopPropagation();
+      }
+    }
+    host.shadowRoot.addEventListener('touchstart', isolateTouch, { capture: false, passive: true });
+    host.shadowRoot.addEventListener('touchmove', isolateTouch, { capture: false, passive: true });
+    host.shadowRoot.addEventListener('touchend', isolateTouch, { capture: false, passive: true });
+    host.shadowRoot.addEventListener('touchcancel', isolateTouch, { capture: false, passive: true });
+  }
+
   function wireContextViewBlocks() {
+    var shadowHosts = document.querySelectorAll('.shadow-root-host');
+    for (var s = 0; s < shadowHosts.length; s++) {
+      wireShadowRootMenuTouchIsolation(shadowHosts[s]);
+    }
     var openViews = findOpenContextViews();
     for (var i = 0; i < openViews.length; i++) {
       (function(view) {
+        if (!view.__vscOpenedAt) {
+          view.__vscOpenedAt = Date.now();
+        }
         if (!view.__vscTracedOpen) {
           view.__vscTracedOpen = true;
           traceInput('menu-open', 'context-view-shown', { classes: view.className });
@@ -896,44 +1591,122 @@
           block.style.pointerEvents = 'auto';
           block.style.touchAction = 'none';
         } catch (_) {}
-        if (block.__vscDismissWired) return;
-        block.__vscDismissWired = true;
+        if (!block.__vscDismissWired) {
+          block.__vscDismissWired = true;
 
-        block.addEventListener('touchstart', function(e) {
-          if (e.cancelable) e.preventDefault();
-          e.stopPropagation();
-        }, { passive: false });
-        block.addEventListener('touchmove', function(e) {
-          if (e.cancelable) e.preventDefault();
-          e.stopPropagation();
-        }, { passive: false });
-        block.addEventListener('touchend', function(e) {
-          if (e.cancelable) e.preventDefault();
-          e.stopPropagation();
-          dismissContextView('context-block-touchend', view);
-        }, { passive: false });
-        block.addEventListener('touchcancel', function(e) {
-          e.stopPropagation();
-        }, { passive: true });
-        block.addEventListener('pointerdown', function(e) {
-          if (e.pointerType === 'touch') {
+          block.addEventListener('touchstart', function(e) {
             if (e.cancelable) e.preventDefault();
             e.stopPropagation();
-            return;
-          }
-          if (e.cancelable) e.preventDefault();
-          e.stopPropagation();
-          dismissContextView('context-block-pointerdown', view);
-        }, { passive: false });
-        block.addEventListener('mousedown', function(e) {
-          if (e.cancelable) e.preventDefault();
-          e.stopPropagation();
-          dismissContextView('context-block-mousedown', view);
-        }, { passive: false });
-        block.addEventListener('click', function(e) {
-          if (e.cancelable) e.preventDefault();
-          e.stopPropagation();
-        }, { passive: false });
+          }, { passive: false });
+          block.addEventListener('touchmove', function(e) {
+            if (e.cancelable) e.preventDefault();
+            e.stopPropagation();
+          }, { passive: false });
+          block.addEventListener('touchend', function(e) {
+            if (e.cancelable) e.preventDefault();
+            e.stopPropagation();
+            dismissContextView('context-block-touchend', view);
+          }, { passive: false });
+          block.addEventListener('touchcancel', function(e) {
+            e.stopPropagation();
+          }, { passive: true });
+          block.addEventListener('pointerdown', function(e) {
+            if (e.pointerType === 'touch') {
+              if (e.cancelable) e.preventDefault();
+              e.stopPropagation();
+              return;
+            }
+            if (e.cancelable) e.preventDefault();
+            e.stopPropagation();
+            dismissContextView('context-block-pointerdown', view);
+          }, { passive: false });
+          block.addEventListener('mousedown', function(e) {
+            if (e.cancelable) e.preventDefault();
+            e.stopPropagation();
+            dismissContextView('context-block-mousedown', view);
+          }, { passive: false });
+          block.addEventListener('click', function(e) {
+            if (e.cancelable) e.preventDefault();
+            e.stopPropagation();
+          }, { passive: false });
+        }
+
+        if (!view.__vscTouchDispatchWired) {
+          view.__vscTouchDispatchWired = true;
+          view.addEventListener('touchstart', function(ev) {
+            if (!view.__vscOpenedAt) view.__vscOpenedAt = Date.now();
+            var t = (ev.touches && ev.touches[0]) ? ev.touches[0] : null;
+            view.__vscMenuTouch = t ? { x: t.clientX, y: t.clientY } : null;
+          }, { capture: true, passive: true });
+
+          view.addEventListener('touchend', function(ev) {
+            var deepTarget = getDeepEventTarget(ev);
+            if (!deepTarget) return;
+            var t = (ev.changedTouches && ev.changedTouches[0]) ? ev.changedTouches[0] : null;
+            var startPos = view.__vscMenuTouch;
+            view.__vscMenuTouch = null;
+            if (startPos && t) {
+              if (Math.abs(t.clientX - startPos.x) > 12 || Math.abs(t.clientY - startPos.y) > 12) {
+                return;
+              }
+            }
+            var item = deepTarget.closest
+              ? (deepTarget.closest('.action-menu-item, .action-item') || deepTarget.closest('.action-label'))
+              : null;
+            if (!item) return;
+            var disabledHost = (item.closest && item.closest('.disabled, [aria-disabled="true"]')) || item.getAttribute('aria-disabled') === 'true';
+            if (disabledHost) return;
+
+            var dispatchTarget = (item.classList && item.classList.contains('action-item'))
+              ? (item.querySelector('.action-menu-item, a.action-label, .action-label') || item)
+              : item;
+            var isSubmenu = dispatchTarget.getAttribute('aria-haspopup') === 'true' ||
+              (item.getAttribute && item.getAttribute('aria-haspopup') === 'true');
+
+            if (ev.cancelable) ev.preventDefault();
+            ev.stopPropagation();
+
+            var rect = dispatchTarget.getBoundingClientRect ? dispatchTarget.getBoundingClientRect() : null;
+            var cx = t ? t.clientX : (rect ? rect.left + rect.width / 2 : 0);
+            var cy = t ? t.clientY : (rect ? rect.top + rect.height / 2 : 0);
+
+            function fireActivation() {
+              try {
+                dispatchTarget.dispatchEvent(new MouseEvent('mouseenter', {
+                  bubbles: false, cancelable: true, view: window, clientX: cx, clientY: cy
+                }));
+                dispatchTarget.dispatchEvent(new MouseEvent('mousemove', {
+                  bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy
+                }));
+                dispatchTarget.dispatchEvent(new MouseEvent('mousedown', {
+                  bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1
+                }));
+                dispatchTarget.dispatchEvent(new MouseEvent('mouseup', {
+                  bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 0
+                }));
+                if (!isSubmenu) {
+                  setTimeout(function() {
+                    var stillOpen = findOpenContextViews().indexOf(view) !== -1;
+                    if (stillOpen && dispatchTarget.isConnected) {
+                      dispatchTarget.dispatchEvent(new MouseEvent('click', {
+                        bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 0
+                      }));
+                    }
+                  }, 40);
+                }
+              } catch (_) {}
+            }
+
+            // Upstream ActionMenuItem attaches its MOUSE_UP listener after a 100ms guard timer.
+            var elapsedSinceOpen = Date.now() - (view.__vscOpenedAt || 0);
+            var waitMs = elapsedSinceOpen < 110 ? (110 - elapsedSinceOpen) : 0;
+            if (waitMs > 0) {
+              setTimeout(fireActivation, waitMs);
+            } else {
+              fireActivation();
+            }
+          }, { capture: true, passive: false });
+        }
       })(openViews[i]);
     }
   }
@@ -1377,6 +2150,7 @@
 
     ensureTerminalBodyListeners();
     updateHandlePosition();
+    layoutAllPaneHeaderActionsOverflow();
     wireContextViewBlocks();
     attachAllTouchScrollbars();
 
@@ -1448,8 +2222,19 @@
       }, 100);
     }, { passive: true });
   }
-  window.addEventListener('mousedown', function() {
+  window.addEventListener('contextmenu', function() {
+    scheduleContextViewWire();
+  }, { capture: false, passive: true });
+  window.addEventListener('mousedown', function(e) {
     wireContextViewBlocks();
+    var target = getDeepEventTarget(e);
+    if (target && (!target.closest || (!target.closest('[data-vsc-role="sidebar-views-overflow-menu"]') && !target.closest('[data-vsc-role="sidebar-views-overflow"]')))) {
+      closeSidebarViewsOverflowMenu();
+    }
+    if (target && (!target.closest || (!target.closest('[data-vsc-role="pane-header-overflow-menu"]') && !target.closest('[data-vsc-role="pane-header-overflow"]') && !target.closest('[data-vsc-role="import-action-item"]')))) {
+      closePaneHeaderOverflowMenu();
+      closePaneHeaderImportMenu();
+    }
   }, { capture: false, passive: true });
   window.addEventListener('pointerup', function() {
     scheduleContextViewWire();
@@ -1458,7 +2243,12 @@
     scheduleContextViewWire();
     scheduleSync(120);
   }, { capture: false, passive: true });
-  window.addEventListener('keyup', function() {
+  window.addEventListener('keyup', function(e) {
+    if (e && e.key === 'Escape') {
+      closeSidebarViewsOverflowMenu();
+      closePaneHeaderOverflowMenu();
+      closePaneHeaderImportMenu();
+    }
     wireContextViewBlocks();
     scheduleSync(150);
   }, { capture: false, passive: true });
@@ -1502,9 +2292,11 @@
     };
   }
 
-  function dismissStaleHoverTooltips(target) {
+  function dismissStaleHoverTooltips(target, ev) {
     try {
-      if (target && target.closest && target.closest('.monaco-hover')) return;
+      if (isEventPathMatching(ev, '.monaco-hover')) return;
+      var deepTarget = getDeepEventTarget(ev) || target;
+      if (deepTarget && deepTarget.closest && deepTarget.closest('.monaco-hover')) return;
       var hovers = document.querySelectorAll('.monaco-hover');
       for (var i = 0; i < hovers.length; i++) {
         var h = hovers[i];
@@ -1557,8 +2349,15 @@
     hadOpenContextMenuAtTouchStart = findOpenContextViews().length > 0;
     if (!e.touches || e.touches.length !== 1) return;
     var t = e.touches[0];
-    var target = e.target;
-    dismissStaleHoverTooltips(target);
+    var target = getDeepEventTarget(e);
+    dismissStaleHoverTooltips(target, e);
+    if (target && (!target.closest || (!target.closest('[data-vsc-role="sidebar-views-overflow-menu"]') && !target.closest('[data-vsc-role="sidebar-views-overflow"]')))) {
+      closeSidebarViewsOverflowMenu();
+    }
+    if (target && (!target.closest || (!target.closest('[data-vsc-role="pane-header-overflow-menu"]') && !target.closest('[data-vsc-role="pane-header-overflow"]') && !target.closest('[data-vsc-role="import-action-item"]')))) {
+      closePaneHeaderOverflowMenu();
+      closePaneHeaderImportMenu();
+    }
 
     activeStrip = (target && target.closest)
       ? target.closest('.part.statusbar > .right-items')
@@ -1773,8 +2572,10 @@
       // Belt-and-suspenders outside-tap menu dismissal fallback if menu sits inside a container
       // not covered by a wired .context-view-block.
       var openMenus = findOpenContextViews();
-      if (openMenus.length > 0 && !isTargetInsideMenuPopup(e.target) &&
-          !(e.target && e.target.closest && (e.target.closest('.context-view-block') || e.target.closest('.monaco-dropdown.active')))) {
+      var deepTarget = getDeepEventTarget(e);
+      if (openMenus.length > 0 && !isTargetInsideMenuPopup(deepTarget, e) &&
+          !isEventPathMatching(e, '.context-view-block, .monaco-dropdown.active') &&
+          !(deepTarget && deepTarget.closest && (deepTarget.closest('.context-view-block') || deepTarget.closest('.monaco-dropdown.active')))) {
         dismissContextView('outside-tap-fallback', openMenus[0]);
       }
     }
