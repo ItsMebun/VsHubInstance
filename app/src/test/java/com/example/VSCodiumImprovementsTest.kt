@@ -1961,6 +1961,18 @@ class VSCodiumImprovementsTest {
         assertTrue(mobileCss.contains("width: max-content !important;"))
         assertTrue(mobileJs.contains(".title .editor-toolbars"))
         assertTrue(mobileJs.contains("Math.max(0, Math.min(overflow, stripStartLeft - stripDeltaX))"))
+
+        // 5. No duplicate native activity bar icons leaking onto titlebar or extra toolbar-more ellipsis next to sidebar title
+        assertTrue(mobileCss.contains(""".part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer .composite-bar"""))
+        assertTrue(mobileCss.contains(""".part.sidebar[data-vsc-custom-sidebar="true"] > .composite.title > .composite-bar-container"""))
+        assertTrue(mobileCss.contains("top: -9999px !important;"))
+        assertTrue(mobileCss.contains("min-width: 480px !important;"))
+        assertFalse(mobileCss.contains(""".part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer {
+    position: fixed !important;
+    top: 0 !important;"""))
+        assertTrue(mobileJs.contains("codicon-toolbar-more"))
+        assertTrue(mobileJs.contains("getSidebarSourceSignature"))
+        assertFalse(mobileJs.contains("importBtn.innerHTML"))
     }
 }
 

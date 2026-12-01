@@ -1752,22 +1752,41 @@ body,
   /* Custom sidebar header & view-switcher bar inside half-width drawer (keep menubar menu popup unclipped & interactive) */
   .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer {
     position: fixed !important;
-    top: 0 !important;
-    left: 0 !important;
-    width: 0 !important;
+    top: -9999px !important;
+    left: -9999px !important;
+    width: 100% !important;
+    min-width: 480px !important;
     height: 0 !important;
     min-height: 0 !important;
     max-height: 0 !important;
     padding: 0 !important;
     margin: 0 !important;
+    visibility: hidden !important;
     overflow: visible !important;
     pointer-events: none !important;
     z-index: 2590 !important;
   }
 
-  .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer > .composite-bar,
-  .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer > .monaco-action-bar {
-    display: none !important;
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer .composite-bar-container {
+    width: 100% !important;
+    height: 0 !important;
+    overflow: visible !important;
+    pointer-events: none !important;
+  }
+
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer .composite-bar,
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer .monaco-action-bar,
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer .global-actions,
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .composite.title > .composite-bar-container {
+    position: fixed !important;
+    top: -9999px !important;
+    left: -9999px !important;
+    visibility: hidden !important;
+    opacity: 0 !important;
+    height: 0 !important;
+    max-height: 0 !important;
+    overflow: hidden !important;
+    pointer-events: none !important;
   }
 
   .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer .menubar {
@@ -1790,6 +1809,7 @@ body,
   .menubar-menu-items-holder {
     position: fixed !important;
     visibility: visible !important;
+    opacity: 1 !important;
     pointer-events: auto !important;
     z-index: 2590 !important;
     max-width: calc(100vw - 16px) !important;

@@ -896,7 +896,21 @@
     importBtn.setAttribute('tabindex', '0');
     importBtn.setAttribute('aria-label', 'Import Files or Folders...');
     importBtn.setAttribute('title', 'Import Files or Folders...');
-    importBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" style="display:block;pointer-events:none;"><path d="M7.646 1.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1-.708.708L8.5 2.707V10.5a.5.5 0 0 1-1 0V2.707L5.354 4.854a.5.5 0 1 1-.708-.708l3-3z"/><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/></svg>';
+    var svgNs = 'http://www.w3.org/2000/svg';
+    var importSvg = document.createElementNS(svgNs, 'svg');
+    importSvg.setAttribute('width', '16');
+    importSvg.setAttribute('height', '16');
+    importSvg.setAttribute('viewBox', '0 0 16 16');
+    importSvg.setAttribute('fill', 'currentColor');
+    importSvg.style.display = 'block';
+    importSvg.style.pointerEvents = 'none';
+    var p1 = document.createElementNS(svgNs, 'path');
+    p1.setAttribute('d', 'M7.646 1.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1-.708.708L8.5 2.707V10.5a.5.5 0 0 1-1 0V2.707L5.354 4.854a.5.5 0 1 1-.708-.708l3-3z');
+    var p2 = document.createElementNS(svgNs, 'path');
+    p2.setAttribute('d', 'M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z');
+    importSvg.appendChild(p1);
+    importSvg.appendChild(p2);
+    importBtn.appendChild(importSvg);
 
     importBtn.addEventListener('click', function(e) {
       if (e && e.cancelable) e.preventDefault();
@@ -1101,8 +1115,8 @@
         if (labelEl.classList && labelEl.classList.contains('separator')) continue;
         if (item.classList && item.classList.contains('disabled') && !labelEl.getAttribute('aria-label')) continue;
         var titleText = labelEl.getAttribute('aria-label') || labelEl.getAttribute('title') || labelEl.textContent || ('View ' + (entries.length + 1));
-        if ((labelEl.classList && (labelEl.classList.contains('codicon-more') || labelEl.classList.contains('codicon-ellipsis'))) ||
-            /additional\s+views|more\s+actions|views\s+and\s+more/i.test(titleText)) {
+        if ((labelEl.classList && (labelEl.classList.contains('codicon-more') || labelEl.classList.contains('codicon-ellipsis') || labelEl.classList.contains('codicon-toolbar-more'))) ||
+            /additional\s+views|more\s+actions|views\s+and\s+more|^more\.{0,3}$/i.test(titleText.trim())) {
           continue;
         }
         seenClickTargets.push(labelEl);
@@ -1124,9 +1138,18 @@
     return entries;
   }
 
-  function syncCustomSidebarViews(viewsStrip, overrideWidth) {
+  function getSidebarSourceSignature(entries) {
+    var parts = [];
+    for (var i = 0; i < entries.length; i++) {
+      parts.push(entries[i].title + ':' + (entries[i].active ? '1' : '0'));
+    }
+    return parts.join('|');
+  }
+
+  function syncCustomSidebarViews(viewsStrip, overrideWidth, precollectedEntries) {
     if (!viewsStrip) return;
-    var entries = collectSidebarSourceControls();
+    var entries = precollectedEntries || collectSidebarSourceControls();
+    viewsStrip.__vscSourceSig = getSidebarSourceSignature(entries);
     viewsStrip.textContent = '';
     for (var i = 0; i < entries.length; i++) {
       (function(meta) {
@@ -1268,8 +1291,8 @@
         var aLabel = aItem.querySelector('.action-label');
         if (!aLabel || (aLabel.classList && aLabel.classList.contains('separator'))) continue;
         var aTitle = aLabel.getAttribute('aria-label') || aLabel.getAttribute('title') || aLabel.textContent || '';
-        if ((aLabel.classList && (aLabel.classList.contains('codicon-more') || aLabel.classList.contains('codicon-ellipsis'))) ||
-            /views\s+and\s+more|more\s+actions|additional\s+views/i.test(aTitle)) {
+        if ((aLabel.classList && (aLabel.classList.contains('codicon-more') || aLabel.classList.contains('codicon-ellipsis') || aLabel.classList.contains('codicon-toolbar-more'))) ||
+            /views\s+and\s+more|more\s+actions|additional\s+views|^more\.{0,3}$/i.test(aTitle.trim())) {
           continue;
         }
         try {
@@ -1433,7 +1456,17 @@
 
     var viewsStrip = document.querySelector('[data-vsc-role="sidebar-views"]');
     if (viewsStrip) {
-      layoutCustomSidebarViewsOverflow(viewsStrip, measuredWidth);
+      if (!dragSession || !dragSession.dragging) {
+        var sourceEntries = collectSidebarSourceControls();
+        var nextSig = getSidebarSourceSignature(sourceEntries);
+        if (viewsStrip.__vscSourceSig !== nextSig) {
+          syncCustomSidebarViews(viewsStrip, measuredWidth, sourceEntries);
+        } else {
+          layoutCustomSidebarViewsOverflow(viewsStrip, measuredWidth);
+        }
+      } else {
+        layoutCustomSidebarViewsOverflow(viewsStrip, measuredWidth);
+      }
     }
     layoutAllPaneHeaderActionsOverflow(measuredWidth);
     syncOverlayWebviews(overrideWidth);
@@ -2332,6 +2365,7 @@
     setTimeout(syncMobileUi, 350);
     setTimeout(syncMobileUi, 1100);
     setTimeout(syncMobileUi, 2400);
+    setTimeout(syncMobileUi, 4500);
   }, { once: true });
   window.addEventListener('load', function() {
     syncMobileUi();
