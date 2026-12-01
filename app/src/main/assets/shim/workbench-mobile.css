@@ -469,24 +469,39 @@ body,
   overflow-y: hidden !important;
   -webkit-overflow-scrolling: touch !important;
   touch-action: pan-x !important;
+  scrollbar-width: none !important;
   box-sizing: border-box !important;
 }
 
+.monaco-workbench .part.editor > .content .editor-group-container > .title .editor-toolbars::-webkit-scrollbar {
+  display: none !important;
+  height: 0 !important;
+}
+
 .monaco-workbench .part.editor > .content .editor-group-container > .title .editor-actions,
-.monaco-workbench .part.editor > .content .editor-group-container > .title .editor-layout-actions {
+.monaco-workbench .part.editor > .content .editor-group-container > .title .editor-layout-actions,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .editor-toolbars .monaco-action-bar {
   flex: 0 0 auto !important;
-  min-width: 0 !important;
+  width: max-content !important;
+  min-width: max-content !important;
   max-width: none !important;
   overflow: visible !important;
   padding-left: 4px !important;
 }
 
 .monaco-workbench .part.editor > .content .editor-group-container > .title .editor-actions .actions-container,
-.monaco-workbench .part.editor > .content .editor-group-container > .title .editor-layout-actions .actions-container {
+.monaco-workbench .part.editor > .content .editor-group-container > .title .editor-layout-actions .actions-container,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .editor-toolbars .actions-container {
   flex-wrap: nowrap !important;
   align-items: center !important;
   white-space: nowrap !important;
   overflow: visible !important;
+  width: max-content !important;
+  min-width: max-content !important;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title .editor-toolbars .action-item {
+  flex: 0 0 auto !important;
 }
 
 /* Portrait / narrow viewports: keep Editor Actions Bar next to editor tabs and horizontally scrollable without right-edge clipping */
@@ -526,11 +541,12 @@ body,
     align-items: center !important;
     justify-content: flex-start !important;
     margin-left: auto !important;
-    padding-right: 4px !important;
+    padding-right: 6px !important;
     overflow-x: auto !important;
     overflow-y: hidden !important;
     -webkit-overflow-scrolling: touch !important;
     touch-action: pan-x !important;
+    scrollbar-width: none !important;
     box-sizing: border-box !important;
     background: transparent !important;
     border-top: none !important;
@@ -543,6 +559,7 @@ body,
 
   .monaco-workbench .part.editor > .content .editor-group-container > .title .editor-actions,
   .monaco-workbench .part.editor > .content .editor-group-container > .title .editor-layout-actions,
+  .monaco-workbench .part.editor > .content .editor-group-container > .title .editor-toolbars .monaco-action-bar,
   .monaco-workbench .part.editor > .content .editor-group-container > .title .editor-actions .actions-container,
   .monaco-workbench .part.editor > .content .editor-group-container > .title .editor-layout-actions .actions-container,
   .monaco-workbench .part.editor > .content .editor-group-container > .title .title-actions .actions-container {
@@ -552,7 +569,8 @@ body,
     height: 44px !important;
     max-height: 44px !important;
     margin-bottom: 0 !important;
-    width: auto !important;
+    width: max-content !important;
+    min-width: max-content !important;
     max-width: none !important;
     row-gap: 0 !important;
     column-gap: 2px !important;
@@ -1731,20 +1749,52 @@ body,
     min-height: 0 !important;
   }
 
-  /* Custom sidebar header & view-switcher bar inside half-width drawer */
+  /* Custom sidebar header & view-switcher bar inside half-width drawer (keep menubar menu popup unclipped & interactive) */
   .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer {
-    visibility: hidden !important;
-    position: absolute !important;
-    top: -9999px !important;
-    left: -9999px !important;
-    width: 100% !important;
+    position: fixed !important;
+    top: 0 !important;
+    left: 0 !important;
+    width: 0 !important;
     height: 0 !important;
     min-height: 0 !important;
     max-height: 0 !important;
     padding: 0 !important;
     margin: 0 !important;
+    overflow: visible !important;
+    pointer-events: none !important;
+    z-index: 2590 !important;
+  }
+
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer > .composite-bar,
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer > .monaco-action-bar {
+    display: none !important;
+  }
+
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer .menubar {
+    width: 0 !important;
+    height: 0 !important;
+    overflow: visible !important;
+    pointer-events: none !important;
+  }
+
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer .menubar-menu-title {
+    visibility: hidden !important;
+    opacity: 0 !important;
+    width: 0 !important;
+    height: 0 !important;
     overflow: hidden !important;
     pointer-events: none !important;
+  }
+
+  .part.sidebar[data-vsc-custom-sidebar="true"] > .header-or-footer .menubar-menu-items-holder,
+  .menubar-menu-items-holder {
+    position: fixed !important;
+    visibility: visible !important;
+    pointer-events: auto !important;
+    z-index: 2590 !important;
+    max-width: calc(100vw - 16px) !important;
+    max-height: 70vh !important;
+    overflow-y: auto !important;
   }
 
   .part.sidebar[data-vsc-custom-sidebar="true"] > .composite.title > .title-label {
@@ -1973,9 +2023,15 @@ body,
     padding-right: 18px !important;
   }
 
-  .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-pane-view .pane > .pane-header > h3.title {
+  .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-pane-view .pane > .pane-header:not([data-vsc-measuring="true"]) > h3.title {
     flex: 1 1 auto !important;
     min-width: 0 !important;
+  }
+
+  .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-pane-view .pane > .pane-header[data-vsc-measuring="true"] > h3.title {
+    flex: 0 0 auto !important;
+    width: auto !important;
+    max-width: none !important;
   }
 
   .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-pane-view .pane > .pane-header > .actions {

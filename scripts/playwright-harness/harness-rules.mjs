@@ -70,6 +70,7 @@ export const SURFACE_SPECS = [
 // Explicit allow-list of containers permitted to scroll horizontally (with rationale).
 export const SCROLL_ALLOW_LIST = [
   { selector: '.tabs-container', reason: 'Single-row horizontally scrollable editor tab strip' },
+  { selector: '.editor-toolbars', reason: 'Horizontally scrollable editor actions toolbar beside tabs' },
   { selector: '.monaco-breadcrumbs', reason: 'Horizontally scrollable breadcrumb path bar' },
   { selector: '.part.statusbar > .right-items', reason: 'Touch-pannable status bar right-items strip' },
   { selector: '.monaco-editor .view-lines', reason: 'Code editor text viewport (intentional code lines)' },

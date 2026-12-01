@@ -1917,6 +1917,51 @@ class VSCodiumImprovementsTest {
         assertTrue(shimJs.contains("writeImportedFilesToWorkspace"))
         assertTrue(shimJs.contains("sanitizeImportRelativePath"))
     }
+
+    @Test
+    fun testEllipsisCleanupChunkedExtensionDownloadsKiloDiffAndPortraitToolbarScroll() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+        val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+        val dnsJs = context.assets.open("shim/preload-network-dns.js").bufferedReader().use { it.readText() }
+        val shimJs = context.assets.open("shim/preload-platform-shim.js").bufferedReader().use { it.readText() }
+
+        // 1. UI overflow / ellipsis cleanup: no double "... ...", no phantom menubar ellipsis, no broken composite-title ellipsis proxy, working Application Menu & intrinsic title measurement
+        assertFalse(mobileJs.contains("moreBtn.textContent = '...'"))
+        assertTrue(mobileJs.contains("isMenuButtonHidden"))
+        assertTrue(mobileJs.contains("codicon-menubar-more"))
+        assertTrue(mobileJs.contains("views\\s+and\\s+more"))
+        assertTrue(mobileJs.contains("triggerNativeControl"))
+        assertTrue(mobileJs.contains("data-vsc-measuring"))
+        assertTrue(mobileCss.contains("menubar-menu-items-holder"))
+        assertTrue(mobileCss.contains("""pane-header[data-vsc-measuring="true"]"""))
+
+        // 2. Smart routing & parallel 206 Range chunked downloads (zero hardcoded DNS or disabled TLS)
+        assertTrue(dnsJs.contains("selectOptimalRecords"))
+        assertTrue(dnsJs.contains("probeCandidateIps"))
+        assertTrue(dnsJs.contains("executeChunkedDownloadFacade"))
+        assertTrue(dnsJs.contains("parseContentRangeHeader"))
+        assertTrue(dnsJs.contains("syncBuiltinESMExports"))
+        assertTrue(dnsJs.contains("sc === 416"))
+        assertTrue(dnsJs.contains("delete nextOpts.servername"))
+        assertFalse(dnsJs.contains("8.8.8.8"))
+        assertFalse(dnsJs.contains("1.1.1.1"))
+        assertFalse(dnsJs.contains("rejectUnauthorized: false"))
+
+        // 3. Kilo Code diff preview unblocking (service-worker worker requests + Pierre diff Shadow DOM + touch diff viewer action)
+        assertTrue(shimJs.contains("patchWebviewServiceWorkerJs"))
+        assertTrue(shimJs.contains("getAnyOuterIframeClient"))
+        assertTrue(shimJs.contains("includeUncontrolled:!0,type:\"worker\""))
+        assertTrue(shimJs.contains("adaptPierreDiffShadows"))
+        assertTrue(shimJs.contains("content-visibility: visible !important"))
+        assertTrue(shimJs.contains("""[data-slot="tool-trigger-actions"]"""))
+
+        // 4. Editor Actions Bar horizontal touch scrolling in portrait view
+        assertTrue(mobileCss.contains("width: max-content !important;"))
+        assertTrue(mobileJs.contains(".title .editor-toolbars"))
+        assertTrue(mobileJs.contains("Math.max(0, Math.min(overflow, stripStartLeft - stripDeltaX))"))
+    }
 }
 
 

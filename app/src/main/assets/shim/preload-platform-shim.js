@@ -1827,6 +1827,48 @@
           'details pre, [class*="diff" i] pre, [data-diff] pre, [data-diffs] pre { max-height: none !important; overflow-y: visible !important; }',
           '[data-radix-collapsible-content] pre, [data-state="open"] pre, [class*="accordion" i] pre, [class*="collapsible" i] pre { max-height: none !important; overflow-y: visible !important; }',
           'diffs-container, [data-diff], [data-diffs], [class*="diff" i] { max-width: 100% !important; min-width: 0 !important; }',
+          '[data-component="diff"], [data-component="file"], [data-component="write-content"], [data-component="edit-content"], [data-component="apply-patch-file-diff"], diffs-container {',
+          '  content-visibility: visible !important;',
+          '  contain-intrinsic-size: auto !important;',
+          '  max-width: 100% !important;',
+          '  min-width: 0 !important;',
+          '}',
+          '[data-component="write-content"], [data-component="edit-content"], [data-component="apply-patch-file-diff"] {',
+          '  display: block !important;',
+          '  width: 100% !important;',
+          '  overflow-x: auto !important;',
+          '  overflow-y: visible !important;',
+          '}',
+          'diffs-container {',
+          '  display: block !important;',
+          '  width: 100% !important;',
+          '  overflow-x: auto !important;',
+          '  -webkit-overflow-scrolling: touch !important;',
+          '}',
+          '[data-slot="accordion-content"][data-expanded],',
+          '[data-slot="accordion-content"][data-state="open"],',
+          '[data-slot="collapsible-content"][data-expanded],',
+          '[data-slot="collapsible-content"][data-state="open"],',
+          '[data-scope="apply-patch"] [data-slot="accordion-content"][data-expanded],',
+          '[data-scope="apply-patch"] [data-slot="accordion-content"][data-state="open"],',
+          '[data-component="accordion"] [data-slot="accordion-content"][data-expanded],',
+          '[data-component="accordion"] [data-slot="accordion-content"][data-state="open"] {',
+          '  display: block !important;',
+          '  height: auto !important;',
+          '  max-height: none !important;',
+          '  overflow: visible !important;',
+          '  opacity: 1 !important;',
+          '  visibility: visible !important;',
+          '}',
+          '@media (pointer: coarse), (hover: none) {',
+          '  [data-slot="tool-trigger-actions"],',
+          '  [data-component="write-trigger"] [data-slot="tool-trigger-actions"],',
+          '  [data-component="edit-trigger"] [data-slot="tool-trigger-actions"],',
+          '  [data-slot="assistant-copy-wrapper"] {',
+          '    opacity: 1 !important;',
+          '    pointer-events: auto !important;',
+          '  }',
+          '}',
           '[data-radix-collapsible-content], [data-radix-accordion-item], [class*="accordion" i], [class*="collapsible" i] { max-width: 100% !important; min-width: 0 !important; }',
           'details[data-diff], details[data-diffs], [class*="diff" i] details { max-width: 100% !important; }',
           '[role="alert"], .error, [class*="error" i], [data-vsc-error-box="true"] {',
@@ -1924,10 +1966,24 @@ function __vscodiumAdaptMobileWebview(doc, win) {
       if (!cur) return false;
       if (typeof cur.closest === 'function') {
         return !!cur.closest(
-          'details, summary, [aria-expanded], [data-state="open"], [data-state="closed"], [data-radix-collapsible-content], [data-radix-accordion-item], [class*="diff" i], [class*="accordion" i], [class*="collapsible" i], [class*="file-change" i], [data-diff], [data-diffs], .diffs-container'
+          'details, summary, diffs-container, [aria-expanded], [data-expanded], [data-closed], [data-state="open"], [data-state="closed"], [data-radix-collapsible-content], [data-radix-accordion-item], [data-scope="apply-patch"], [data-component="accordion"], [data-component="basic-tool"], [data-component="write-tool"], [data-component="edit-tool"], [data-component="apply-patch-tool"], [data-component="write-content"], [data-component="edit-content"], [data-component="apply-patch-file-diff"], [data-component="diff"], [data-component="file"], [class*="diff" i], [class*="accordion" i], [class*="collapsible" i], [class*="file-change" i], [data-diff], [data-diffs], .diffs-container'
         );
       }
       return false;
+    };
+    var adaptPierreDiffShadows = function() {
+      try {
+        var hosts = doc.querySelectorAll('diffs-container');
+        for (var dIdx = 0; dIdx < hosts.length; dIdx++) {
+          var host = hosts[dIdx];
+          var root = host && host.shadowRoot;
+          if (!root || root.querySelector('[data-vsc-diff-shadow="true"]')) continue;
+          var sEl = doc.createElement('style');
+          sEl.setAttribute('data-vsc-diff-shadow', 'true');
+          sEl.textContent = ':host { display: block; width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; content-visibility: visible !important; contain-intrinsic-size: auto !important; } [data-diffs], [data-diff] { min-width: 0; max-width: 100%; content-visibility: visible !important; contain-intrinsic-size: auto !important; }';
+          root.appendChild(sEl);
+        }
+      } catch (_) {}
     };
     var syncOneTextareaOverlay = function(ta) {
       if (!win || typeof win.getComputedStyle !== 'function' || !ta || !ta.isConnected) return;
@@ -2123,6 +2179,7 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           }
         }
         syncTransparentTextareaOverlays();
+        adaptPierreDiffShadows();
         // Sanitize "null" error headers/details (E5)
         var errTitles = doc.querySelectorAll('.startup-error-firstline, .startup-error-title, [class*="error-title" i]');
         for (var tIdx = 0; tIdx < errTitles.length; tIdx++) {
@@ -2221,6 +2278,8 @@ function __vscodiumAdaptMobileWebview(doc, win) {
       });
       var reAdapt = function(ev) {
         if (ev && ev.target && isDiffOrCollapsibleEl(ev.target)) {
+          setTimeout(adaptPierreDiffShadows, 80);
+          setTimeout(adaptPierreDiffShadows, 300);
           return;
         }
         setTimeout(runLayoutAdapt, 80);
@@ -2230,6 +2289,17 @@ function __vscodiumAdaptMobileWebview(doc, win) {
       doc.addEventListener('input', syncTransparentTextareaOverlays, { passive: true });
       doc.addEventListener('click', reAdapt, { passive: true });
       doc.addEventListener('pointerup', reAdapt, { passive: true });
+      if (typeof win.MutationObserver === 'function' && doc.body) {
+        var diffShadowTimer = null;
+        var mo = new win.MutationObserver(function() {
+          if (diffShadowTimer) return;
+          diffShadowTimer = setTimeout(function() {
+            diffShadowTimer = null;
+            adaptPierreDiffShadows();
+          }, 120);
+        });
+        mo.observe(doc.body, { childList: true, subtree: true });
+      }
     }
   } catch (_) {}
 }
@@ -2265,6 +2335,52 @@ function __vscodiumAdaptMobileWebview(doc, win) {
             '$1sha256-' + nextHash + '$2'
           );
           return nextHtml;
+        }
+
+        function patchWebviewServiceWorkerJs(js) {
+          if (!js || js.includes('getAnyOuterIframeClient')) {
+            return js;
+          }
+          const clientLookupTarget = 'let e=await sw.clients.get(t.clientId);if(!e&&(e=await getWorkerClientForId(t.clientId),!e))return console.error("Could not find inner client for request"),notFound();const s=getWebviewIdForClient(e);if(!s&&e.type!=="worker"&&e.type!=="sharedworker")return console.error("Could not resolve webview id"),notFound();';
+          const outerTarget = 'let h;if(s&&(h=await getOuterIframeClient(s),!h.length))return console.log("Could not find parent client for request"),notFound();';
+          const semTarget = 'const p=shouldLimitHostResourceResponseBodies&&s?await hostResourceResponseBodySemaphore.acquire():()=>{},';
+          const localhostLookupTarget = 'const e=await sw.clients.get(t.clientId);if(!e)return fetch(t.request);const s=getWebviewIdForClient(e);if(!s&&e.type!=="worker"&&e.type!=="sharedworker")return console.error("Could not resolve webview id"),fetch(t.request);';
+          const localhostTarget = 'if(s){const d=await getOuterIframeClient(s);';
+          const fnAnchor = 'async function getWorkerClientForId(t){';
+          const workerClientsMatchTarget = 'const r=await sw.clients.matchAll({type:"worker"}),e=await sw.clients.matchAll({type:"sharedworker"});';
+          if (!js.includes(clientLookupTarget) || !js.includes(outerTarget) || !js.includes(fnAnchor)) {
+            return js;
+          }
+          let patched = js
+            .replace(
+              clientLookupTarget,
+              'let e=await sw.clients.get(t.clientId);if(!e&&(e=await getWorkerClientForId(t.clientId),!e))e=null;const s=e?getWebviewIdForClient(e):null;'
+            )
+            .replace(
+              outerTarget,
+              'let h;if(s){if(h=await getOuterIframeClient(s),!h.length)return console.log("Could not find parent client for request"),notFound()}else if(!e||e.type==="worker"||e.type==="sharedworker"){if(h=await getAnyOuterIframeClient(),!h.length)return console.log("Could not find parent client for worker request"),notFound()}else return console.error("Could not resolve webview id"),notFound();'
+            )
+            .replace(
+              semTarget,
+              'const p=shouldLimitHostResourceResponseBodies&&(s||(h&&h.length))?await hostResourceResponseBodySemaphore.acquire():()=>{},'
+            )
+            .replace(
+              localhostLookupTarget,
+              'const e=await sw.clients.get(t.clientId)||await getWorkerClientForId(t.clientId);const s=e?getWebviewIdForClient(e):null;if(!s&&e&&e.type!=="worker"&&e.type!=="sharedworker")return console.error("Could not resolve webview id"),fetch(t.request);'
+            )
+            .replace(
+              localhostTarget,
+              'if(s||!e||e.type==="worker"||e.type==="sharedworker"){const d=s?await getOuterIframeClient(s):await getAnyOuterIframeClient();'
+            )
+            .replace(
+              fnAnchor,
+              'async function getAnyOuterIframeClient(){return(await sw.clients.matchAll({includeUncontrolled:!0})).filter(e=>{const s=new URL(e.url);return(s.pathname===`${rootPath}/`||s.pathname===`${rootPath}/index.html`||s.pathname===`${rootPath}/index-no-csp.html`)&&!!s.searchParams.get("id")})}' + fnAnchor
+            )
+            .replace(
+              workerClientsMatchTarget,
+              'const r=await sw.clients.matchAll({includeUncontrolled:!0,type:"worker"}),e=await sw.clients.matchAll({includeUncontrolled:!0,type:"sharedworker"});'
+            );
+          return patched;
         }
 
         const PRE_STATIC_RE = /^\/[^/]+\/static\/out\/vs\/workbench\/contrib\/webview\/browser\/pre\/.*$/;
@@ -2354,12 +2470,12 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           };
         }
 
-        function bufferAndPatchHtmlResponse(res, transformFn) {
+        function bufferAndPatchTextResponse(res, matchContentTypeFn, transformFn) {
           const origSetHeader = res.setHeader.bind(res);
           const origWriteHead = res.writeHead.bind(res);
           const origWrite = res.write.bind(res);
           const origEnd = res.end.bind(res);
-          let shouldBufferHtml = false;
+          let shouldBuffer = false;
           let pendingWriteHeadArgs = null;
           const chunks = [];
 
@@ -2386,8 +2502,8 @@ function __vscodiumAdaptMobileWebview(doc, win) {
             }
             const ct = (hdrs && (hdrs['Content-Type'] || hdrs['content-type'])) ||
               res.getHeader('content-type') || '';
-            if (statusCode === 200 && String(ct).toLowerCase().includes('text/html')) {
-              shouldBufferHtml = true;
+            if (statusCode === 200 && matchContentTypeFn(String(ct).toLowerCase())) {
+              shouldBuffer = true;
               if (hdrs) {
                 delete hdrs['Content-Length'];
                 delete hdrs['content-length'];
@@ -2402,7 +2518,7 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           };
 
           res.write = function(chunk, encoding, cb) {
-            if (shouldBufferHtml) {
+            if (shouldBuffer) {
               if (chunk) {
                 chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof encoding === 'string' ? encoding : 'utf8'));
               }
@@ -2414,12 +2530,12 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           };
 
           res.end = function(chunk, encoding, cb) {
-            if (shouldBufferHtml) {
+            if (shouldBuffer) {
               if (chunk && typeof chunk !== 'function') {
                 chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof encoding === 'string' ? encoding : 'utf8'));
               }
-              const html = Buffer.concat(chunks).toString('utf8');
-              const patched = transformFn(html);
+              const body = Buffer.concat(chunks).toString('utf8');
+              const patched = transformFn(body);
               const buf = Buffer.from(patched, 'utf8');
               if (pendingWriteHeadArgs) {
                 origWriteHead.apply(res, pendingWriteHeadArgs);
@@ -2431,6 +2547,18 @@ function __vscodiumAdaptMobileWebview(doc, win) {
             }
             return origEnd(chunk, encoding, cb);
           };
+        }
+
+        function bufferAndPatchHtmlResponse(res, transformFn) {
+          return bufferAndPatchTextResponse(res, function(ct) {
+            return ct.includes('text/html');
+          }, transformFn);
+        }
+
+        function bufferAndPatchJsResponse(res, transformFn) {
+          return bufferAndPatchTextResponse(res, function(ct) {
+            return ct.includes('javascript') || ct.includes('ecmascript') || ct === '';
+          }, transformFn);
         }
 
         function parseCookieMap(cookieHeader) {
@@ -2713,6 +2841,9 @@ function __vscodiumAdaptMobileWebview(doc, win) {
               if (req.method === 'GET' && pathname.endsWith('/pre/index.html')) {
                 if (req.headers) delete req.headers['accept-encoding'];
                 bufferAndPatchHtmlResponse(res, patchWebviewPreIndexHtml);
+              } else if (req.method === 'GET' && pathname.endsWith('/pre/service-worker.js')) {
+                if (req.headers) delete req.headers['accept-encoding'];
+                bufferAndPatchJsResponse(res, patchWebviewServiceWorkerJs);
               }
               return listener.call(this, req, res);
             }
@@ -2781,6 +2912,7 @@ function __vscodiumAdaptMobileWebview(doc, win) {
         Object.defineProperty(http, '__vscodiumWebviewPatched', { value: true });
         if (typeof globalThis !== 'undefined') {
           globalThis.__vscodiumPatchWebviewPreIndexHtml = patchWebviewPreIndexHtml;
+          globalThis.__vscodiumPatchWebviewServiceWorkerJs = patchWebviewServiceWorkerJs;
           globalThis.__vscodiumPatchWorkbenchJsStreamResponse = patchWorkbenchJsStreamResponse;
           globalThis.__vscodiumHandleWorkspaceImportRequest = handleWorkspaceImportRequest;
           globalThis.__vscodiumResolveActiveWorkspaceRoot = resolveActiveWorkspaceRoot;
@@ -2803,6 +2935,7 @@ function __vscodiumAdaptMobileWebview(doc, win) {
       findPtySoPath,
       WorkerAsChildProcess,
       patchWebviewPreIndexHtml: globalThis.__vscodiumPatchWebviewPreIndexHtml || null,
+      patchWebviewServiceWorkerJs: globalThis.__vscodiumPatchWebviewServiceWorkerJs || null,
       patchWorkbenchJsStreamResponse: globalThis.__vscodiumPatchWorkbenchJsStreamResponse || null,
       handleWorkspaceImportRequest: globalThis.__vscodiumHandleWorkspaceImportRequest || null,
       resolveActiveWorkspaceRoot: globalThis.__vscodiumResolveActiveWorkspaceRoot || null,
