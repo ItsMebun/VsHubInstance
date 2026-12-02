@@ -1974,7 +1974,82 @@ class VSCodiumImprovementsTest {
         assertTrue(mobileJs.contains("getSidebarSourceSignature"))
         assertFalse(mobileJs.contains("importBtn.innerHTML"))
     }
+
+    @Test
+    fun testHamburgerMenuExtensionIconsImportPersistenceAndFloatingTouchDismissal() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+        val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+
+        // 1. Hamburger Application Menu toggle, viewport clamping, and non-overflowing holder
+        assertTrue(mobileJs.contains("isNativeMenubarOpen"))
+        assertTrue(mobileJs.contains("dismissAllMenubarPopups"))
+        assertTrue(mobileJs.contains("clampFloatingElementToViewport"))
+        assertTrue(mobileJs.contains("clampAndWireMenubarHolders"))
+        assertTrue(mobileJs.contains("__vscMenuWasOpenOnPress"))
+        assertTrue(mobileCss.contains(".menubar-menu-items-holder .monaco-submenu"))
+        assertTrue(mobileCss.contains("overflow: visible !important;\n    box-shadow: none !important;"))
+
+        // 2. Skip ancestor-hidden activity bar duplicates & preserve extension icon CSS mask / background / SVG
+        assertTrue(mobileJs.contains("isElementHiddenByAncestorDisplayNone"))
+        assertTrue(mobileJs.contains("extractIconVisualMeta"))
+        assertTrue(mobileJs.contains("webkitMaskImage"))
+        assertTrue(mobileJs.contains("cloneNode(true)"))
+        assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-view-btn"] > span"""))
+
+        // 3. Persistent Explorer Import Files/Folders action & CSS centering
+        assertTrue(mobileJs.contains(".explorer-folders-view"))
+        assertTrue(mobileJs.contains("ensureAllExplorerImportActionsIfNeeded"))
+        assertTrue(mobileCss.contains("""[data-vsc-role="import-action-item"] > .action-label"""))
+
+        // 4. Comprehensive floating UI touch compatibility, action-widget/list dispatch, and outside-tap dismissal
+        assertTrue(mobileJs.contains("action-list-submenu-panel"))
+        assertTrue(mobileJs.contains(".monaco-list-row, .action-list-item"))
+        assertTrue(mobileJs.contains("dismissQuickInputWidget"))
+        assertTrue(mobileJs.contains("dismissDialogModal"))
+        assertTrue(mobileJs.contains("clampAllFloatingWidgets"))
+        assertTrue(mobileJs.contains("getVisualViewportHeight"))
+        assertTrue(mobileJs.contains("customMenuDismissSuppressUntil"))
+        assertTrue(mobileJs.contains("__vscBannerTapWired"))
+        assertTrue(mobileCss.contains("--vsc-vv-h"))
+        assertTrue(mobileCss.contains(".monaco-dialog-box .dialog-toolbar-row .action-label"))
+        assertTrue(mobileCss.contains(".find-widget .codicon-widget-close"))
+        assertTrue(mobileCss.contains(".notifications-center-header .action-label"))
+    }
+
+    @Test
+    fun testSidebarStackingFloatingBackdropsAndTouchStability() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+        val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+
+        // 1. Menubar popup stacking above Kilo Code webview & resize handle
+        assertTrue(mobileJs.contains("syncMenubarOpenAttr"))
+        assertTrue(mobileJs.contains("data-vsc-menubar-open"))
+        assertTrue(mobileJs.contains("data-vsc-has-sidebar-wv"))
+        assertTrue(mobileCss.contains("""html[data-vsc-menubar-open="true"]"""))
+        assertTrue(mobileCss.contains("""data-vsc-has-sidebar-wv="true""""))
+        assertTrue(mobileCss.contains("""html[data-vsc-menubar-open="true"][data-vsc-drawer-mode="true"][data-vsc-drawer-open="true"] [data-vsc-role="sidebar-handle"]"""))
+
+        // 2. Non-leaky floating backdrops & overlay edge-swipe suppression
+        assertTrue(mobileJs.contains("syncFloatingBackdrops"))
+        assertTrue(mobileJs.contains("vsc-floating-backdrop"))
+        assertTrue(mobileJs.contains("quick-input-backdrop"))
+        assertTrue(mobileJs.contains("anyOverlayOpen"))
+        assertTrue(mobileCss.contains("""[data-vsc-role="quick-input-backdrop"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-role="vsc-floating-backdrop"]"""))
+        assertTrue(mobileCss.contains("touch-action: pan-y !important;"))
+
+        // 3. Extension icon CSS stylesheet lookup + clean SVG fallback (no "FI" letters) + tap-stable DOM reuse
+        assertTrue(mobileJs.contains("extractCssMaskFromStyleSheets"))
+        assertTrue(mobileJs.contains("createGenericExtensionSvg"))
+        assertTrue(mobileJs.contains("__vscProxiedSig"))
+        assertTrue(mobileJs.contains("__vscSourceSig"))
+
+        // 4. Hitbox clearance, touch feedback, and hover containment
+        assertTrue(mobileCss.contains("@media (hover: hover)"))
+        assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-view-btn"]:active"""))
+        assertTrue(mobileCss.contains("right: 18px !important;"))
+        assertTrue(mobileCss.contains("width: 32px !important;"))
+    }
 }
-
-
-

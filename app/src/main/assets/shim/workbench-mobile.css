@@ -295,8 +295,11 @@ body,
 
 .part.banner .action-container .action-label,
 .editor-banner .action-container .action-label {
-  min-width: 32px !important;
-  min-height: 26px !important;
+  min-width: 34px !important;
+  min-height: 32px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
 }
 
 .part.banner[data-vsc-banner-expanded="true"],
@@ -328,8 +331,8 @@ body,
 
 [data-vsc-role="banner-toggle"] {
   flex: 0 0 auto !important;
-  min-width: 32px !important;
-  min-height: 26px !important;
+  min-width: 36px !important;
+  min-height: 32px !important;
   padding: 0 6px !important;
   margin: 0 2px !important;
   border: none !important;
@@ -597,7 +600,8 @@ body,
   gap: 2px !important;
 }
 
-[data-vsc-role="pane-header-overflow"] {
+[data-vsc-role="pane-header-overflow"],
+.monaco-pane-view .pane > .pane-header .actions [data-vsc-role="import-action-item"] > .action-label {
   display: inline-flex !important;
   align-items: center !important;
   justify-content: center !important;
@@ -652,8 +656,24 @@ body,
   white-space: nowrap !important;
 }
 
-[data-vsc-role="pane-header-overflow-item"]:hover,
-[data-vsc-role="pane-header-overflow-item"]:focus {
+[data-vsc-role="pane-header-overflow-item"] > span:first-child {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 16px !important;
+  height: 16px !important;
+  flex-shrink: 0 !important;
+}
+
+@media (hover: hover) {
+  [data-vsc-role="pane-header-overflow-item"]:hover {
+    background: var(--vscode-menu-selectionBackground, rgba(128, 128, 128, 0.22)) !important;
+    color: var(--vscode-menu-selectionForeground, var(--vscode-foreground)) !important;
+  }
+}
+
+[data-vsc-role="pane-header-overflow-item"]:focus,
+[data-vsc-role="pane-header-overflow-item"]:active {
   background: var(--vscode-menu-selectionBackground, rgba(128, 128, 128, 0.22)) !important;
   color: var(--vscode-menu-selectionForeground, var(--vscode-foreground)) !important;
 }
@@ -710,10 +730,13 @@ body,
 }
 
 .action-widget,
+.monaco-workbench .action-widget {
+  z-index: 2585 !important;
+}
+
 .action-list-submenu-panel,
-.monaco-workbench .action-widget,
 .monaco-workbench .action-list-submenu-panel {
-  z-index: 2548 !important;
+  z-index: 2588 !important;
 }
 
 .notifications-toasts,
@@ -725,12 +748,34 @@ body,
 
 .monaco-select-box-dropdown-container,
 .monaco-workbench .monaco-select-box-dropdown-container {
-  z-index: 2560 !important;
+  z-index: 2586 !important;
+}
+
+[data-vsc-role="quick-input-backdrop"] {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  z-index: 2569 !important;
+  background: transparent !important;
+  pointer-events: auto !important;
+  touch-action: none !important;
 }
 
 .quick-input-widget,
 .monaco-workbench .quick-input-widget {
   z-index: 2570 !important;
+}
+
+[data-vsc-role="vsc-floating-backdrop"] {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  z-index: 2589 !important;
+  background: transparent !important;
+  pointer-events: auto !important;
+  touch-action: none !important;
 }
 
 .context-view,
@@ -747,21 +792,38 @@ body,
 .monaco-dialog-modal-block,
 .monaco-workbench .monaco-dialog-modal-block {
   z-index: 2595 !important;
+  touch-action: none !important;
 }
 
-/* Flat surfaces & viewport clamping for overlay widgets (Quick Input, Dialogs, Menus, Hover, Suggest, Find, Toasts) */
+/* Flat surfaces & viewport clamping for overlay widgets (Quick Input, Dialogs, Menus, Action Widgets, Hover, Suggest, Find, Toasts) */
 .quick-input-widget,
 .monaco-dialog-box,
 .monaco-menu,
+.action-widget,
+.action-list-submenu-panel,
+.monaco-select-box-dropdown-container,
 .monaco-workbench .monaco-hover,
 .monaco-workbench .suggest-widget,
 .monaco-workbench .parameter-hints-widget,
 .notifications-toasts,
+.notifications-center,
 .notification-toast,
 .find-widget {
   box-shadow: none !important;
   max-width: calc(100vw - 16px) !important;
   box-sizing: border-box !important;
+}
+
+.action-widget,
+.action-list-submenu-panel,
+.monaco-select-box-dropdown-container {
+  max-height: min(65vh, calc(var(--vsc-vv-h, 100vh) - 24px)) !important;
+  overflow-y: auto !important;
+  border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border, transparent)) !important;
+}
+
+.action-list-item {
+  min-height: 36px !important;
 }
 
 .monaco-workbench .context-view.monaco-menu-container {
@@ -787,6 +849,8 @@ body,
   right: 8px !important;
   margin-left: 0 !important;
   width: auto !important;
+  max-height: calc(var(--vsc-vv-h, 100vh) - 16px) !important;
+  overflow: hidden !important;
   border: 1px solid var(--vscode-widget-border, transparent) !important;
 }
 
@@ -795,13 +859,34 @@ body,
   gap: 6px !important;
 }
 
+.quick-input-header .monaco-action-bar .action-label {
+  min-width: 32px !important;
+  min-height: 32px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+
+.quick-input-list {
+  max-height: calc(var(--vsc-vv-h, 100vh) - 110px) !important;
+}
+
 .monaco-dialog-box {
   width: calc(100vw - 24px) !important;
   min-width: min(280px, calc(100vw - 24px)) !important;
   max-width: min(520px, calc(100vw - 24px)) !important;
-  max-height: calc(100vh - 24px) !important;
+  max-height: calc(var(--vsc-vv-h, 100vh) - 24px) !important;
   border: 1px solid var(--vscode-widget-border, transparent) !important;
   overflow-y: auto !important;
+  touch-action: pan-y !important;
+}
+
+.monaco-dialog-box .dialog-toolbar-row .action-label {
+  min-width: 36px !important;
+  min-height: 36px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
 }
 
 .monaco-dialog-box > .dialog-buttons-row > .dialog-buttons {
@@ -816,7 +901,7 @@ body,
 }
 
 .monaco-menu {
-  max-height: 70vh !important;
+  max-height: min(70vh, calc(var(--vsc-vv-h, 100vh) - 24px)) !important;
   overflow-y: auto !important;
   border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border, transparent)) !important;
 }
@@ -851,8 +936,22 @@ body,
   left: 6px !important;
   width: auto !important;
   max-width: calc(100vw - 12px) !important;
-  max-height: calc(100vh - 72px) !important;
+  max-height: min(calc(100vh - 72px), calc(var(--vsc-vv-h, 100vh) - 64px)) !important;
   overflow-y: auto !important;
+}
+
+.notifications-center {
+  max-width: calc(100vw - 12px) !important;
+  max-height: min(calc(100vh - 72px), calc(var(--vsc-vv-h, 100vh) - 64px)) !important;
+}
+
+.notifications-center-header .action-label,
+.notification-list-item-toolbar-container .action-label {
+  min-width: 32px !important;
+  min-height: 32px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
 }
 
 .notification-toast {
@@ -898,6 +997,17 @@ body,
 .find-widget {
   right: 6px !important;
   max-width: calc(100% - 12px) !important;
+  max-height: calc(var(--vsc-vv-h, 100vh) - 16px) !important;
+  overflow-y: auto !important;
+}
+
+.find-widget .monaco-action-bar .action-label,
+.find-widget .codicon-widget-close {
+  min-width: 32px !important;
+  min-height: 32px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
 }
 
 /* Search, SCM, Run & Debug, Extensions sidebar responsiveness & text wrapping */
@@ -1813,8 +1923,49 @@ body,
     pointer-events: auto !important;
     z-index: 2590 !important;
     max-width: calc(100vw - 16px) !important;
-    max-height: 70vh !important;
-    overflow-y: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    box-shadow: none !important;
+  }
+
+  .menubar-menu-items-holder .monaco-submenu {
+    position: fixed !important;
+    z-index: 2592 !important;
+    overflow: visible !important;
+  }
+
+  .context-view .monaco-submenu {
+    max-width: calc(100vw - 16px) !important;
+  }
+
+  /* Break out of .part.sidebar z-index: 60 stacking trap while hamburger menubar is open so popups sit above Kilo Code (61) and resize handle (70) */
+  html[data-vsc-menubar-open="true"] .monaco-workbench:not(.nosidebar) .part.sidebar,
+  html[data-vsc-menubar-open="true"] .monaco-workbench:not(.nosidebar) .monaco-grid-view .monaco-split-view2.horizontal > .monaco-scrollable-element > .split-view-container > .split-view-view:has(> .part.sidebar) {
+    z-index: 2590 !important;
+    overflow: visible !important;
+  }
+
+  html[data-vsc-menubar-open="true"] .monaco-workbench:not(.nosidebar) .part.sidebar > .composite.title {
+    background: var(--vscode-sideBar-background, #171A21) !important;
+  }
+
+  html[data-vsc-menubar-open="true"] .monaco-workbench:not(.nosidebar) .part.sidebar:not([data-vsc-has-sidebar-wv="true"]) > .content {
+    overflow: hidden !important;
+  }
+
+  html[data-vsc-menubar-open="true"] .monaco-workbench:not(.nosidebar) .part.sidebar[data-vsc-has-sidebar-wv="true"] {
+    background: transparent !important;
+    border-right-color: transparent !important;
+  }
+
+  html[data-vsc-menubar-open="true"] .monaco-workbench:not(.nosidebar) .part.sidebar[data-vsc-has-sidebar-wv="true"] > .content {
+    opacity: 0 !important;
+    pointer-events: none !important;
+  }
+
+  html[data-vsc-menubar-open="true"][data-vsc-drawer-mode="true"][data-vsc-drawer-open="true"] [data-vsc-role="sidebar-handle"] {
+    z-index: 58 !important;
+    pointer-events: none !important;
   }
 
   .part.sidebar[data-vsc-custom-sidebar="true"] > .composite.title > .title-label {
@@ -1966,6 +2117,17 @@ body,
     cursor: pointer !important;
   }
 
+  [data-vsc-role="sidebar-view-btn"] > span,
+  [data-vsc-role="sidebar-views-overflow-item"] > span:first-child {
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    width: 18px !important;
+    height: 18px !important;
+    flex-shrink: 0 !important;
+    color: inherit !important;
+  }
+
   [data-vsc-role="sidebar-views-overflow"][hidden],
   [data-vsc-role="sidebar-view-btn"][data-vsc-overflowed="true"] {
     display: none !important;
@@ -2014,6 +2176,17 @@ body,
     box-sizing: border-box !important;
   }
 
+  [data-vsc-role="sidebar-view-btn"]:active,
+  [data-vsc-role="sidebar-views-overflow"]:active,
+  [data-vsc-role="sidebar-proxied-action"]:active,
+  [data-vsc-role="sidebar-width-toggle"]:active,
+  [data-vsc-role="sidebar-close-btn"]:active,
+  [data-vsc-role="sidebar-views-overflow-item"]:active,
+  [data-vsc-role="empty-action-btn"]:active,
+  [data-vsc-role="banner-toggle"]:active {
+    opacity: 0.78 !important;
+  }
+
   [data-vsc-role="sidebar-views-overflow-item"][data-vsc-active="true"] {
     background: var(--vscode-list-activeSelectionBackground, rgba(91, 157, 255, 0.2)) !important;
     color: var(--vscode-activityBar-foreground, var(--vscode-focusBorder, #5B9DFF)) !important;
@@ -2040,7 +2213,7 @@ body,
 
   .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-pane-view .pane > .pane-header {
     padding-left: 4px !important;
-    padding-right: 18px !important;
+    padding-right: 20px !important;
   }
 
   .monaco-workbench:not(.nosidebar) .part.sidebar .monaco-pane-view .pane > .pane-header:not([data-vsc-measuring="true"]) > h3.title {
@@ -2147,8 +2320,8 @@ body,
     left: env(safe-area-inset-left, 0px) !important;
     top: 50% !important;
     transform: translateY(-50%) !important;
-    width: 24px !important;
-    min-width: 24px !important;
+    width: 32px !important;
+    min-width: 32px !important;
     height: 56px !important;
     padding: 0 !important;
     margin: 0 !important;
@@ -2201,7 +2374,7 @@ body,
   }
 
   .part.sidebar [data-vsc-role="touch-scrollbar"] {
-    right: 10px !important;
+    right: 18px !important;
   }
 
   .monaco-workbench .part.statusbar {

@@ -266,18 +266,32 @@
         dispatchWorkbenchKey({ key: 'o', code: 'KeyO', keyCode: 79, ctrlKey: true });
       }, 30);
     }
+    if (action === 'command-palette') {
+      setTimeout(function() {
+        wireContextViewBlocks();
+        syncFloatingBackdrops();
+      }, 40);
+      setTimeout(function() {
+        wireContextViewBlocks();
+        syncFloatingBackdrops();
+      }, 160);
+    }
     scheduleSync(120);
     scheduleSync(450);
   }
 
   function syncOverlayWebviews(overrideWidth) {
     var contents = document.querySelectorAll('.webview-overlay-content');
-    if (!contents || contents.length === 0) return;
+    var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
+    if (!contents || contents.length === 0) {
+      if (sidebar) sidebar.removeAttribute('data-vsc-has-sidebar-wv');
+      return;
+    }
 
     var wb = document.querySelector('.monaco-workbench');
-    var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
     var drawerMode = isDrawerMode();
     var isSidebarOpen = !!wb && !wb.classList.contains('nosidebar');
+    var hasVisibleSidebarWv = false;
     var sRect = sidebar ? sidebar.getBoundingClientRect() : null;
     if (isSidebarOpen && sidebar && (!sRect || sRect.width <= 12) && typeof overrideWidth !== 'number') {
       isSidebarOpen = false;
@@ -350,6 +364,7 @@
       var wvHeight = Math.round(bottomLimit - topBase);
 
       if (wvWidth > 12 && wvHeight > 12) {
+        hasVisibleSidebarWv = true;
         rootEl.removeAttribute('data-vsc-wv-hidden');
         rootEl.setAttribute('data-vsc-wv-bounds', 'true');
         rootEl.style.setProperty('--vsc-wv-top', wvTop + 'px');
@@ -359,6 +374,13 @@
       } else {
         rootEl.setAttribute('data-vsc-wv-hidden', 'true');
         rootEl.removeAttribute('data-vsc-wv-bounds');
+      }
+    }
+    if (sidebar) {
+      if (hasVisibleSidebarWv) {
+        sidebar.setAttribute('data-vsc-has-sidebar-wv', 'true');
+      } else {
+        sidebar.removeAttribute('data-vsc-has-sidebar-wv');
       }
     }
   }
@@ -376,6 +398,211 @@
     if (overflowBtn) {
       overflowBtn.setAttribute('aria-expanded', 'false');
     }
+    syncFloatingBackdrops();
+  }
+
+  function isWorkbenchLightTheme() {
+    var wb = document.querySelector('.monaco-workbench');
+    return !!(wb && wb.classList && (wb.classList.contains('vs') || wb.classList.contains('hc-light')));
+  }
+
+  function extractCssMaskFromStyleSheets(el) {
+    var out = {};
+    if (!el || !document.styleSheets) return out;
+    var rawCls = typeof el.className === 'string'
+      ? el.className
+      : (el.getAttribute ? (el.getAttribute('class') || '') : '');
+    var clsParts = rawCls ? rawCls.trim().split(/\s+/) : [];
+    if (clsParts.length === 0 && el.classList && typeof el.classList.length === 'number') {
+      for (var ci = 0; ci < el.classList.length; ci++) {
+        var token = el.classList.item ? el.classList.item(ci) : el.classList[ci];
+        if (token) clsParts.push(token);
+      }
+    }
+    var targetClasses = [];
+    for (var c = 0; c < clsParts.length; c++) {
+      var cls = clsParts[c];
+      if (cls && (cls.indexOf('activity-') === 0 || cls.indexOf('terminal-uri-icon-') === 0 ||
+          (cls !== 'action-label' && cls !== 'uri-icon' && cls !== 'icon' && cls !== 'codicon'))) {
+        targetClasses.push('.' + cls);
+      }
+    }
+    if (targetClasses.length === 0) return out;
+    function extractUrlToken(raw) {
+      if (!raw || raw === 'none') return '';
+      var m = String(raw).match(/url\((?:["'][^"']*["']|[^)]+)\)/i);
+      return m ? m[0] : '';
+    }
+    try {
+      for (var s = 0; s < document.styleSheets.length; s++) {
+        var rules = null;
+        try { rules = document.styleSheets[s].cssRules; } catch (_) { continue; }
+        if (!rules) continue;
+        for (var r = 0; r < rules.length; r++) {
+          var rule = rules[r];
+          if (!rule || !rule.selectorText || !rule.style) continue;
+          var matched = false;
+          for (var t = 0; t < targetClasses.length; t++) {
+            if (rule.selectorText.indexOf(targetClasses[t]) !== -1) {
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) continue;
+          var rs = rule.style;
+          var rWkMask = rs.webkitMaskImage || (rs.getPropertyValue && rs.getPropertyValue('-webkit-mask-image')) || extractUrlToken(rs.webkitMask || (rs.getPropertyValue && rs.getPropertyValue('-webkit-mask'))) || '';
+          var rMask = rs.maskImage || (rs.getPropertyValue && rs.getPropertyValue('mask-image')) || extractUrlToken(rs.mask || (rs.getPropertyValue && rs.getPropertyValue('mask'))) || '';
+          var rBg = rs.backgroundImage || '';
+          if (rWkMask && rWkMask !== 'none') out.webkitMaskImage = rWkMask;
+          if (rMask && rMask !== 'none') out.maskImage = rMask;
+          if (rBg && rBg !== 'none') out.backgroundImage = rBg;
+          if (rs.webkitMaskSize || rs.maskSize) out.maskSize = out.maskSize || rs.webkitMaskSize || rs.maskSize;
+          if (rs.webkitMaskRepeat || rs.maskRepeat) out.maskRepeat = out.maskRepeat || rs.webkitMaskRepeat || rs.maskRepeat;
+          if (rs.webkitMaskPosition || rs.maskPosition) out.maskPosition = out.maskPosition || rs.webkitMaskPosition || rs.maskPosition;
+        }
+      }
+    } catch (_) {}
+    return out;
+  }
+
+  function extractIconVisualMeta(el) {
+    var bgImg = '';
+    var wkMask = '';
+    var maskImg = '';
+    var maskSize = '';
+    var maskRepeat = '';
+    var maskPos = '';
+    var imgSrc = '';
+    var svgNode = null;
+    var detectedCodiconClass = '';
+    var pseudoContent = '';
+    var pseudoFontFamily = '';
+    if (!el) return {};
+
+    function readNodeVisuals(node) {
+      if (!node) return;
+      try {
+        if (node.classList && node.classList.contains('codicon')) {
+          var clsStr = String(node.className || '');
+          if (clsStr && clsStr.indexOf('codicon-') !== -1) {
+            detectedCodiconClass = clsStr;
+          }
+        }
+        if (node.style) {
+          if (!bgImg && node.style.backgroundImage && node.style.backgroundImage !== 'none') bgImg = node.style.backgroundImage;
+          if (!wkMask && node.style.webkitMaskImage && node.style.webkitMaskImage !== 'none') wkMask = node.style.webkitMaskImage;
+          if (!maskImg && node.style.maskImage && node.style.maskImage !== 'none') maskImg = node.style.maskImage;
+          if (!maskSize) maskSize = node.style.webkitMaskSize || node.style.maskSize || '';
+          if (!maskRepeat) maskRepeat = node.style.webkitMaskRepeat || node.style.maskRepeat || '';
+          if (!maskPos) maskPos = node.style.webkitMaskPosition || node.style.maskPosition || '';
+          if (!bgImg && node.style.getPropertyValue) {
+            var varPref = isWorkbenchLightTheme() ? '--background-light' : '--background-dark';
+            var varAlt = isWorkbenchLightTheme() ? '--background-dark' : '--background-light';
+            var bgVar = (node.style.getPropertyValue(varPref) || node.style.getPropertyValue(varAlt) || '').trim();
+            if (bgVar && bgVar !== 'none') bgImg = bgVar;
+          }
+        }
+        if (window.getComputedStyle) {
+          var cs = window.getComputedStyle(node);
+          if (cs) {
+            if (!bgImg && cs.backgroundImage && cs.backgroundImage !== 'none') bgImg = cs.backgroundImage;
+            var csWkMask = cs.webkitMaskImage || (cs.getPropertyValue && cs.getPropertyValue('-webkit-mask-image')) || '';
+            if (!wkMask && csWkMask && csWkMask !== 'none') wkMask = csWkMask;
+            if (!maskImg && cs.maskImage && cs.maskImage !== 'none') maskImg = cs.maskImage;
+            if (!maskSize) maskSize = cs.maskSize || (cs.getPropertyValue && cs.getPropertyValue('-webkit-mask-size')) || '';
+            if (!maskRepeat) maskRepeat = cs.maskRepeat || (cs.getPropertyValue && cs.getPropertyValue('-webkit-mask-repeat')) || '';
+            if (!maskPos) maskPos = cs.maskPosition || (cs.getPropertyValue && cs.getPropertyValue('-webkit-mask-position')) || '';
+            if (!bgImg && cs.getPropertyValue) {
+              var csVarPref = isWorkbenchLightTheme() ? '--background-light' : '--background-dark';
+              var csVarAlt = isWorkbenchLightTheme() ? '--background-dark' : '--background-light';
+              var csBgVar = (cs.getPropertyValue(csVarPref) || cs.getPropertyValue(csVarAlt) || '').trim();
+              if (csBgVar && csBgVar !== 'none') bgImg = csBgVar;
+            }
+          }
+          var pseudos = ['::before', '::after'];
+          for (var p = 0; p < pseudos.length; p++) {
+            var pcs = null;
+            try { pcs = window.getComputedStyle(node, pseudos[p]); } catch (_) {}
+            if (!pcs) continue;
+            if (!bgImg && pcs.backgroundImage && pcs.backgroundImage !== 'none') bgImg = pcs.backgroundImage;
+            var pWkMask = pcs.webkitMaskImage || (pcs.getPropertyValue && pcs.getPropertyValue('-webkit-mask-image')) || '';
+            if (!wkMask && pWkMask && pWkMask !== 'none') wkMask = pWkMask;
+            if (!maskImg && pcs.maskImage && pcs.maskImage !== 'none') maskImg = pcs.maskImage;
+            if (!maskSize) maskSize = pcs.maskSize || (pcs.getPropertyValue && pcs.getPropertyValue('-webkit-mask-size')) || '';
+            if (!maskRepeat) maskRepeat = pcs.maskRepeat || (pcs.getPropertyValue && pcs.getPropertyValue('-webkit-mask-repeat')) || '';
+            if (!maskPos) maskPos = pcs.maskPosition || (pcs.getPropertyValue && pcs.getPropertyValue('-webkit-mask-position')) || '';
+            if (!pseudoContent && !detectedCodiconClass && pcs.content && pcs.content !== 'none' && pcs.content !== 'normal' && pcs.content !== '""' && pcs.content !== "''") {
+              var stripped = pcs.content.replace(/^["']|["']$/g, '');
+              if (stripped && pcs.fontFamily && /codicon|icon/i.test(pcs.fontFamily)) {
+                pseudoContent = stripped;
+                pseudoFontFamily = pcs.fontFamily;
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    try {
+      var imgEl = el.querySelector ? el.querySelector('img') : null;
+      if (imgEl && imgEl.src) imgSrc = imgEl.src;
+      var svgEl = el.querySelector ? el.querySelector('svg') : null;
+      if (svgEl) svgNode = svgEl;
+    } catch (_) {}
+
+    readNodeVisuals(el);
+    try {
+      if (el.querySelectorAll && (!detectedCodiconClass || (!bgImg && !wkMask && !maskImg))) {
+        var childIcons = el.querySelectorAll('.codicon, .theme-icon, .uri-icon, .icon');
+        for (var i = 0; i < childIcons.length; i++) {
+          readNodeVisuals(childIcons[i]);
+        }
+      }
+    } catch (_) {}
+
+    if (!bgImg && !wkMask && !maskImg) {
+      var sheetFallback = extractCssMaskFromStyleSheets(el);
+      if (!wkMask && sheetFallback.webkitMaskImage) wkMask = sheetFallback.webkitMaskImage;
+      if (!maskImg && sheetFallback.maskImage) maskImg = sheetFallback.maskImage;
+      if (!bgImg && sheetFallback.backgroundImage) bgImg = sheetFallback.backgroundImage;
+      if (!maskSize && sheetFallback.maskSize) maskSize = sheetFallback.maskSize;
+      if (!maskRepeat && sheetFallback.maskRepeat) maskRepeat = sheetFallback.maskRepeat;
+      if (!maskPos && sheetFallback.maskPosition) maskPos = sheetFallback.maskPosition;
+    }
+
+    return {
+      backgroundImage: bgImg,
+      webkitMaskImage: wkMask,
+      maskImage: maskImg,
+      maskSize: maskSize,
+      maskRepeat: maskRepeat,
+      maskPosition: maskPos,
+      imgSrc: imgSrc,
+      svgNode: svgNode,
+      detectedCodiconClass: detectedCodiconClass,
+      pseudoContent: pseudoContent,
+      pseudoFontFamily: pseudoFontFamily
+    };
+  }
+
+  function createGenericExtensionSvg() {
+    var svgNs = 'http://www.w3.org/2000/svg';
+    var svg = document.createElementNS(svgNs, 'svg');
+    svg.setAttribute('width', '16');
+    svg.setAttribute('height', '16');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.3');
+    svg.style.width = '16px';
+    svg.style.height = '16px';
+    svg.style.display = 'block';
+    svg.style.pointerEvents = 'none';
+    var p = document.createElementNS(svgNs, 'path');
+    p.setAttribute('d', 'M2.5 4.5h4.5v4.5H2.5zM9 2.5h4.5V7H9zM9 9h4.5v4.5H9zM2.5 11h4.5v2.5H2.5z');
+    p.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(p);
+    return svg;
   }
 
   function createViewButtonIconSpan(meta) {
@@ -383,17 +610,169 @@
     iconSpan.setAttribute('aria-hidden', 'true');
     if (meta.iconClass) {
       iconSpan.className = meta.iconClass;
+    } else if (meta.detectedCodiconClass) {
+      iconSpan.className = meta.detectedCodiconClass;
     }
-    if (meta.backgroundImage) iconSpan.style.backgroundImage = meta.backgroundImage;
+    if (meta.svgNode && typeof meta.svgNode.cloneNode === 'function') {
+      var clonedSvg = meta.svgNode.cloneNode(true);
+      clonedSvg.style.width = '16px';
+      clonedSvg.style.height = '16px';
+      clonedSvg.style.display = 'block';
+      clonedSvg.style.pointerEvents = 'none';
+      iconSpan.appendChild(clonedSvg);
+      return iconSpan;
+    }
+    if (meta.imgSrc) {
+      var img = document.createElement('img');
+      img.src = meta.imgSrc;
+      img.alt = '';
+      img.style.width = '16px';
+      img.style.height = '16px';
+      img.style.display = 'block';
+      img.style.objectFit = 'contain';
+      img.style.pointerEvents = 'none';
+      iconSpan.appendChild(img);
+      return iconSpan;
+    }
+    if (meta.backgroundImage) {
+      iconSpan.style.backgroundImage = meta.backgroundImage;
+      iconSpan.style.display = 'inline-block';
+      iconSpan.style.width = '16px';
+      iconSpan.style.height = '16px';
+      iconSpan.style.backgroundSize = 'contain';
+      iconSpan.style.backgroundRepeat = 'no-repeat';
+      iconSpan.style.backgroundPosition = 'center';
+    }
     if (meta.webkitMaskImage) iconSpan.style.webkitMaskImage = meta.webkitMaskImage;
     if (meta.maskImage) iconSpan.style.maskImage = meta.maskImage;
+    if (meta.webkitMaskImage || meta.maskImage) {
+      iconSpan.style.display = 'inline-block';
+      iconSpan.style.width = '16px';
+      iconSpan.style.height = '16px';
+      iconSpan.style.backgroundColor = 'currentColor';
+      iconSpan.style.webkitMaskSize = meta.maskSize || 'contain';
+      iconSpan.style.maskSize = meta.maskSize || 'contain';
+      iconSpan.style.webkitMaskRepeat = meta.maskRepeat || 'no-repeat';
+      iconSpan.style.maskRepeat = meta.maskRepeat || 'no-repeat';
+      iconSpan.style.webkitMaskPosition = meta.maskPosition || 'center';
+      iconSpan.style.maskPosition = meta.maskPosition || 'center';
+    }
     if (!iconSpan.classList.contains('codicon') &&
         !iconSpan.style.backgroundImage &&
         !iconSpan.style.maskImage &&
         !iconSpan.style.webkitMaskImage) {
-      iconSpan.textContent = meta.fallbackText || '•';
+      if (meta.pseudoContent && meta.pseudoFontFamily) {
+        iconSpan.textContent = meta.pseudoContent;
+        iconSpan.style.fontFamily = meta.pseudoFontFamily;
+        iconSpan.style.fontSize = '16px';
+        iconSpan.style.lineHeight = '1';
+      } else if (meta.fallbackText && meta.isMenuBarButton) {
+        iconSpan.textContent = meta.fallbackText;
+      } else {
+        iconSpan.appendChild(createGenericExtensionSvg());
+      }
     }
     return iconSpan;
+  }
+
+  function isNativeMenubarOpen() {
+    var holders = document.querySelectorAll('.menubar-menu-items-holder');
+    for (var i = 0; i < holders.length; i++) {
+      if (isElementVisiblyShown(holders[i])) return true;
+    }
+    var openBtns = document.querySelectorAll('.menubar .menubar-menu-button.open');
+    for (var j = 0; j < openBtns.length; j++) {
+      if (!isElementHiddenByAncestorDisplayNone(openBtns[j])) return true;
+    }
+    return false;
+  }
+
+  function syncMenubarOpenAttr() {
+    var root = document.documentElement;
+    if (!root) return isNativeMenubarOpen();
+    var open = isNativeMenubarOpen();
+    root.setAttribute('data-vsc-menubar-open', open ? 'true' : 'false');
+    return open;
+  }
+
+  function dismissAllMenubarPopups() {
+    var holders = document.querySelectorAll('.menubar-menu-items-holder');
+    for (var i = 0; i < holders.length; i++) {
+      dismissContextView('menubar-toggle-close', holders[i]);
+    }
+    try {
+      var wb = document.querySelector('.monaco-workbench') || document.body;
+      if (wb) {
+        wb.dispatchEvent(new MouseEvent('mousedown', {
+          bubbles: true, cancelable: true, view: window, button: 0, buttons: 1
+        }));
+      }
+      document.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true
+      }));
+    } catch (_) {}
+    setTimeout(syncMenubarOpenAttr, 20);
+  }
+
+  function getVisualViewportHeight() {
+    var innerH = Math.max(200, window.innerHeight || 800);
+    if (window.visualViewport && typeof window.visualViewport.height === 'number' && window.visualViewport.height > 120) {
+      return Math.min(innerH, Math.round(window.visualViewport.height));
+    }
+    return innerH;
+  }
+
+  function clampFloatingElementToViewport(el, anchorRect) {
+    if (!el || !el.isConnected || !el.getBoundingClientRect) return;
+    if (!isElementVisiblyShown(el)) return;
+    try {
+      var rect = el.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      var vw = Math.max(240, window.innerWidth || 390);
+      var vh = getVisualViewportHeight();
+      var margin = 8;
+      var maxLeft = Math.max(margin, vw - Math.ceil(rect.width) - margin);
+      var maxTop = Math.max(margin, vh - Math.ceil(rect.height) - margin);
+
+      var desiredLeft = rect.left;
+      var desiredTop = rect.top;
+
+      if (anchorRect && typeof anchorRect.bottom === 'number') {
+        desiredLeft = anchorRect.left;
+        var spaceBelow = vh - anchorRect.bottom - margin;
+        var spaceAbove = anchorRect.top - margin;
+        if (rect.height <= spaceBelow || spaceBelow >= spaceAbove) {
+          desiredTop = anchorRect.bottom + 4;
+        } else {
+          desiredTop = Math.max(margin, anchorRect.top - rect.height - 4);
+        }
+      }
+
+      var clampedLeft = Math.max(margin, Math.min(maxLeft, Math.round(desiredLeft)));
+      var clampedTop = Math.max(margin, Math.min(maxTop, Math.round(desiredTop)));
+      if (anchorRect || clampedLeft !== Math.round(rect.left)) {
+        el.style.right = 'auto';
+        el.style.left = clampedLeft + 'px';
+      }
+      if (anchorRect || clampedTop !== Math.round(rect.top)) {
+        el.style.bottom = 'auto';
+        el.style.top = clampedTop + 'px';
+      }
+    } catch (_) {}
+  }
+
+  function clampAndWireMenubarHolders(anchorBtn) {
+    syncMenubarOpenAttr();
+    var anchorRect = (anchorBtn && anchorBtn.getBoundingClientRect) ? anchorBtn.getBoundingClientRect() : null;
+    var holders = document.querySelectorAll('.menubar-menu-items-holder');
+    for (var i = 0; i < holders.length; i++) {
+      var h = holders[i];
+      if (!isElementVisiblyShown(h)) continue;
+      var isSubmenu = (h.classList && (h.classList.contains('monaco-submenu') || h.classList.contains('context-view'))) ||
+        !!(h.parentElement && h.parentElement.closest && h.parentElement.closest('.menubar-menu-items-holder'));
+      clampFloatingElementToViewport(h, isSubmenu ? null : anchorRect);
+    }
+    wireContextViewBlocks();
   }
 
   function triggerNativeControl(targetEl, anchorEl) {
@@ -442,6 +821,16 @@
         targetEl.dispatchEvent(new MouseEvent('mouseup', {
           bubbles: true, cancelable: true, view: window, button: 0, buttons: 0, clientX: cx, clientY: cy
         }));
+        if (!isNativeMenubarOpen()) {
+          try { targetEl.focus && targetEl.focus(); } catch (_) {}
+          targetEl.dispatchEvent(new MouseEvent('mousedown', {
+            bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, clientX: cx, clientY: cy
+          }));
+          targetEl.dispatchEvent(new MouseEvent('mouseup', {
+            bubbles: true, cancelable: true, view: window, button: 0, buttons: 0, clientX: cx, clientY: cy
+          }));
+        }
+        clampAndWireMenubarHolders(anchorEl);
       } else {
         targetEl.click();
       }
@@ -498,9 +887,12 @@
     if (!menu || !overflowBtn || !overflowBtn.getBoundingClientRect) return;
     var rect = overflowBtn.getBoundingClientRect();
     var vw = Math.max(240, window.innerWidth || 390);
-    var vh = Math.max(240, window.innerHeight || 800);
-    var leftPx = Math.max(8, Math.min(vw - 188, Math.round(rect.right - 176)));
-    var topPx = Math.max(8, Math.min(vh - 80, Math.round(rect.bottom + 4)));
+    var vh = getVisualViewportHeight();
+    var measured = menu.isConnected ? menu.getBoundingClientRect() : null;
+    var menuW = (measured && measured.width > 20) ? Math.ceil(measured.width) : 184;
+    var menuH = (measured && measured.height > 20) ? Math.ceil(measured.height) : 140;
+    var leftPx = Math.max(8, Math.min(vw - menuW - 8, Math.round(rect.right - menuW)));
+    var topPx = Math.max(8, Math.min(vh - menuH - 8, Math.round(rect.bottom + 4)));
     menu.style.left = leftPx + 'px';
     menu.style.top = topPx + 'px';
   }
@@ -523,11 +915,12 @@
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', 'More Sidebar Views');
     populateSidebarViewsOverflowMenu(menu, viewsStrip);
-    positionSidebarViewsOverflowMenu(menu, overflowBtn);
     mountParent.appendChild(menu);
+    positionSidebarViewsOverflowMenu(menu, overflowBtn);
     if (overflowBtn) {
       overflowBtn.setAttribute('aria-expanded', 'true');
     }
+    syncFloatingBackdrops();
   }
 
   function layoutCustomSidebarViewsOverflow(viewsStrip, overrideWidth) {
@@ -635,11 +1028,118 @@
   var activePaneHeaderOverflowMenu = null;
   var activePaneHeaderImportMenu = null;
 
+  function wireFloatingBackdropEvents(el, onDismiss) {
+    if (!el || el.__vscBackdropWired) return;
+    el.__vscBackdropWired = true;
+    var touchMoved = false;
+    var startPos = null;
+    el.addEventListener('touchstart', function(e) {
+      touchMoved = false;
+      var t = (e.touches && e.touches[0]) ? e.touches[0] : null;
+      startPos = t ? { x: t.clientX, y: t.clientY } : null;
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+    }, { passive: false });
+    el.addEventListener('touchmove', function(e) {
+      var t = (e.touches && e.touches[0]) ? e.touches[0] : null;
+      if (startPos && t && (Math.abs(t.clientX - startPos.x) > 12 || Math.abs(t.clientY - startPos.y) > 12)) {
+        touchMoved = true;
+      }
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+    }, { passive: false });
+    el.addEventListener('touchend', function(e) {
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      var moved = touchMoved;
+      touchMoved = false;
+      startPos = null;
+      if (!moved) {
+        onDismiss('backdrop-touchend');
+      }
+    }, { passive: false });
+    el.addEventListener('touchcancel', function(e) {
+      touchMoved = false;
+      startPos = null;
+      e.stopPropagation();
+    }, { passive: true });
+    el.addEventListener('pointerdown', function(e) {
+      if (e.pointerType === 'touch') {
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      onDismiss('backdrop-pointerdown');
+    }, { passive: false });
+    el.addEventListener('mousedown', function(e) {
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      onDismiss('backdrop-mousedown');
+    }, { passive: false });
+    el.addEventListener('click', function(e) {
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+    }, { passive: false });
+  }
+
+  function syncFloatingBackdrops() {
+    var mountParent = getDrawerChromeMountParent();
+    if (!mountParent) return;
+
+    var hasCustomMenu = !!(
+      document.querySelector('[data-vsc-role="sidebar-views-overflow-menu"]') ||
+      activePaneHeaderOverflowMenu ||
+      activePaneHeaderImportMenu
+    );
+    var customBackdrop = document.querySelector('[data-vsc-role="vsc-floating-backdrop"]');
+    if (hasCustomMenu) {
+      if (!customBackdrop) {
+        customBackdrop = document.createElement('div');
+        customBackdrop.setAttribute('data-vsc-role', 'vsc-floating-backdrop');
+        customBackdrop.setAttribute('aria-hidden', 'true');
+        wireFloatingBackdropEvents(customBackdrop, function() {
+          customMenuDismissSuppressUntil = Date.now() + 260;
+          closeSidebarViewsOverflowMenu();
+          closePaneHeaderOverflowMenu();
+          closePaneHeaderImportMenu();
+        });
+      }
+      if (customBackdrop.parentElement !== mountParent) {
+        mountParent.appendChild(customBackdrop);
+      }
+    } else if (customBackdrop) {
+      try { customBackdrop.remove(); } catch (_) {}
+    }
+
+    var hasQi = !!findVisibleQuickInput();
+    var qiBackdrop = document.querySelector('[data-vsc-role="quick-input-backdrop"]');
+    if (hasQi) {
+      if (!qiBackdrop) {
+        qiBackdrop = document.createElement('div');
+        qiBackdrop.setAttribute('data-vsc-role', 'quick-input-backdrop');
+        qiBackdrop.setAttribute('aria-hidden', 'true');
+        wireFloatingBackdropEvents(qiBackdrop, function(reason) {
+          customMenuDismissSuppressUntil = Date.now() + 260;
+          dismissQuickInputWidget(reason);
+          setTimeout(syncFloatingBackdrops, 30);
+        });
+      }
+      if (qiBackdrop.parentElement !== mountParent) {
+        mountParent.appendChild(qiBackdrop);
+      }
+    } else if (qiBackdrop) {
+      try { qiBackdrop.remove(); } catch (_) {}
+    }
+  }
+
   function closePaneHeaderOverflowMenu() {
     if (activePaneHeaderOverflowMenu) {
       try { activePaneHeaderOverflowMenu.remove(); } catch (_) {}
       activePaneHeaderOverflowMenu = null;
     }
+    syncFloatingBackdrops();
   }
 
   function closePaneHeaderImportMenu() {
@@ -647,6 +1147,7 @@
       try { activePaneHeaderImportMenu.remove(); } catch (_) {}
       activePaneHeaderImportMenu = null;
     }
+    syncFloatingBackdrops();
   }
 
   function getWorkbenchConnectionToken() {
@@ -823,7 +1324,9 @@
     menu.appendChild(filesBtn);
     menu.appendChild(folderBtn);
     (document.querySelector('.monaco-workbench') || document.body).appendChild(menu);
+    clampFloatingElementToViewport(menu, rect);
     activePaneHeaderImportMenu = menu;
+    syncFloatingBackdrops();
   }
 
   function togglePaneHeaderOverflowMenu(overflowLi) {
@@ -857,12 +1360,29 @@
         btn.type = 'button';
         btn.setAttribute('data-vsc-role', 'pane-header-overflow-item');
         var label = srcBtn.getAttribute('aria-label') || srcBtn.getAttribute('title') || srcBtn.textContent || 'Action';
-        btn.textContent = label;
-
-        var iconSpan = document.createElement('span');
-        iconSpan.setAttribute('aria-hidden', 'true');
-        if (srcBtn.className) iconSpan.className = srcBtn.className;
-        btn.insertBefore(iconSpan, btn.firstChild);
+        var itemMeta = extractIconVisualMeta(srcBtn);
+        var clsStr = srcBtn.className ? String(srcBtn.className) : '';
+        var codiconTokens = clsStr.match(/\bcodicon(?:-[a-z0-9-]+)?\b/gi);
+        var cleanIconClass = (codiconTokens && codiconTokens.length > 0) ? codiconTokens.join(' ') : '';
+        var iconSpan = createViewButtonIconSpan({
+          iconClass: cleanIconClass || itemMeta.detectedCodiconClass || '',
+          detectedCodiconClass: itemMeta.detectedCodiconClass || '',
+          backgroundImage: itemMeta.backgroundImage || '',
+          webkitMaskImage: itemMeta.webkitMaskImage || '',
+          maskImage: itemMeta.maskImage || '',
+          maskSize: itemMeta.maskSize || '',
+          maskRepeat: itemMeta.maskRepeat || '',
+          maskPosition: itemMeta.maskPosition || '',
+          imgSrc: itemMeta.imgSrc || '',
+          svgNode: itemMeta.svgNode || null,
+          pseudoContent: itemMeta.pseudoContent || '',
+          pseudoFontFamily: itemMeta.pseudoFontFamily || '',
+          isMenuBarButton: false
+        });
+        btn.appendChild(iconSpan);
+        var textSpan = document.createElement('span');
+        textSpan.textContent = label;
+        btn.appendChild(textSpan);
 
         btn.addEventListener('click', function(ev) {
           if (ev && ev.cancelable) ev.preventDefault();
@@ -877,12 +1397,16 @@
     }
 
     (document.querySelector('.monaco-workbench') || document.body).appendChild(menu);
+    clampFloatingElementToViewport(menu, rect);
     activePaneHeaderOverflowMenu = menu;
+    syncFloatingBackdrops();
   }
 
-  function ensureImportFileAction(actionsUl) {
+  function ensureImportFileAction(actionsUl, paneHeader) {
     if (!actionsUl || actionsUl.querySelector('[data-vsc-role="import-action-item"]')) return;
-    var isExplorer = !!actionsUl.querySelector('.codicon-new-file, .codicon-new-folder, [aria-label*="New File"], [aria-label*="New Folder"]');
+    var pane = paneHeader && paneHeader.closest ? paneHeader.closest('.pane') : (actionsUl.closest ? actionsUl.closest('.pane') : null);
+    var hasExplorerView = !!(pane && pane.querySelector('.explorer-folders-view'));
+    var isExplorer = !!(actionsUl.querySelector('.codicon-new-file, .codicon-new-folder, [aria-label*="New File"], [aria-label*="New Folder"]') || hasExplorerView);
     if (!isExplorer) return;
 
     var importLi = document.createElement('li');
@@ -902,6 +1426,10 @@
     importSvg.setAttribute('height', '16');
     importSvg.setAttribute('viewBox', '0 0 16 16');
     importSvg.setAttribute('fill', 'currentColor');
+    importSvg.style.width = '16px';
+    importSvg.style.height = '16px';
+    importSvg.style.minWidth = '16px';
+    importSvg.style.minHeight = '16px';
     importSvg.style.display = 'block';
     importSvg.style.pointerEvents = 'none';
     var p1 = document.createElementNS(svgNs, 'path');
@@ -923,15 +1451,22 @@
     if (anchorLi && anchorLi.nextSibling) {
       actionsUl.insertBefore(importLi, anchorLi.nextSibling);
     } else {
-      actionsUl.appendChild(importLi);
+      var refreshEl = actionsUl.querySelector('.codicon-refresh, .codicon-collapse-all, [aria-label*="Refresh"], [aria-label*="Collapse"]');
+      var refreshLi = refreshEl ? refreshEl.closest('.action-item') : null;
+      if (refreshLi) {
+        actionsUl.insertBefore(importLi, refreshLi);
+      } else {
+        actionsUl.appendChild(importLi);
+      }
     }
+    importLi.appendChild(importBtn);
   }
 
   function layoutPaneHeaderActionsOverflow(paneHeader, overrideWidth) {
     if (!paneHeader || !paneHeader.isConnected) return;
     var actionsUl = paneHeader.querySelector('.actions .actions-container');
     if (!actionsUl) return;
-    ensureImportFileAction(actionsUl);
+    ensureImportFileAction(actionsUl, paneHeader);
 
     var headerW = (typeof overrideWidth === 'number' && overrideWidth > 20)
       ? overrideWidth
@@ -1048,19 +1583,43 @@
     }
   }
 
+  function isElementHiddenByAncestorDisplayNone(el) {
+    var cur = el;
+    var depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 32) {
+      if (cur.hidden || (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true')) return true;
+      if (cur.style && cur.style.display === 'none') return true;
+      try {
+        var cs = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+        if (cs && cs.display === 'none') return true;
+      } catch (_) {}
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      depth++;
+    }
+    return false;
+  }
+
+  function ensureAllExplorerImportActionsIfNeeded() {
+    var headers = document.querySelectorAll('.monaco-workbench .part.sidebar .monaco-pane-view .pane > .pane-header');
+    for (var i = 0; i < headers.length; i++) {
+      var actionsUl = headers[i].querySelector('.actions .actions-container');
+      if (actionsUl && !actionsUl.querySelector('[data-vsc-role="import-action-item"]')) {
+        layoutPaneHeaderActionsOverflow(headers[i]);
+      }
+    }
+  }
+
   function collectSidebarSourceControls() {
     var entries = [];
     var seenClickTargets = [];
+    var seenTitles = {};
     var addedAppMenu = false;
 
     function isMenuButtonHidden(el) {
       if (!el) return true;
-      if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
-      if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return true;
-      try {
-        var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
-        if (cs && cs.display === 'none') return true;
-      } catch (_) {}
+      if (isElementHiddenByAncestorDisplayNone(el)) return true;
+      if (el.style && el.style.visibility === 'hidden') return true;
       return false;
     }
 
@@ -1083,54 +1642,86 @@
         var normalizedIconCls = isCompactToggle
           ? 'codicon codicon-menu'
           : (rawIconCls || 'codicon codicon-menu');
+        var iconMeta = extractIconVisualMeta(rawIconChild);
         entries.push({
           clickTarget: el,
           title: isCompactToggle ? 'Application Menu' : label,
-          active: el.getAttribute('aria-expanded') === 'true',
+          active: (el.classList && el.classList.contains('open')) || el.getAttribute('aria-expanded') === 'true',
+          isMenuBarButton: true,
           iconClass: normalizedIconCls,
-          backgroundImage: rawIconChild.style ? rawIconChild.style.backgroundImage : '',
-          webkitMaskImage: rawIconChild.style ? rawIconChild.style.webkitMaskImage : '',
-          maskImage: rawIconChild.style ? rawIconChild.style.maskImage : '',
+          detectedCodiconClass: iconMeta.detectedCodiconClass || '',
+          backgroundImage: iconMeta.backgroundImage || '',
+          webkitMaskImage: iconMeta.webkitMaskImage || '',
+          maskImage: iconMeta.maskImage || '',
+          maskSize: iconMeta.maskSize || '',
+          maskRepeat: iconMeta.maskRepeat || '',
+          maskPosition: iconMeta.maskPosition || '',
+          imgSrc: iconMeta.imgSrc || '',
+          svgNode: iconMeta.svgNode || null,
+          pseudoContent: iconMeta.pseudoContent || '',
+          pseudoFontFamily: iconMeta.pseudoFontFamily || '',
           fallbackText: '\u2261'
         });
       }
     }
 
-    addMenuBarButtons('.part.activitybar .menubar .menubar-menu-button, .part.sidebar > .header-or-footer .menubar .menubar-menu-button');
+    addMenuBarButtons('.part.sidebar > .header-or-footer .menubar .menubar-menu-button, .part.activitybar .menubar .menubar-menu-button');
 
     var actionSelectors = [
-      '.part.activitybar .composite-bar .monaco-action-bar .action-item',
-      '.part.activitybar .monaco-action-bar .action-item',
       '.part.sidebar > .header-or-footer .composite-bar .monaco-action-bar .action-item',
       '.part.sidebar > .header-or-footer .monaco-action-bar .action-item',
-      '.part.sidebar > .composite.title > .composite-bar-container .monaco-action-bar .action-item'
+      '.part.sidebar > .composite.title > .composite-bar-container .monaco-action-bar .action-item',
+      '.part.activitybar .composite-bar .monaco-action-bar .action-item',
+      '.part.activitybar .monaco-action-bar .action-item'
     ];
     for (var s = 0; s < actionSelectors.length; s++) {
       var items = document.querySelectorAll(actionSelectors[s]);
       for (var i = 0; i < items.length; i++) {
         var item = items[i];
         if (!item || !item.querySelector) continue;
+        if (item.closest && item.closest('.global-actions')) continue;
+        if (isElementHiddenByAncestorDisplayNone(item)) continue;
         var labelEl = item.querySelector('.action-label');
         if (!labelEl || seenClickTargets.indexOf(labelEl) !== -1) continue;
+        if (labelEl.style && labelEl.style.visibility === 'hidden') continue;
         if (labelEl.classList && labelEl.classList.contains('separator')) continue;
         if (item.classList && item.classList.contains('disabled') && !labelEl.getAttribute('aria-label')) continue;
         var titleText = labelEl.getAttribute('aria-label') || labelEl.getAttribute('title') || labelEl.textContent || ('View ' + (entries.length + 1));
+        var normalizedTitle = titleText.trim().replace(/\s+\([^)]*\)\s*$/, '').toLowerCase();
         if ((labelEl.classList && (labelEl.classList.contains('codicon-more') || labelEl.classList.contains('codicon-ellipsis') || labelEl.classList.contains('codicon-toolbar-more'))) ||
             /additional\s+views|more\s+actions|views\s+and\s+more|^more\.{0,3}$/i.test(titleText.trim())) {
           continue;
         }
+        if (normalizedTitle && seenTitles[normalizedTitle]) {
+          continue;
+        }
         seenClickTargets.push(labelEl);
+        if (normalizedTitle) seenTitles[normalizedTitle] = true;
         var isActive = (item.classList && item.classList.contains('checked')) ||
           labelEl.getAttribute('aria-checked') === 'true' ||
           labelEl.getAttribute('aria-selected') === 'true';
+        var labelIconMeta = extractIconVisualMeta(labelEl);
+        var effectiveCls = labelEl.className || '';
+        if (labelIconMeta.detectedCodiconClass && (!effectiveCls || effectiveCls.indexOf('codicon') === -1)) {
+          effectiveCls = labelIconMeta.detectedCodiconClass;
+        }
         entries.push({
           clickTarget: labelEl,
           title: titleText,
           active: isActive,
-          iconClass: labelEl.className || '',
-          backgroundImage: labelEl.style ? labelEl.style.backgroundImage : '',
-          webkitMaskImage: labelEl.style ? labelEl.style.webkitMaskImage : '',
-          maskImage: labelEl.style ? labelEl.style.maskImage : '',
+          isMenuBarButton: false,
+          iconClass: effectiveCls,
+          detectedCodiconClass: labelIconMeta.detectedCodiconClass || '',
+          backgroundImage: labelIconMeta.backgroundImage || '',
+          webkitMaskImage: labelIconMeta.webkitMaskImage || '',
+          maskImage: labelIconMeta.maskImage || '',
+          maskSize: labelIconMeta.maskSize || '',
+          maskRepeat: labelIconMeta.maskRepeat || '',
+          maskPosition: labelIconMeta.maskPosition || '',
+          imgSrc: labelIconMeta.imgSrc || '',
+          svgNode: labelIconMeta.svgNode || null,
+          pseudoContent: labelIconMeta.pseudoContent || '',
+          pseudoFontFamily: labelIconMeta.pseudoFontFamily || '',
           fallbackText: titleText.trim().slice(0, 2).toUpperCase()
         });
       }
@@ -1141,7 +1732,17 @@
   function getSidebarSourceSignature(entries) {
     var parts = [];
     for (var i = 0; i < entries.length; i++) {
-      parts.push(entries[i].title + ':' + (entries[i].active ? '1' : '0'));
+      var e = entries[i];
+      var iconSig = [
+        e.iconClass || '',
+        e.detectedCodiconClass || '',
+        e.webkitMaskImage || e.maskImage || '',
+        e.backgroundImage || '',
+        e.imgSrc || '',
+        e.svgNode ? 'svg' : '',
+        e.pseudoContent || ''
+      ].join(',');
+      parts.push(e.title + ':' + (e.active ? '1' : '0') + ':' + iconSig);
     }
     return parts.join('|');
   }
@@ -1163,11 +1764,29 @@
         }
         btn.__vscViewMeta = meta;
         btn.appendChild(createViewButtonIconSpan(meta));
+        if (meta.isMenuBarButton) {
+          var markMenuStateOnPress = function() {
+            btn.__vscMenuWasOpenOnPress = isNativeMenubarOpen();
+          };
+          btn.addEventListener('touchstart', markMenuStateOnPress, { passive: true });
+          btn.addEventListener('mousedown', markMenuStateOnPress, { passive: true });
+        }
         btn.addEventListener('click', function(e) {
           if (e && e.cancelable) e.preventDefault();
           e.stopPropagation();
           closeSidebarViewsOverflowMenu();
+          if (meta.isMenuBarButton && (btn.__vscMenuWasOpenOnPress || isNativeMenubarOpen())) {
+            btn.__vscMenuWasOpenOnPress = false;
+            dismissAllMenubarPopups();
+            scheduleSync(80);
+            return;
+          }
+          btn.__vscMenuWasOpenOnPress = false;
           try { triggerNativeControl(meta.clickTarget, btn); } catch (_) {}
+          if (meta.isMenuBarButton) {
+            setTimeout(function() { clampAndWireMenubarHolders(btn); }, 0);
+            setTimeout(function() { clampAndWireMenubarHolders(btn); }, 50);
+          }
           scheduleSync(40);
           scheduleSync(180);
           scheduleSync(420);
@@ -1274,17 +1893,17 @@
     var titleNode = sidebar.querySelector(':scope > .composite.title .title-label > h2');
     var customTitleNode = existingBar.querySelector('[data-vsc-role="sidebar-custom-title"]');
     if (customTitleNode && titleNode && titleNode.textContent) {
-      customTitleNode.textContent = titleNode.textContent.trim();
+      var trimmedTitle = titleNode.textContent.trim();
+      if (customTitleNode.textContent !== trimmedTitle) {
+        customTitleNode.textContent = trimmedTitle;
+      }
     }
     var actionsRowNode = existingBar.querySelector('[data-vsc-role="sidebar-custom-actions"]');
     var widthToggleNode = actionsRowNode ? actionsRowNode.querySelector('[data-vsc-role="sidebar-width-toggle"]') : null;
     if (actionsRowNode) {
-      var oldProxied = actionsRowNode.querySelectorAll('[data-vsc-role="sidebar-proxied-action"]');
-      for (var pIdx = 0; pIdx < oldProxied.length; pIdx++) {
-        oldProxied[pIdx].remove();
-      }
       var titleActionItems = sidebar.querySelectorAll(':scope > .composite.title .title-actions .action-item');
       var visibleTitleActions = [];
+      var proxiedSigParts = [];
       for (var aIdx = 0; aIdx < titleActionItems.length; aIdx++) {
         var aItem = titleActionItems[aIdx];
         if (!aItem || (aItem.classList && aItem.classList.contains('disabled'))) continue;
@@ -1299,48 +1918,76 @@
           var aCs = window.getComputedStyle ? window.getComputedStyle(aItem) : null;
           if (aCs && aCs.display === 'none') continue;
         } catch (_) {}
-        visibleTitleActions.push({ item: aItem, label: aLabel });
+        var pMeta = extractIconVisualMeta(aLabel);
+        visibleTitleActions.push({ item: aItem, label: aLabel, title: aTitle, iconMeta: pMeta });
+        proxiedSigParts.push(aTitle + ':' + (aLabel.className || '') + ':' + (pMeta.webkitMaskImage || pMeta.maskImage || pMeta.backgroundImage || pMeta.imgSrc || (pMeta.svgNode ? 'svg' : '')));
+      }
+      var nextProxiedSig = visibleTitleActions.length <= 2 ? proxiedSigParts.join('|') : '__HIDDEN__';
+      if (actionsRowNode.__vscProxiedSig !== nextProxiedSig) {
+        actionsRowNode.__vscProxiedSig = nextProxiedSig;
+        var oldProxied = actionsRowNode.querySelectorAll('[data-vsc-role="sidebar-proxied-action"]');
+        for (var pIdx = 0; pIdx < oldProxied.length; pIdx++) {
+          oldProxied[pIdx].remove();
+        }
+        if (visibleTitleActions.length <= 2) {
+          for (var vIdx = 0; vIdx < visibleTitleActions.length; vIdx++) {
+            (function(entry) {
+              var srcLabel = entry.label;
+              var pBtn = document.createElement('button');
+              pBtn.type = 'button';
+              pBtn.setAttribute('data-vsc-role', 'sidebar-proxied-action');
+              var pTitle = entry.title || 'Action';
+              pBtn.setAttribute('aria-label', pTitle);
+              pBtn.setAttribute('title', pTitle);
+              var clsTokens = (srcLabel.className || '').match(/\bcodicon(?:-[a-z0-9-]+)?\b/gi);
+              var cleanCls = (clsTokens && clsTokens.length > 0) ? clsTokens.join(' ') : (entry.iconMeta.detectedCodiconClass || '');
+              var pSpan = createViewButtonIconSpan({
+                iconClass: cleanCls,
+                detectedCodiconClass: entry.iconMeta.detectedCodiconClass || '',
+                backgroundImage: entry.iconMeta.backgroundImage || '',
+                webkitMaskImage: entry.iconMeta.webkitMaskImage || '',
+                maskImage: entry.iconMeta.maskImage || '',
+                maskSize: entry.iconMeta.maskSize || '',
+                maskRepeat: entry.iconMeta.maskRepeat || '',
+                maskPosition: entry.iconMeta.maskPosition || '',
+                imgSrc: entry.iconMeta.imgSrc || '',
+                svgNode: entry.iconMeta.svgNode || null,
+                pseudoContent: entry.iconMeta.pseudoContent || '',
+                pseudoFontFamily: entry.iconMeta.pseudoFontFamily || '',
+                isMenuBarButton: false
+              });
+              pBtn.appendChild(pSpan);
+              pBtn.addEventListener('click', function(ev) {
+                if (ev && ev.cancelable) ev.preventDefault();
+                ev.stopPropagation();
+                try { triggerNativeControl(srcLabel, pBtn); } catch (_) {}
+                scheduleSync(60);
+                scheduleSync(220);
+              });
+              if (widthToggleNode) {
+                actionsRowNode.insertBefore(pBtn, widthToggleNode);
+              } else {
+                actionsRowNode.appendChild(pBtn);
+              }
+            })(visibleTitleActions[vIdx]);
+          }
+        }
       }
       if (visibleTitleActions.length <= 2) {
-        for (var vIdx = 0; vIdx < visibleTitleActions.length; vIdx++) {
-          (function(srcLabel) {
-            var pBtn = document.createElement('button');
-            pBtn.type = 'button';
-            pBtn.setAttribute('data-vsc-role', 'sidebar-proxied-action');
-            var pTitle = srcLabel.getAttribute('aria-label') || srcLabel.getAttribute('title') || srcLabel.textContent || 'Action';
-            pBtn.setAttribute('aria-label', pTitle);
-            pBtn.setAttribute('title', pTitle);
-            var pSpan = document.createElement('span');
-            pSpan.setAttribute('aria-hidden', 'true');
-            if (srcLabel.className) {
-              pSpan.className = srcLabel.className;
-            }
-            if (!pSpan.classList.contains('codicon')) {
-              pSpan.textContent = pTitle.trim().slice(0, 2);
-            }
-            pBtn.appendChild(pSpan);
-            pBtn.addEventListener('click', function(ev) {
-              if (ev && ev.cancelable) ev.preventDefault();
-              ev.stopPropagation();
-              try { triggerNativeControl(srcLabel, pBtn); } catch (_) {}
-              scheduleSync(60);
-              scheduleSync(220);
-            });
-            if (widthToggleNode) {
-              actionsRowNode.insertBefore(pBtn, widthToggleNode);
-            } else {
-              actionsRowNode.appendChild(pBtn);
-            }
-          })(visibleTitleActions[vIdx].label);
-        }
         sidebar.setAttribute('data-vsc-hide-title', 'true');
       } else {
         sidebar.removeAttribute('data-vsc-hide-title');
       }
     }
     var viewsNode = existingBar.querySelector('[data-vsc-role="sidebar-views"]');
-    if (viewsNode) {
-      syncCustomSidebarViews(viewsNode);
+    if (viewsNode && (!dragSession || !dragSession.dragging)) {
+      var sourceEntries = collectSidebarSourceControls();
+      var nextViewsSig = getSidebarSourceSignature(sourceEntries);
+      if (viewsNode.__vscSourceSig !== nextViewsSig) {
+        syncCustomSidebarViews(viewsNode, undefined, sourceEntries);
+      } else {
+        layoutCustomSidebarViewsOverflow(viewsNode);
+      }
     }
     syncOverlayWebviews();
   }
@@ -1528,12 +2175,12 @@
     observeSidebar();
   }
 
-  /* Fix outside-tap dismissal on VS Code context menus / dropdowns / action widgets without fallthrough */
-  var MENU_POPUP_SELECTOR = '.monaco-menu, .monaco-submenu, .action-widget, .monaco-select-box-dropdown-container';
+  /* Fix outside-tap dismissal & touch interaction on VS Code context menus / menubar popups / dropdowns / action widgets / quick-input / dialogs without fallthrough */
+  var MENU_POPUP_SELECTOR = '.monaco-menu, .monaco-submenu, .menubar-menu-items-holder, .action-widget, .action-list-submenu-panel, .monaco-select-box-dropdown-container';
 
   function isElementVisiblyShown(el) {
     if (!el || !el.isConnected) return false;
-    if (el.hidden || el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
+    if (el.hidden || (el.getAttribute && el.getAttribute('aria-hidden') === 'true')) return false;
     if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return false;
     try {
       if (typeof window.getComputedStyle === 'function') {
@@ -1555,13 +2202,17 @@
 
   function findVisiblePopupInView(view) {
     if (!view || !view.querySelectorAll) return null;
+    if (view.classList && view.classList.contains('menubar-menu-items-holder')) {
+      var menuChild = view.querySelector('.monaco-menu');
+      if (menuChild && isElementVisiblyShown(menuChild)) return menuChild;
+      if (isElementVisiblyShown(view)) return view;
+    }
     var popups = view.querySelectorAll(MENU_POPUP_SELECTOR);
     for (var i = 0; i < popups.length; i++) {
       var p = popups[i];
       if (!isElementVisiblyShown(p)) continue;
       if (p.classList && p.classList.contains('monaco-select-box-dropdown-container')) {
         if (!p.classList.contains('visible') && (!p.style || p.style.display === 'none')) {
-          // Wait: allow visible SelectBox popups even if inline display wasn't set, only skip explicitly hidden non-visible ones
           var cs = null;
           try { cs = window.getComputedStyle ? window.getComputedStyle(p) : null; } catch (_) {}
           if (cs && cs.display === 'none') continue;
@@ -1587,6 +2238,20 @@
           result.push(v);
         } else if (v.__vscTracedOpen) {
           v.__vscTracedOpen = false;
+        }
+      }
+      var menuHolders = root.querySelectorAll('.menubar-menu-items-holder');
+      for (var j = 0; j < menuHolders.length; j++) {
+        var h = menuHolders[j];
+        if (!h || !h.isConnected || h.inert) continue;
+        if (seen.indexOf(h) !== -1) continue;
+        if (h.classList && h.classList.contains('context-view')) continue;
+        if (h.parentElement && h.parentElement.closest && h.parentElement.closest('.context-view, .menubar-menu-items-holder')) continue;
+        if (isElementVisiblyShown(h) && findVisiblePopupInView(h)) {
+          seen.push(h);
+          result.push(h);
+        } else if (h.__vscTracedOpen) {
+          h.__vscTracedOpen = false;
         }
       }
     }
@@ -1628,12 +2293,103 @@
   }
 
   function isTargetInsideMenuPopup(target, ev) {
-    if (isEventPathMatching(ev, MENU_POPUP_SELECTOR + ', .action-menu-item')) {
+    if (isEventPathMatching(ev, MENU_POPUP_SELECTOR + ', .action-menu-item, .action-list-item, .select-box-dropdown-list-container')) {
       return true;
     }
     var deepTarget = getDeepEventTarget(ev) || target;
     if (!deepTarget || !deepTarget.closest) return false;
-    return !!deepTarget.closest(MENU_POPUP_SELECTOR + ', .action-menu-item');
+    return !!deepTarget.closest(MENU_POPUP_SELECTOR + ', .action-menu-item, .action-list-item, .select-box-dropdown-list-container');
+  }
+
+  function findVisibleQuickInput() {
+    var qi = document.querySelector('.quick-input-widget');
+    return (qi && isElementVisiblyShown(qi)) ? qi : null;
+  }
+
+  function dismissQuickInputWidget(reason) {
+    var qi = findVisibleQuickInput();
+    if (!qi) return;
+    traceInput('quick-input-dismiss', reason || 'outside-tap');
+    try {
+      var escOpts = {
+        key: 'Escape',
+        code: 'Escape',
+        keyCode: 27,
+        which: 27,
+        bubbles: true,
+        cancelable: true
+      };
+      var inputEl = qi.querySelector('input, .input');
+      if (inputEl) inputEl.dispatchEvent(new KeyboardEvent('keydown', escOpts));
+      qi.dispatchEvent(new KeyboardEvent('keydown', escOpts));
+      document.dispatchEvent(new KeyboardEvent('keydown', escOpts));
+      try {
+        if (document.activeElement && qi.contains(document.activeElement) && document.activeElement.blur) {
+          document.activeElement.blur();
+        }
+      } catch (_) {}
+    } catch (_) {}
+  }
+
+  function findVisibleDialogModal() {
+    var dlg = document.querySelector('.monaco-dialog-modal-block');
+    return (dlg && isElementVisiblyShown(dlg)) ? dlg : null;
+  }
+
+  function dismissDialogModal(reason) {
+    var dlg = findVisibleDialogModal();
+    if (!dlg) return;
+    traceInput('dialog-dismiss', reason || 'backdrop-tap');
+    try {
+      var closeBtn = dlg.querySelector('.dialog-toolbar-row .codicon-dialog-close, .dialog-toolbar-row .action-label');
+      if (closeBtn && typeof closeBtn.click === 'function') {
+        closeBtn.click();
+        return;
+      }
+      var escOpts = {
+        key: 'Escape',
+        code: 'Escape',
+        keyCode: 27,
+        which: 27,
+        bubbles: true,
+        cancelable: true
+      };
+      var box = dlg.querySelector('.monaco-dialog-box');
+      if (box) box.dispatchEvent(new KeyboardEvent('keydown', escOpts));
+      dlg.dispatchEvent(new KeyboardEvent('keydown', escOpts));
+      document.dispatchEvent(new KeyboardEvent('keydown', escOpts));
+    } catch (_) {}
+  }
+
+  function clampAllFloatingWidgets() {
+    var floatSelectors = [
+      '.menubar-menu-items-holder',
+      '.monaco-submenu',
+      '.action-widget',
+      '.action-list-submenu-panel',
+      '.monaco-select-box-dropdown-container',
+      '.monaco-hover',
+      '.suggest-widget',
+      '.parameter-hints-widget',
+      '.notifications-center'
+    ];
+    for (var s = 0; s < floatSelectors.length; s++) {
+      var nodes = document.querySelectorAll(floatSelectors[s]);
+      for (var i = 0; i < nodes.length; i++) {
+        clampFloatingElementToViewport(nodes[i], null);
+      }
+    }
+    var qi = findVisibleQuickInput();
+    if (qi) {
+      try {
+        var vh = getVisualViewportHeight();
+        var qiRect = qi.getBoundingClientRect();
+        if (qiRect && (qiRect.top < 4 || qiRect.bottom > vh - 4)) {
+          var nextTop = Math.max(4, Math.min(Math.max(4, vh - Math.min(qiRect.height, vh - 8) - 4), Math.round(qiRect.top)));
+          qi.style.top = nextTop + 'px';
+        }
+      } catch (_) {}
+    }
   }
 
   function dismissContextView(reason, view) {
@@ -1742,7 +2498,19 @@
         try {
           view.style.overflow = 'visible';
         } catch (_) {}
-        var block = view.querySelector('.context-view-block');
+        var popupEl = findVisiblePopupInView(view);
+        if (popupEl) {
+          clampFloatingElementToViewport(popupEl, null);
+        }
+        if (view.classList && view.classList.contains('menubar-menu-items-holder')) {
+          var viewAnchor = null;
+          if (!view.classList.contains('monaco-submenu') && !view.classList.contains('context-view')) {
+            var sidebarAppBtn = document.querySelector('[data-vsc-role="sidebar-view-btn"][aria-label="Application Menu"]');
+            viewAnchor = (sidebarAppBtn && sidebarAppBtn.getBoundingClientRect) ? sidebarAppBtn.getBoundingClientRect() : null;
+          }
+          clampFloatingElementToViewport(view, viewAnchor);
+        }
+        var block = view.querySelector(':scope > .context-view-block');
         if (!block) {
           block = document.createElement('div');
           block.className = 'context-view-block';
@@ -1818,6 +2586,47 @@
                 return;
               }
             }
+            if (deepTarget.closest && deepTarget.closest('.context-view-block')) return;
+
+            var listRow = deepTarget.closest ? deepTarget.closest('.monaco-list-row, .action-list-item') : null;
+            if (listRow) {
+              if ((listRow.classList && (listRow.classList.contains('group-header') || listRow.classList.contains('separator') ||
+                  listRow.classList.contains('disabled') || listRow.classList.contains('option-disabled'))) ||
+                  listRow.getAttribute('aria-disabled') === 'true') {
+                return;
+              }
+              var subBtn = deepTarget.closest ? deepTarget.closest('a, button, .action-label, .action-list-item-inline-toggle') : null;
+              var rowTarget = (subBtn && listRow.contains(subBtn)) ? subBtn : (deepTarget !== listRow ? deepTarget : listRow);
+              if (ev.cancelable) ev.preventDefault();
+              ev.stopPropagation();
+              var rRect = rowTarget.getBoundingClientRect ? rowTarget.getBoundingClientRect() : null;
+              var rx = t ? t.clientX : (rRect ? rRect.left + rRect.width / 2 : 0);
+              var ry = t ? t.clientY : (rRect ? rRect.top + rRect.height / 2 : 0);
+              try {
+                if (typeof PointerEvent === 'function') {
+                  rowTarget.dispatchEvent(new PointerEvent('pointerdown', {
+                    bubbles: true, cancelable: true, view: window, clientX: rx, clientY: ry, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true
+                  }));
+                }
+                rowTarget.dispatchEvent(new MouseEvent('mousedown', {
+                  bubbles: true, cancelable: true, view: window, clientX: rx, clientY: ry, button: 0, buttons: 1
+                }));
+                if (typeof PointerEvent === 'function') {
+                  rowTarget.dispatchEvent(new PointerEvent('pointerup', {
+                    bubbles: true, cancelable: true, view: window, clientX: rx, clientY: ry, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true
+                  }));
+                }
+                rowTarget.dispatchEvent(new MouseEvent('mouseup', {
+                  bubbles: true, cancelable: true, view: window, clientX: rx, clientY: ry, button: 0, buttons: 0
+                }));
+                rowTarget.dispatchEvent(new MouseEvent('click', {
+                  bubbles: true, cancelable: true, view: window, clientX: rx, clientY: ry, button: 0, buttons: 0
+                }));
+              } catch (_) {}
+              setTimeout(scheduleContextViewWire, 25);
+              return;
+            }
+
             var item = deepTarget.closest
               ? (deepTarget.closest('.action-menu-item, .action-item') || deepTarget.closest('.action-label'))
               : null;
@@ -1829,7 +2638,8 @@
               ? (item.querySelector('.action-menu-item, a.action-label, .action-label') || item)
               : item;
             var isSubmenu = dispatchTarget.getAttribute('aria-haspopup') === 'true' ||
-              (item.getAttribute && item.getAttribute('aria-haspopup') === 'true');
+              (item.getAttribute && item.getAttribute('aria-haspopup') === 'true') ||
+              (dispatchTarget.classList && dispatchTarget.classList.contains('monaco-submenu-item'));
 
             if (ev.cancelable) ev.preventDefault();
             ev.stopPropagation();
@@ -1852,7 +2662,20 @@
                 dispatchTarget.dispatchEvent(new MouseEvent('mouseup', {
                   bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 0
                 }));
-                if (!isSubmenu) {
+                if (isSubmenu) {
+                  setTimeout(function() {
+                    clampAndWireMenubarHolders(null);
+                    clampAllFloatingWidgets();
+                  }, 20);
+                  setTimeout(function() {
+                    clampAndWireMenubarHolders(null);
+                    clampAllFloatingWidgets();
+                  }, 90);
+                  setTimeout(function() {
+                    clampAndWireMenubarHolders(null);
+                    clampAllFloatingWidgets();
+                  }, 220);
+                } else {
                   setTimeout(function() {
                     var stillOpen = findOpenContextViews().indexOf(view) !== -1;
                     if (stillOpen && dispatchTarget.isConnected) {
@@ -1877,6 +2700,9 @@
         }
       })(openViews[i]);
     }
+    syncMenubarOpenAttr();
+    syncFloatingBackdrops();
+    clampAllFloatingWidgets();
   }
 
   function scheduleContextViewWire() {
@@ -1898,9 +2724,9 @@
       toggle.setAttribute('aria-expanded', 'false');
       toggle.textContent = '\u25BE';
       (function(b, btn) {
-        btn.addEventListener('click', function(e) {
-          e.preventDefault();
-          e.stopPropagation();
+        function doToggleBanner(e) {
+          if (e && e.cancelable) e.preventDefault();
+          if (e) e.stopPropagation();
           var expanded = b.getAttribute('data-vsc-banner-expanded') === 'true';
           var next = !expanded;
           b.setAttribute('data-vsc-banner-expanded', next ? 'true' : 'false');
@@ -1913,7 +2739,17 @@
               window.dispatchEvent(new Event('resize'));
             }
           } catch (_) {}
-        });
+        }
+        btn.addEventListener('click', doToggleBanner);
+        var msgContainer = b.querySelector('.message-container');
+        if (msgContainer && !msgContainer.__vscBannerTapWired) {
+          msgContainer.__vscBannerTapWired = true;
+          msgContainer.addEventListener('click', function(ev) {
+            var t = getDeepEventTarget(ev);
+            if (t && t.closest && t.closest('a, button, .action-label')) return;
+            doToggleBanner(ev);
+          });
+        }
       })(banner, toggle);
       var anchor = banner.querySelector('.action-container') || banner.querySelector('.monaco-action-bar');
       if (anchor && anchor.parentNode === banner) {
@@ -2314,12 +3150,14 @@
       var bottomPx = sb ? Math.max(0, Math.round(window.innerHeight - sb.getBoundingClientRect().top)) : 22;
       root.style.setProperty('--vsc-drawer-top', topPx + 'px');
       root.style.setProperty('--vsc-drawer-bottom', bottomPx + 'px');
+      root.style.setProperty('--vsc-vv-h', getVisualViewportHeight() + 'px');
     }
 
     ensureTerminalBodyListeners();
     updateHandlePosition();
     layoutAllPaneHeaderActionsOverflow();
     wireContextViewBlocks();
+    syncFloatingBackdrops();
     attachAllTouchScrollbars();
 
     if (lastReportedDrawerOpen !== drawerOpen) {
@@ -2366,7 +3204,14 @@
     setTimeout(syncMobileUi, 1100);
     setTimeout(syncMobileUi, 2400);
     setTimeout(syncMobileUi, 4500);
+    setTimeout(syncMobileUi, 6800);
+    setTimeout(syncMobileUi, 10500);
   }, { once: true });
+  document.addEventListener('visibilitychange', function() {
+    if (!document.hidden) {
+      scheduleSync(100);
+    }
+  }, { passive: true });
   window.addEventListener('load', function() {
     syncMobileUi();
     setTimeout(syncMobileUi, 500);
@@ -2487,6 +3332,11 @@
   var dragSession = null;
   var activeDragCaptureAttached = false;
   var hadOpenContextMenuAtTouchStart = false;
+  var hadCustomMenuAtTouchStart = false;
+  var hadQuickInputAtTouchStart = false;
+  var hadDialogAtTouchStart = false;
+  var outsideTouchStartPos = null;
+  var customMenuDismissSuppressUntil = 0;
   var lastRailTapTs = 0;
   var lastTouchHandledRailTs = 0;
   var lastTouchHandledEdgeTs = 0;
@@ -2516,16 +3366,22 @@
   window.addEventListener('touchstart', function(e) {
     wireContextViewBlocks();
     hadOpenContextMenuAtTouchStart = findOpenContextViews().length > 0;
+    hadCustomMenuAtTouchStart = !!(document.querySelector('[data-vsc-role="sidebar-views-overflow-menu"]') || activePaneHeaderOverflowMenu || activePaneHeaderImportMenu);
+    hadQuickInputAtTouchStart = !!findVisibleQuickInput();
+    hadDialogAtTouchStart = !!findVisibleDialogModal();
     if (!e.touches || e.touches.length !== 1) return;
     var t = e.touches[0];
+    outsideTouchStartPos = { x: t.clientX, y: t.clientY };
     var target = getDeepEventTarget(e);
     dismissStaleHoverTooltips(target, e);
-    if (target && (!target.closest || (!target.closest('[data-vsc-role="sidebar-views-overflow-menu"]') && !target.closest('[data-vsc-role="sidebar-views-overflow"]')))) {
-      closeSidebarViewsOverflowMenu();
+    var anyOverlayOpen = hadOpenContextMenuAtTouchStart || hadCustomMenuAtTouchStart || hadQuickInputAtTouchStart || hadDialogAtTouchStart;
+    if (anyOverlayOpen) {
+      activeStrip = null;
+      dragSession = null;
+      return;
     }
-    if (target && (!target.closest || (!target.closest('[data-vsc-role="pane-header-overflow-menu"]') && !target.closest('[data-vsc-role="pane-header-overflow"]') && !target.closest('[data-vsc-role="import-action-item"]')))) {
-      closePaneHeaderOverflowMenu();
-      closePaneHeaderImportMenu();
+    if (target && target.closest && target.closest('.part.sidebar')) {
+      ensureAllExplorerImportActionsIfNeeded();
     }
 
     activeStrip = (target && target.closest)
@@ -2562,7 +3418,7 @@
         isClosed: false,
         dragging: false
       };
-    } else if (isClosed && (edgeTabEl || t.clientX <= 24)) {
+    } else if (isClosed && (edgeTabEl || t.clientX <= 14)) {
       if (edgeTabEl) {
         setControlRailState('sidebar-edge-tab', 'pressed');
       }
@@ -2584,6 +3440,12 @@
   }, { capture: false, passive: true });
 
   window.addEventListener('click', function(e) {
+    if (customMenuDismissSuppressUntil && Date.now() < customMenuDismissSuppressUntil) {
+      customMenuDismissSuppressUntil = 0;
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     var target = getDeepEventTarget(e);
     var strip = (target && target.closest)
       ? target.closest('.part.statusbar > .right-items, .part.editor > .content .editor-group-container > .title .editor-toolbars, .part.editor > .content .editor-group-container > .title .tabs-container')
@@ -2607,11 +3469,10 @@
     var t = e.touches[0];
     if (activeStrip) {
       var stripDeltaX = t.clientX - stripStartX;
-      if (Math.abs(stripDeltaX) > 6) {
-        activeStrip.__vscStripDragged = true;
-      }
+      var stripDeltaY = outsideTouchStartPos ? (t.clientY - outsideTouchStartPos.y) : 0;
       var overflow = activeStrip.scrollWidth - activeStrip.clientWidth;
-      if (overflow > 0) {
+      if (overflow > 1 && Math.abs(stripDeltaX) > 6 && Math.abs(stripDeltaX) >= Math.abs(stripDeltaY)) {
+        activeStrip.__vscStripDragged = true;
         activeStrip.scrollLeft = Math.max(0, Math.min(overflow, stripStartLeft - stripDeltaX));
       }
     }
@@ -2760,18 +3621,59 @@
           openSidebarDrawer('edge-tab-tap');
         }
       }
-    } else if (e && e.type === 'touchend' && hadOpenContextMenuAtTouchStart) {
-      // Belt-and-suspenders outside-tap menu dismissal fallback if menu sits inside a container
-      // not covered by a wired .context-view-block.
-      var openMenus = findOpenContextViews();
+    } else if (e && e.type === 'touchend') {
       var deepTarget = getDeepEventTarget(e);
-      if (openMenus.length > 0 && !isTargetInsideMenuPopup(deepTarget, e) &&
-          !isEventPathMatching(e, '.context-view-block, .monaco-dropdown.active') &&
-          !(deepTarget && deepTarget.closest && (deepTarget.closest('.context-view-block') || deepTarget.closest('.monaco-dropdown.active')))) {
-        dismissContextView('outside-tap-fallback', openMenus[0]);
+      var endT = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0] : null;
+      var wasCleanTap = !outsideTouchStartPos || !endT ||
+        (Math.abs(endT.clientX - outsideTouchStartPos.x) <= 12 && Math.abs(endT.clientY - outsideTouchStartPos.y) <= 12);
+
+      if (hadCustomMenuAtTouchStart && wasCleanTap) {
+        var closedAnyCustomMenu = false;
+        if (document.querySelector('[data-vsc-role="sidebar-views-overflow-menu"]') &&
+            (!deepTarget || !deepTarget.closest || (!deepTarget.closest('[data-vsc-role="sidebar-views-overflow-menu"]') && !deepTarget.closest('[data-vsc-role="sidebar-views-overflow"]')))) {
+          closeSidebarViewsOverflowMenu();
+          closedAnyCustomMenu = true;
+        }
+        if ((activePaneHeaderOverflowMenu || activePaneHeaderImportMenu) &&
+            (!deepTarget || !deepTarget.closest || (!deepTarget.closest('[data-vsc-role="pane-header-overflow-menu"]') && !deepTarget.closest('[data-vsc-role="pane-header-overflow"]') && !deepTarget.closest('[data-vsc-role="import-action-item"]')))) {
+          closePaneHeaderOverflowMenu();
+          closePaneHeaderImportMenu();
+          closedAnyCustomMenu = true;
+        }
+        if (closedAnyCustomMenu) {
+          customMenuDismissSuppressUntil = Date.now() + 260;
+        }
+      }
+
+      if (hadOpenContextMenuAtTouchStart) {
+        // Belt-and-suspenders outside-tap menu dismissal fallback if menu sits inside a container
+        // not covered by a wired .context-view-block.
+        var openMenus = findOpenContextViews();
+        if (openMenus.length > 0 && !isTargetInsideMenuPopup(deepTarget, e) &&
+            !isEventPathMatching(e, '.context-view-block, .monaco-dropdown.active') &&
+            !(deepTarget && deepTarget.closest && (deepTarget.closest('.context-view-block') || deepTarget.closest('.monaco-dropdown.active')))) {
+          dismissContextView('outside-tap-fallback', openMenus[0]);
+        }
+      } else if (hadDialogAtTouchStart && wasCleanTap) {
+        var openDialog = findVisibleDialogModal();
+        if (openDialog && deepTarget && (deepTarget === openDialog || openDialog.contains(deepTarget)) &&
+            (!deepTarget.closest || !deepTarget.closest('.monaco-dialog-box'))) {
+          dismissDialogModal('outside-tap');
+          customMenuDismissSuppressUntil = Date.now() + 260;
+        }
+      } else if (hadQuickInputAtTouchStart && wasCleanTap) {
+        var openQi = findVisibleQuickInput();
+        if (openQi && (!deepTarget || !deepTarget.closest || !deepTarget.closest('.quick-input-widget'))) {
+          dismissQuickInputWidget('outside-tap');
+          customMenuDismissSuppressUntil = Date.now() + 260;
+        }
       }
     }
     hadOpenContextMenuAtTouchStart = false;
+    hadCustomMenuAtTouchStart = false;
+    hadQuickInputAtTouchStart = false;
+    hadDialogAtTouchStart = false;
+    outsideTouchStartPos = null;
     scheduleContextViewWire();
     scheduleSync(120);
   }
@@ -2789,7 +3691,12 @@
     document.body.__vscTermTouchWired = true;
 
     document.body.addEventListener('touchstart', function(e) {
-      bodyHadOpenMenuAtTouchStart = findOpenContextViews().length > 0;
+      bodyHadOpenMenuAtTouchStart = findOpenContextViews().length > 0 ||
+        !!document.querySelector('[data-vsc-role="sidebar-views-overflow-menu"]') ||
+        !!activePaneHeaderOverflowMenu ||
+        !!activePaneHeaderImportMenu ||
+        !!findVisibleQuickInput() ||
+        !!findVisibleDialogModal();
       if (bodyHadOpenMenuAtTouchStart || !e.touches || e.touches.length !== 1) {
         termTouchSession = null;
         return;

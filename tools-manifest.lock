@@ -128,11 +128,11 @@
     {
       "tier": "T2",
       "package": "git",
-      "version": "2.56.1",
-      "filename": "git_2.56.1_aarch64.deb",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/g/git/git_2.56.1_aarch64.deb",
-      "sha256": "3343f56fc99e2f0631a553a39789769495435cb07b6ffb3c71a7fcb7bd561e95",
-      "size_bytes": 4566396,
+      "version": "2.56.1-1",
+      "filename": "git_2.56.1-1_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/g/git/git_2.56.1-1_aarch64.deb",
+      "sha256": "511a3bc1ea4798601cfe486a72fb92c05b02554a8934d8aac9f541563d3c4f56",
+      "size_bytes": 4559604,
       "license": "GPL-2.0-only",
       "elf_mappings": {
         "./data/data/com.termux/files/usr/bin/git": "libt_git.so",
@@ -362,11 +362,11 @@
     {
       "tier": "T4",
       "package": "uv",
-      "version": "0.13.10",
-      "filename": "uv_0.13.10_aarch64.deb",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/u/uv/uv_0.13.10_aarch64.deb",
-      "sha256": "391cfdf9b1c5d1c7510769c63a9973286000a2fc0e55e9d5fe11b59daff1ce3c",
-      "size_bytes": 10694676,
+      "version": "0.13.12",
+      "filename": "uv_0.13.12_aarch64.deb",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/u/uv/uv_0.13.12_aarch64.deb",
+      "sha256": "6fc7ec66fab7169ac8bddc4b5c5e4739245ea9a588a1a9e87a12bbe7652c12d9",
+      "size_bytes": 10811468,
       "license": "Apache-2.0 OR MIT",
       "elf_mappings": {
         "./data/data/com.termux/files/usr/bin/uv": "libt_uv.so",

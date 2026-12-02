@@ -92,15 +92,40 @@ import struct
 import subprocess
 import sys
 import tarfile
+import urllib.error
 import urllib.request
 
 manifest_path, glibc_farm_path, download_dir, server_cache_dir, jnilibs_dir, tools_assets_dir, lock_sha = sys.argv[1:8]
 manifest = json.load(open(manifest_path))
 glibc_farm_map = json.load(open(glibc_farm_path))
 
+_termux_index_cache = {}
+
+def get_termux_package_info(repo_base, pkg_name):
+    if repo_base not in _termux_index_cache:
+        if "termux-glibc" in repo_base:
+            idx_url = repo_base.rstrip("/") + "/dists/glibc/stable/binary-aarch64/Packages.gz"
+        else:
+            idx_url = repo_base.rstrip("/") + "/dists/stable/main/binary-aarch64/Packages.gz"
+        req = urllib.request.Request(idx_url, headers={"User-Agent": "Mozilla/5.0"})
+        raw_gz = urllib.request.urlopen(req, timeout=30).read()
+        decompressed = gzip.decompress(raw_gz).decode("utf-8", errors="ignore")
+        parsed = {}
+        for block in decompressed.split("\n\n"):
+            curr = {}
+            for line in block.splitlines():
+                if ":" in line and not line.startswith(" "):
+                    k, v = line.split(":", 1)
+                    curr[k.strip()] = v.strip()
+            if "Package" in curr and "Filename" in curr:
+                parsed[curr["Package"]] = curr
+        _termux_index_cache[repo_base] = parsed
+    return _termux_index_cache[repo_base].get(pkg_name)
+
 def ensure_deb(pkg_entry):
     fname = pkg_entry["filename"]
     pkg = pkg_entry["package"]
+    version = pkg_entry["version"]
     expected_sha = pkg_entry["sha256"]
     dest = os.path.join(download_dir, fname)
 
@@ -126,7 +151,7 @@ def ensure_deb(pkg_entry):
 
     if not os.path.exists(dest):
         url = pkg_entry["url"]
-        print(f"Downloading [{pkg_entry['tier']}] {pkg} {pkg_entry['version']}...")
+        print(f"Downloading [{pkg_entry['tier']}] {pkg} {version}...")
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             data = urllib.request.urlopen(req, timeout=60).read()
@@ -137,16 +162,44 @@ def ensure_deb(pkg_entry):
             with open(tmp, "wb") as f:
                 f.write(data)
             os.replace(tmp, dest)
-        except Exception as e:
+            return dest, version, False
+        except urllib.error.HTTPError as http_err:
+            if http_err.code == 404:
+                repo_base = "https://packages.termux.dev/apt/termux-glibc/" if "termux-glibc" in url else manifest.get("termux_repo_base", "https://packages.termux.dev/apt/termux-main/")
+                info = get_termux_package_info(repo_base, pkg)
+                if info and info.get("Filename"):
+                    rel_url = info["Filename"]
+                    new_ver = info.get("Version", version)
+                    new_sha = info.get("SHA256", "")
+                    new_url = repo_base.rstrip("/") + "/" + rel_url.lstrip("/")
+                    new_dest = os.path.join(download_dir, os.path.basename(rel_url))
+                    print(f"Upstream rotated {pkg} ({version} -> {new_ver}); fetching {os.path.basename(rel_url)}...")
+                    req = urllib.request.Request(new_url, headers={"User-Agent": "Mozilla/5.0"})
+                    data = urllib.request.urlopen(req, timeout=60).read()
+                    actual_sha = hashlib.sha256(data).hexdigest()
+                    if new_sha and actual_sha != new_sha:
+                        raise RuntimeError(f"SHA256 mismatch for fallback {new_url}: {actual_sha} != {new_sha}")
+                    tmp = new_dest + ".tmp"
+                    with open(tmp, "wb") as f:
+                        f.write(data)
+                    os.replace(tmp, new_dest)
+                    return new_dest, new_ver, True
+            for cand in alt_candidates:
+                if os.path.exists(cand):
+                    print(f"Fallback to server cache copy for {pkg}: {cand}")
+                    shutil.copy2(cand, dest)
+                    return dest, version, True
+            raise
+        except Exception:
             # Fall back to server cache copy if available (even if version differs)
             for cand in alt_candidates:
                 if os.path.exists(cand):
                     print(f"Fallback to server cache copy for {pkg}: {cand}")
                     shutil.copy2(cand, dest)
-                    return dest
+                    return dest, version, True
             raise
 
-    return dest
+    return dest, version, False
 
 def check_elf_alignment_16k(name, content):
     if len(content) < 64 or content[:4] != b"\x7fELF":
@@ -219,7 +272,7 @@ def sanitize_python_text(text: str) -> str:
 
 for entry in manifest["packages"]:
     pkg = entry["package"]
-    deb_path = ensure_deb(entry)
+    deb_path, eff_version, used_fallback = ensure_deb(entry)
     elf_mappings = dict(entry["elf_mappings"])
     if entry.get("tier") == "glibc":
         # Derive expected packaged filenames from single-source glibc-farm-manifest.json
@@ -235,6 +288,19 @@ for entry in manifest["packages"]:
                 f"tools-manifest.lock glibc entries {sorted(staged_sonames)}"
             )
 
+    def resolve_mapping_key(mname_norm):
+        if mname_norm in elf_mappings:
+            return mname_norm
+        if used_fallback:
+            m_dir = os.path.dirname(mname_norm)
+            m_base = os.path.basename(mname_norm)
+            if ".so." in m_base:
+                m_stem = m_base.split(".so.", 1)[0] + ".so."
+                for k in elf_mappings:
+                    if os.path.dirname(k) == m_dir and os.path.basename(k).startswith(m_stem):
+                        return k
+        return None
+
     with extract_data_tar(deb_path) as tar:
         matched_map = set()
         for m in tar.getmembers():
@@ -247,8 +313,9 @@ for entry in manifest["packages"]:
                 mname_norm = mname
 
             # 1. Stage mapped ELF binaries/libraries
-            if mname_norm in elf_mappings:
-                dest_so = elf_mappings[mname_norm]
+            mapped_key = resolve_mapping_key(mname_norm)
+            if mapped_key:
+                dest_so = elf_mappings[mapped_key]
                 content = tar.extractfile(m).read()
                 check_elf_alignment_16k(f"{pkg}:{mname_norm}", content)
                 out_path = os.path.join(jnilibs_dir, dest_so)
@@ -262,13 +329,13 @@ for entry in manifest["packages"]:
                 staged_binaries.append({
                     "tier": entry["tier"],
                     "package": pkg,
-                    "version": entry["version"],
+                    "version": eff_version,
                     "source": mname_norm,
                     "dest": dest_so,
                     "size_bytes": len(content),
                     "license": entry["license"],
                 })
-                matched_map.add(mname_norm)
+                matched_map.add(mapped_key)
 
             # 1b. Stage Python 3.14 C-extension modules (lib-dynload/*.so -> jniLibs/libpy_<mod>.so)
             elif pkg == "python" and "/lib/python3.14/lib-dynload/" in mname_norm and mname_norm.endswith(".so"):
