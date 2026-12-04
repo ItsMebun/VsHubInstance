@@ -2052,4 +2052,42 @@ class VSCodiumImprovementsTest {
         assertTrue(mobileCss.contains("right: 18px !important;"))
         assertTrue(mobileCss.contains("width: 32px !important;"))
     }
+
+    @Test
+    fun testWrappedContextViewsSubmenusTitlePopupStackingAndDropdownHostGrace() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+        val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+
+        // 1. Wrapped .context-view-block / submenu touch dispatch & mousedown bubble isolation
+        assertTrue(mobileJs.contains("stopBubbleToMenubarButton"))
+        assertTrue(mobileJs.contains("isInsideMenuPopupInBlock"))
+        assertTrue(mobileJs.contains("ownerView.__vscTouchDispatchWired"))
+        assertTrue(mobileJs.contains("isPopupViewStillOpen"))
+        assertTrue(mobileJs.contains("clampPopupOrSubmenuToViewport"))
+        assertTrue(mobileJs.contains(".monaco-submenu, .action-list-submenu-panel"))
+
+        // 2. Sidebar composite title popup visibility, inner dropdown click targeting & temp host grace
+        assertTrue(mobileJs.contains("data-vsc-title-menu-open"))
+        assertTrue(mobileJs.contains("innerDropdownTarget"))
+        assertTrue(mobileJs.contains("dropdownOpenedNow"))
+        assertTrue(mobileJs.contains("menuOpenedNow"))
+        assertTrue(mobileJs.contains("__vscTempHostUntil"))
+
+        // 3. Coordinate-scoped backdrop ghost-click suppression & pane-header action guards
+        assertTrue(mobileJs.contains("armCustomMenuDismissSuppress"))
+        assertTrue(mobileJs.contains("customMenuDismissPos"))
+        assertTrue(mobileJs.contains("wireActionButtonDirectTap(overflowLi"))
+        assertTrue(mobileJs.contains("wireActionButtonDirectTap(importLi"))
+        assertTrue(mobileJs.contains("e.target === paneHeader"))
+
+        // 4. CSS stacking and visibility rules for pane menus, composite-title popups, and submenus
+        assertTrue(mobileCss.contains(""".split-view-view:has(> .pane[data-vsc-pane-menu-open="true"])"""))
+        assertTrue(mobileCss.contains("""[data-vsc-role="pane-header-overflow"] > .action-label"""))
+        assertTrue(mobileCss.contains("""data-vsc-title-menu-open="true""""))
+        assertTrue(mobileCss.contains("z-index: 2591 !important;"))
+        assertTrue(mobileCss.contains(".menubar-menu-items-holder .monaco-submenu"))
+        assertTrue(mobileCss.contains("visibility: visible !important;"))
+    }
 }
+

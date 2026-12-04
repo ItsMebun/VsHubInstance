@@ -680,18 +680,134 @@
     for (var i = 0; i < holders.length; i++) {
       if (isElementVisiblyShown(holders[i])) return true;
     }
-    var openBtns = document.querySelectorAll('.menubar .menubar-menu-button.open');
+    var openBtns = document.querySelectorAll('.menubar .menubar-menu-button.open, .menubar .menubar-menu-button[aria-expanded="true"]');
     for (var j = 0; j < openBtns.length; j++) {
       if (!isElementHiddenByAncestorDisplayNone(openBtns[j])) return true;
     }
     return false;
   }
 
+  function isActionItemDropdownOpen(item) {
+    if (!item || !item.isConnected) return false;
+    if (item.classList && item.classList.contains('monaco-dropdown') && item.classList.contains('active')) return true;
+    if (item.querySelector && item.querySelector('.monaco-dropdown.active')) return true;
+    if (((item.getAttribute && item.getAttribute('aria-expanded') === 'true') ||
+         (item.querySelector && item.querySelector('[aria-expanded="true"]'))) &&
+        findOpenContextViews().length > 0) {
+      return true;
+    }
+    var views = item.querySelectorAll ? item.querySelectorAll('.context-view') : [];
+    for (var i = 0; i < views.length; i++) {
+      if (isElementVisiblyShown(views[i]) && findVisiblePopupInView(views[i])) return true;
+    }
+    var hosts = item.querySelectorAll ? item.querySelectorAll('.shadow-root-host') : [];
+    for (var h = 0; h < hosts.length; h++) {
+      var sr = hosts[h] && hosts[h].shadowRoot;
+      if (!sr) continue;
+      var sViews = sr.querySelectorAll('.context-view');
+      for (var j = 0; j < sViews.length; j++) {
+        if (isElementVisiblyShown(sViews[j]) && findVisiblePopupInView(sViews[j])) return true;
+      }
+    }
+    return false;
+  }
+
+  function applyTempDropdownHostStyles(item) {
+    if (!item) return;
+    item.__vscTempHostUntil = Date.now() + 300;
+    item.setAttribute('data-vsc-temp-dropdown-host', 'true');
+    item.style.display = 'inline-flex';
+    item.style.width = '0px';
+    item.style.height = '0px';
+    item.style.overflow = 'visible';
+    item.style.padding = '0px';
+    item.style.margin = '0px';
+  }
+
+  function clearTempDropdownHostStyles(item) {
+    if (!item) return;
+    item.__vscTempHostUntil = 0;
+    item.removeAttribute('data-vsc-temp-dropdown-host');
+    item.style.width = '';
+    item.style.height = '';
+    item.style.overflow = '';
+    item.style.padding = '';
+    item.style.margin = '';
+  }
+
+  function hasOpenNativePopupInside(container) {
+    if (!container || !container.isConnected) return false;
+    if (container.classList && container.classList.contains('monaco-dropdown') && container.classList.contains('active')) return true;
+    if (container.querySelector && container.querySelector('.monaco-dropdown.active')) return true;
+    var views = container.querySelectorAll ? container.querySelectorAll('.context-view, .menubar-menu-items-holder') : [];
+    for (var i = 0; i < views.length; i++) {
+      if (isElementVisiblyShown(views[i]) && findVisiblePopupInView(views[i])) return true;
+    }
+    var hosts = container.querySelectorAll ? container.querySelectorAll('.shadow-root-host') : [];
+    for (var h = 0; h < hosts.length; h++) {
+      var sr = hosts[h] && hosts[h].shadowRoot;
+      if (!sr) continue;
+      var sViews = sr.querySelectorAll('.context-view');
+      for (var j = 0; j < sViews.length; j++) {
+        if (isElementVisiblyShown(sViews[j]) && findVisiblePopupInView(sViews[j])) return true;
+      }
+    }
+    return false;
+  }
+
+  function restoreStaleTempDropdownHosts() {
+    var tempHosts = document.querySelectorAll('.action-item[data-vsc-temp-dropdown-host="true"]');
+    var now = Date.now();
+    for (var i = 0; i < tempHosts.length; i++) {
+      var host = tempHosts[i];
+      if (!isActionItemDropdownOpen(host) && (!host.__vscTempHostUntil || now >= host.__vscTempHostUntil)) {
+        clearTempDropdownHostStyles(host);
+        if (host.getAttribute('data-vsc-overflowed') === 'true') {
+          host.style.display = 'none';
+        }
+      }
+    }
+  }
+
   function syncMenubarOpenAttr() {
+    restoreStaleTempDropdownHosts();
     var root = document.documentElement;
-    if (!root) return isNativeMenubarOpen();
     var open = isNativeMenubarOpen();
-    root.setAttribute('data-vsc-menubar-open', open ? 'true' : 'false');
+    var sidebarMenuOpen = open;
+
+    var panes = document.querySelectorAll('.monaco-pane-view .pane');
+    for (var p = 0; p < panes.length; p++) {
+      var pane = panes[p];
+      if (hasOpenNativePopupInside(pane)) {
+        pane.setAttribute('data-vsc-pane-menu-open', 'true');
+        if (pane.closest && pane.closest('.part.sidebar')) {
+          sidebarMenuOpen = true;
+        }
+      } else {
+        pane.removeAttribute('data-vsc-pane-menu-open');
+      }
+    }
+
+    var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
+    if (sidebar) {
+      var compositeTitle = sidebar.querySelector(':scope > .composite.title');
+      if (compositeTitle) {
+        if (hasOpenNativePopupInside(compositeTitle)) {
+          compositeTitle.setAttribute('data-vsc-title-menu-open', 'true');
+          sidebarMenuOpen = true;
+        } else {
+          compositeTitle.removeAttribute('data-vsc-title-menu-open');
+        }
+      }
+      if (!sidebarMenuOpen && hasOpenNativePopupInside(sidebar)) {
+        sidebarMenuOpen = true;
+      }
+    }
+
+    if (root) {
+      root.setAttribute('data-vsc-menubar-open', open ? 'true' : 'false');
+      root.setAttribute('data-vsc-sidebar-menu-open', sidebarMenuOpen ? 'true' : 'false');
+    }
     return open;
   }
 
@@ -699,6 +815,10 @@
     var holders = document.querySelectorAll('.menubar-menu-items-holder');
     for (var i = 0; i < holders.length; i++) {
       dismissContextView('menubar-toggle-close', holders[i]);
+    }
+    var openViews = findOpenContextViews();
+    for (var v = 0; v < openViews.length; v++) {
+      dismissContextView('menubar-toggle-close', openViews[v]);
     }
     try {
       var wb = document.querySelector('.monaco-workbench') || document.body;
@@ -777,6 +897,12 @@
 
   function triggerNativeControl(targetEl, anchorEl) {
     if (!targetEl) return;
+    var dropdownRoot = targetEl.closest ? targetEl.closest('.monaco-dropdown') : null;
+    var dropdownLabel = (dropdownRoot && dropdownRoot.querySelector) ? dropdownRoot.querySelector('.dropdown-label') : null;
+    var hostItem = dropdownRoot && dropdownRoot.closest ? dropdownRoot.closest('.action-item') : null;
+    if (hostItem && (hostItem.getAttribute('data-vsc-overflowed') === 'true' || (hostItem.style && hostItem.style.display === 'none'))) {
+      applyTempDropdownHostStyles(hostItem);
+    }
     var restores = [];
     if (anchorEl && typeof anchorEl.getBoundingClientRect === 'function') {
       var rect = anchorEl.getBoundingClientRect();
@@ -787,10 +913,20 @@
         width: rect.width, height: rect.height,
         toJSON: function() { return this; }
       };
-      var patchEls = [targetEl];
+      var patchEls = [];
+      function pushPatchEl(el) {
+        if (el && patchEls.indexOf(el) === -1) patchEls.push(el);
+      }
+      pushPatchEl(targetEl);
+      pushPatchEl(dropdownRoot);
+      pushPatchEl(dropdownLabel);
       if (targetEl.querySelectorAll) {
-        var kids = targetEl.querySelectorAll('.menubar-menu-title, .action-label');
-        for (var i = 0; i < kids.length; i++) patchEls.push(kids[i]);
+        var kids = targetEl.querySelectorAll('.menubar-menu-title, .action-label, .dropdown-label, .codicon');
+        for (var i = 0; i < kids.length; i++) pushPatchEl(kids[i]);
+      }
+      if (dropdownRoot && dropdownRoot.querySelectorAll) {
+        var dKids = dropdownRoot.querySelectorAll('.dropdown-label, .action-label, .codicon');
+        for (var di = 0; di < dKids.length; di++) pushPatchEl(dKids[di]);
       }
       for (var p = 0; p < patchEls.length; p++) {
         (function(el, origDesc) {
@@ -811,28 +947,92 @@
       }
     }
     try {
+      var viewsBeforeCount = findOpenContextViews().length;
       var isMenuBarBtn = targetEl.classList && targetEl.classList.contains('menubar-menu-button');
-      if (isMenuBarBtn) {
-        var cx = anchorEl ? Math.round(anchorEl.getBoundingClientRect().left + 12) : 16;
-        var cy = anchorEl ? Math.round(anchorEl.getBoundingClientRect().top + 12) : 64;
-        targetEl.dispatchEvent(new MouseEvent('mousedown', {
+      if (isMenuBarBtn || dropdownRoot) {
+        var innerDropdownTarget = (dropdownLabel && dropdownLabel.contains && dropdownLabel.contains(targetEl) && targetEl !== dropdownLabel)
+          ? targetEl
+          : ((dropdownLabel && dropdownLabel.querySelector && dropdownLabel.querySelector('.action-label, button, a')) || dropdownLabel || targetEl);
+        var dispatchTarget = isMenuBarBtn ? targetEl : innerDropdownTarget;
+        var refRect = anchorEl && anchorEl.getBoundingClientRect ? anchorEl.getBoundingClientRect() : (dispatchTarget.getBoundingClientRect ? dispatchTarget.getBoundingClientRect() : null);
+        var cx = refRect ? Math.round(refRect.left + Math.min(12, Math.max(2, refRect.width / 2))) : 16;
+        var cy = refRect ? Math.round(refRect.top + Math.min(12, Math.max(2, refRect.height / 2))) : 64;
+        if (isMenuBarBtn) {
+          try {
+            if (targetEl.focus) {
+              try { targetEl.focus({ preventScroll: true }); } catch (_) { targetEl.focus(); }
+            }
+          } catch (_) {}
+        }
+        dispatchTarget.dispatchEvent(new MouseEvent('mousedown', {
           bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, clientX: cx, clientY: cy
         }));
-        targetEl.dispatchEvent(new MouseEvent('mouseup', {
+        dispatchTarget.dispatchEvent(new MouseEvent('mouseup', {
           bubbles: true, cancelable: true, view: window, button: 0, buttons: 0, clientX: cx, clientY: cy
         }));
-        if (!isNativeMenubarOpen()) {
-          try { targetEl.focus && targetEl.focus(); } catch (_) {}
+        if (isMenuBarBtn) {
+          var menuOpenedNow = isNativeMenubarOpen() ||
+            (targetEl.classList && targetEl.classList.contains('open')) ||
+            targetEl.getAttribute('aria-expanded') === 'true' ||
+            findOpenContextViews().length > viewsBeforeCount;
+          if (!menuOpenedNow) {
+            try { targetEl.click(); } catch (_) {}
+          }
+          if (isNativeMenubarOpen() && anchorEl && document.activeElement === anchorEl) {
+            try {
+              if (targetEl.focus) {
+                try { targetEl.focus({ preventScroll: true }); } catch (_) { targetEl.focus(); }
+              }
+            } catch (_) {}
+          }
+          clampAndWireMenubarHolders(anchorEl);
+        } else {
+          var dropdownOpenedNow = isActionItemDropdownOpen(hostItem || dropdownRoot) ||
+            hasOpenNativePopupInside(dropdownRoot) ||
+            findOpenContextViews().length > viewsBeforeCount;
+          if (!dropdownOpenedNow) {
+            try { dispatchTarget.click(); } catch (_) {}
+          }
+          syncMenubarOpenAttr();
+        }
+        scheduleContextViewWire();
+      } else {
+        var isActionMenuItem = targetEl.classList && targetEl.classList.contains('action-menu-item');
+        var isMenuItemRole = !isActionMenuItem && (
+          (targetEl.getAttribute && targetEl.getAttribute('role') === 'menuitem') ||
+          (targetEl.closest && !!targetEl.closest('[role="menuitem"]'))
+        );
+        if (isActionMenuItem) {
+          var amiRect = targetEl.getBoundingClientRect ? targetEl.getBoundingClientRect() : null;
+          var ax = amiRect ? Math.round(amiRect.left + Math.max(2, amiRect.width / 2)) : 16;
+          var ay = amiRect ? Math.round(amiRect.top + Math.max(2, amiRect.height / 2)) : 64;
           targetEl.dispatchEvent(new MouseEvent('mousedown', {
-            bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, clientX: cx, clientY: cy
+            bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, clientX: ax, clientY: ay
           }));
           targetEl.dispatchEvent(new MouseEvent('mouseup', {
-            bubbles: true, cancelable: true, view: window, button: 0, buttons: 0, clientX: cx, clientY: cy
+            bubbles: true, cancelable: true, view: window, button: 0, buttons: 0, clientX: ax, clientY: ay
           }));
+        } else if (isMenuItemRole) {
+          var clickTarget = (targetEl.classList && targetEl.classList.contains('action-item'))
+            ? (targetEl.querySelector('.action-label, button, a') || targetEl)
+            : targetEl;
+          try {
+            var mRect = clickTarget.getBoundingClientRect ? clickTarget.getBoundingClientRect() : null;
+            var mx = mRect ? Math.round(mRect.left + Math.max(2, mRect.width / 2)) : 16;
+            var my = mRect ? Math.round(mRect.top + Math.max(2, mRect.height / 2)) : 64;
+            clickTarget.dispatchEvent(new MouseEvent('mousedown', {
+              bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, clientX: mx, clientY: my
+            }));
+            clickTarget.dispatchEvent(new MouseEvent('mouseup', {
+              bubbles: true, cancelable: true, view: window, button: 0, buttons: 0, clientX: mx, clientY: my
+            }));
+          } catch (_) {}
+          clickTarget.click();
+        } else {
+          targetEl.click();
         }
-        clampAndWireMenubarHolders(anchorEl);
-      } else {
-        targetEl.click();
+        syncMenubarOpenAttr();
+        scheduleContextViewWire();
       }
     } finally {
       if (restores.length > 0) {
@@ -862,14 +1062,17 @@
         var textSpan = document.createElement('span');
         textSpan.textContent = meta.title || srcBtn.getAttribute('title') || 'View';
         itemBtn.appendChild(textSpan);
-        itemBtn.addEventListener('click', function(ev) {
-          if (ev && ev.cancelable) ev.preventDefault();
-          ev.stopPropagation();
+        wireActionButtonDirectTap(itemBtn, function() {
           var anchor = overflowBtn || itemBtn;
           closeSidebarViewsOverflowMenu();
           try {
             if (meta && meta.clickTarget) {
               triggerNativeControl(meta.clickTarget, anchor);
+              if (meta.isMenuBarButton) {
+                setTimeout(function() { clampAndWireMenubarHolders(anchor && anchor.isConnected ? anchor : null); }, 0);
+                setTimeout(function() { clampAndWireMenubarHolders(anchor && anchor.isConnected ? anchor : null); }, 50);
+                scheduleContextViewWire();
+              }
             } else {
               srcBtn.click();
             }
@@ -903,6 +1106,8 @@
       closeSidebarViewsOverflowMenu();
       return;
     }
+    closePaneHeaderOverflowMenu();
+    closePaneHeaderImportMenu();
     var overflowed = viewsStrip ? viewsStrip.querySelectorAll('[data-vsc-role="sidebar-view-btn"][data-vsc-overflowed="true"]') : [];
     if (!overflowed || overflowed.length === 0) {
       closeSidebarViewsOverflowMenu();
@@ -1055,7 +1260,7 @@
       touchMoved = false;
       startPos = null;
       if (!moved) {
-        onDismiss('backdrop-touchend');
+        onDismiss('backdrop-touchend', e);
       }
     }, { passive: false });
     el.addEventListener('touchcancel', function(e) {
@@ -1071,12 +1276,12 @@
       }
       if (e.cancelable) e.preventDefault();
       e.stopPropagation();
-      onDismiss('backdrop-pointerdown');
+      onDismiss('backdrop-pointerdown', e);
     }, { passive: false });
     el.addEventListener('mousedown', function(e) {
       if (e.cancelable) e.preventDefault();
       e.stopPropagation();
-      onDismiss('backdrop-mousedown');
+      onDismiss('backdrop-mousedown', e);
     }, { passive: false });
     el.addEventListener('click', function(e) {
       if (e.cancelable) e.preventDefault();
@@ -1099,8 +1304,8 @@
         customBackdrop = document.createElement('div');
         customBackdrop.setAttribute('data-vsc-role', 'vsc-floating-backdrop');
         customBackdrop.setAttribute('aria-hidden', 'true');
-        wireFloatingBackdropEvents(customBackdrop, function() {
-          customMenuDismissSuppressUntil = Date.now() + 260;
+        wireFloatingBackdropEvents(customBackdrop, function(reason, ev) {
+          armCustomMenuDismissSuppress(ev);
           closeSidebarViewsOverflowMenu();
           closePaneHeaderOverflowMenu();
           closePaneHeaderImportMenu();
@@ -1120,8 +1325,8 @@
         qiBackdrop = document.createElement('div');
         qiBackdrop.setAttribute('data-vsc-role', 'quick-input-backdrop');
         qiBackdrop.setAttribute('aria-hidden', 'true');
-        wireFloatingBackdropEvents(qiBackdrop, function(reason) {
-          customMenuDismissSuppressUntil = Date.now() + 260;
+        wireFloatingBackdropEvents(qiBackdrop, function(reason, ev) {
+          armCustomMenuDismissSuppress(ev);
           dismissQuickInputWidget(reason);
           setTimeout(syncFloatingBackdrops, 30);
         });
@@ -1242,10 +1447,11 @@
   }
 
   function togglePaneHeaderImportMenu(anchorBtn) {
-    if (activePaneHeaderImportMenu) {
+    if (activePaneHeaderImportMenu && activePaneHeaderImportMenu.isConnected) {
       closePaneHeaderImportMenu();
       return;
     }
+    if (activePaneHeaderImportMenu) activePaneHeaderImportMenu = null;
     closePaneHeaderOverflowMenu();
     closeSidebarViewsOverflowMenu();
 
@@ -1263,9 +1469,7 @@
     filesBtn.type = 'button';
     filesBtn.setAttribute('data-vsc-role', 'pane-header-overflow-item');
     filesBtn.textContent = 'Import Files...';
-    filesBtn.addEventListener('click', function(ev) {
-      if (ev && ev.cancelable) ev.preventDefault();
-      ev.stopPropagation();
+    wireActionButtonDirectTap(filesBtn, function() {
       closePaneHeaderImportMenu();
       try {
         if (window.VSCodiumImportBridge &&
@@ -1293,9 +1497,7 @@
     folderBtn.type = 'button';
     folderBtn.setAttribute('data-vsc-role', 'pane-header-overflow-item');
     folderBtn.textContent = 'Import Folder...';
-    folderBtn.addEventListener('click', function(ev) {
-      if (ev && ev.cancelable) ev.preventDefault();
-      ev.stopPropagation();
+    wireActionButtonDirectTap(folderBtn, function() {
       closePaneHeaderImportMenu();
       try {
         if (window.VSCodiumImportBridge &&
@@ -1330,10 +1532,11 @@
   }
 
   function togglePaneHeaderOverflowMenu(overflowLi) {
-    if (activePaneHeaderOverflowMenu) {
+    if (activePaneHeaderOverflowMenu && activePaneHeaderOverflowMenu.isConnected) {
       closePaneHeaderOverflowMenu();
       return;
     }
+    if (activePaneHeaderOverflowMenu) activePaneHeaderOverflowMenu = null;
     closePaneHeaderImportMenu();
     closeSidebarViewsOverflowMenu();
 
@@ -1354,6 +1557,7 @@
 
     for (var i = 0; i < overflowedItems.length; i++) {
       (function(srcItem) {
+        if (!srcItem || srcItem.hidden || (srcItem.classList && srcItem.classList.contains('hidden'))) return;
         var srcBtn = srcItem.querySelector('a.action-label, button');
         if (!srcBtn) return;
         var btn = document.createElement('button');
@@ -1384,9 +1588,7 @@
         textSpan.textContent = label;
         btn.appendChild(textSpan);
 
-        btn.addEventListener('click', function(ev) {
-          if (ev && ev.cancelable) ev.preventDefault();
-          ev.stopPropagation();
+        wireActionButtonDirectTap(btn, function() {
           closePaneHeaderOverflowMenu();
           try { triggerNativeControl(srcBtn, overflowLi); } catch (_) {}
           scheduleSync(60);
@@ -1400,6 +1602,100 @@
     clampFloatingElementToViewport(menu, rect);
     activePaneHeaderOverflowMenu = menu;
     syncFloatingBackdrops();
+  }
+
+  function wirePaneHeaderActionsTapGuard(paneHeader) {
+    if (!paneHeader || paneHeader.__vscPaneActionsWired) return;
+    paneHeader.__vscPaneActionsWired = true;
+    var actionsBox = paneHeader.querySelector('.actions');
+    if (actionsBox && !actionsBox.__vscPaneActionsBoxWired) {
+      actionsBox.__vscPaneActionsBoxWired = true;
+      actionsBox.addEventListener('-monaco-gesturetap', function(e) {
+        e.stopPropagation();
+      }, false);
+      actionsBox.addEventListener('click', function(e) {
+        e.stopPropagation();
+      }, false);
+    }
+    paneHeader.addEventListener('-monaco-gesturetap', function(e) {
+      var initT = (e && e.initialTarget) ? e.initialTarget : getDeepEventTarget(e);
+      if (e.target === paneHeader && initT && initT.closest && initT.closest('.actions, .actions-container')) {
+        if (e.cancelable) e.preventDefault();
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+        e.stopPropagation();
+      }
+    }, true);
+    paneHeader.addEventListener('click', function(e) {
+      var clickT = getDeepEventTarget(e);
+      if (e.target === paneHeader && clickT && clickT.closest && clickT.closest('.actions, .actions-container')) {
+        if (e && e.cancelable) e.preventDefault();
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+        e.stopPropagation();
+      }
+    }, true);
+  }
+
+  function wireActionButtonDirectTap(btn, onActivate, onPressStart) {
+    if (!btn || btn.__vscDirectTapWired) return;
+    btn.__vscDirectTapWired = true;
+    var touchPos = null;
+    var lastTouchHandledTs = 0;
+    btn.addEventListener('touchstart', function(e) {
+      dismissStaleHoverTooltips(btn, e);
+      if (typeof onPressStart === 'function') {
+        try { onPressStart(e); } catch (_) {}
+      }
+      if (!e.touches || e.touches.length !== 1) {
+        touchPos = null;
+        return;
+      }
+      var t = e.touches[0];
+      touchPos = { x: t.clientX, y: t.clientY, moved: false };
+      e.stopPropagation();
+    }, { passive: false });
+    btn.addEventListener('touchmove', function(e) {
+      if (!touchPos || !e.touches || e.touches.length !== 1) return;
+      var t = e.touches[0];
+      if (Math.abs(t.clientX - touchPos.x) > 12 || Math.abs(t.clientY - touchPos.y) > 12) {
+        touchPos.moved = true;
+      }
+    }, { passive: true });
+    btn.addEventListener('touchend', function(e) {
+      var pos = touchPos;
+      touchPos = null;
+      var t = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0] : null;
+      var withinSlop = !pos || (!pos.moved && (!t || (Math.abs(t.clientX - pos.x) <= 12 && Math.abs(t.clientY - pos.y) <= 12)));
+      e.stopPropagation();
+      if (!withinSlop) return;
+      if (e.cancelable) e.preventDefault();
+      lastTouchHandledTs = Date.now();
+      onActivate(e);
+    }, { passive: false });
+    btn.addEventListener('touchcancel', function() {
+      touchPos = null;
+    }, { passive: true });
+    btn.addEventListener('mousedown', function(e) {
+      if (Date.now() - lastTouchHandledTs < 350 && e && e.cancelable) {
+        e.preventDefault();
+      }
+      if (typeof onPressStart === 'function') {
+        try { onPressStart(e); } catch (_) {}
+      }
+      e.stopPropagation();
+    }, { passive: false });
+    btn.addEventListener('keydown', function(e) {
+      if (e && (e.key === 'Enter' || e.key === ' ')) {
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
+        onActivate(e);
+      }
+    });
+    btn.addEventListener('click', function(e) {
+      if (e && e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      if (Date.now() - lastTouchHandledTs < 350) return;
+      onActivate(e);
+    });
   }
 
   function ensureImportFileAction(actionsUl, paneHeader) {
@@ -1440,9 +1736,10 @@
     importSvg.appendChild(p2);
     importBtn.appendChild(importSvg);
 
-    importBtn.addEventListener('click', function(e) {
-      if (e && e.cancelable) e.preventDefault();
-      e.stopPropagation();
+    wireActionButtonDirectTap(importBtn, function() {
+      togglePaneHeaderImportMenu(importBtn);
+    });
+    wireActionButtonDirectTap(importLi, function() {
       togglePaneHeaderImportMenu(importBtn);
     });
 
@@ -1464,6 +1761,7 @@
 
   function layoutPaneHeaderActionsOverflow(paneHeader, overrideWidth) {
     if (!paneHeader || !paneHeader.isConnected) return;
+    wirePaneHeaderActionsTapGuard(paneHeader);
     var actionsUl = paneHeader.querySelector('.actions .actions-container');
     if (!actionsUl) return;
     ensureImportFileAction(actionsUl, paneHeader);
@@ -1514,9 +1812,10 @@
       moreBtn.setAttribute('tabindex', '0');
       moreBtn.setAttribute('aria-label', 'More View Actions...');
       moreBtn.setAttribute('title', 'More View Actions...');
-      moreBtn.addEventListener('click', function(e) {
-        if (e && e.cancelable) e.preventDefault();
-        e.stopPropagation();
+      wireActionButtonDirectTap(moreBtn, function() {
+        togglePaneHeaderOverflowMenu(overflowLi);
+      });
+      wireActionButtonDirectTap(overflowLi, function() {
         togglePaneHeaderOverflowMenu(overflowLi);
       });
       overflowLi.appendChild(moreBtn);
@@ -1526,12 +1825,26 @@
       if (existingMoreBtn && existingMoreBtn.textContent) {
         existingMoreBtn.textContent = '';
       }
+      if (!overflowLi.__vscDirectTapWired) {
+        wireActionButtonDirectTap(overflowLi, function() {
+          togglePaneHeaderOverflowMenu(overflowLi);
+        });
+      }
     }
 
     var items = actionsUl.querySelectorAll('.action-item:not([data-vsc-role="pane-header-overflow"])');
     var itemWidths = [];
+    var itemOpenStates = [];
     var totalW = 0;
     for (var i = 0; i < items.length; i++) {
+      var isOpenHost = isActionItemDropdownOpen(items[i]);
+      itemOpenStates.push(isOpenHost);
+      clearTempDropdownHostStyles(items[i]);
+      if (items[i].hidden || (items[i].classList && items[i].classList.contains('hidden'))) {
+        itemWidths.push(0);
+        items[i].removeAttribute('data-vsc-overflowed');
+        continue;
+      }
       items[i].style.display = '';
       items[i].removeAttribute('data-vsc-overflowed');
       var w = items[i].getBoundingClientRect().width || 28;
@@ -1567,9 +1880,15 @@
     for (var k = 0; k < items.length; k++) {
       accum += (k > 0 ? 2 : 0) + itemWidths[k];
       if (accum > budget) {
-        items[k].style.display = 'none';
         items[k].setAttribute('data-vsc-overflowed', 'true');
+        if (itemOpenStates[k]) {
+          applyTempDropdownHostStyles(items[k]);
+        } else {
+          clearTempDropdownHostStyles(items[k]);
+          items[k].style.display = 'none';
+        }
       } else {
+        clearTempDropdownHostStyles(items[k]);
         items[k].style.display = '';
         items[k].removeAttribute('data-vsc-overflowed');
       }
@@ -1679,7 +1998,7 @@
       for (var i = 0; i < items.length; i++) {
         var item = items[i];
         if (!item || !item.querySelector) continue;
-        if (item.closest && item.closest('.global-actions')) continue;
+        if (item.closest && item.closest('.global-actions, .menubar, .menubar-menu-items-holder, .monaco-menu, .monaco-submenu')) continue;
         if (isElementHiddenByAncestorDisplayNone(item)) continue;
         var labelEl = item.querySelector('.action-label');
         if (!labelEl || seenClickTargets.indexOf(labelEl) !== -1) continue;
@@ -1747,10 +2066,53 @@
     return parts.join('|');
   }
 
+  function getSidebarStructuralSignature(entries) {
+    var parts = [];
+    for (var i = 0; i < entries.length; i++) {
+      var e = entries[i];
+      var iconSig = [
+        e.iconClass || '',
+        e.detectedCodiconClass || '',
+        e.webkitMaskImage || e.maskImage || '',
+        e.backgroundImage || '',
+        e.imgSrc || '',
+        e.svgNode ? 'svg' : '',
+        e.pseudoContent || ''
+      ].join(',');
+      parts.push(e.title + ':' + (e.isMenuBarButton ? 'm' : 'v') + ':' + iconSig);
+    }
+    return parts.join('|');
+  }
+
+  function updateCustomSidebarViewsInPlace(viewsStrip, entries, overrideWidth) {
+    if (!viewsStrip) return false;
+    var nextStructSig = getSidebarStructuralSignature(entries);
+    if (viewsStrip.__vscStructSig !== nextStructSig) return false;
+    var existingBtns = viewsStrip.querySelectorAll('[data-vsc-role="sidebar-view-btn"]');
+    if (!existingBtns || existingBtns.length !== entries.length) return false;
+    viewsStrip.__vscSourceSig = getSidebarSourceSignature(entries);
+    for (var i = 0; i < entries.length; i++) {
+      var btn = existingBtns[i];
+      var meta = entries[i];
+      btn.__vscViewMeta = meta;
+      if (meta.active) {
+        btn.setAttribute('data-vsc-active', 'true');
+      } else {
+        btn.removeAttribute('data-vsc-active');
+      }
+    }
+    layoutCustomSidebarViewsOverflow(viewsStrip, overrideWidth);
+    return true;
+  }
+
   function syncCustomSidebarViews(viewsStrip, overrideWidth, precollectedEntries) {
     if (!viewsStrip) return;
     var entries = precollectedEntries || collectSidebarSourceControls();
+    if (updateCustomSidebarViewsInPlace(viewsStrip, entries, overrideWidth)) {
+      return;
+    }
     viewsStrip.__vscSourceSig = getSidebarSourceSignature(entries);
+    viewsStrip.__vscStructSig = getSidebarStructuralSignature(entries);
     viewsStrip.textContent = '';
     for (var i = 0; i < entries.length; i++) {
       (function(meta) {
@@ -1764,33 +2126,31 @@
         }
         btn.__vscViewMeta = meta;
         btn.appendChild(createViewButtonIconSpan(meta));
-        if (meta.isMenuBarButton) {
-          var markMenuStateOnPress = function() {
-            btn.__vscMenuWasOpenOnPress = isNativeMenubarOpen();
-          };
-          btn.addEventListener('touchstart', markMenuStateOnPress, { passive: true });
-          btn.addEventListener('mousedown', markMenuStateOnPress, { passive: true });
-        }
-        btn.addEventListener('click', function(e) {
-          if (e && e.cancelable) e.preventDefault();
-          e.stopPropagation();
+        var onPressStartMenuBar = meta.isMenuBarButton ? function() {
+          btn.__vscMenuWasOpenOnPress = isNativeMenubarOpen();
+        } : undefined;
+        wireActionButtonDirectTap(btn, function() {
           closeSidebarViewsOverflowMenu();
-          if (meta.isMenuBarButton && (btn.__vscMenuWasOpenOnPress || isNativeMenubarOpen())) {
+          closePaneHeaderOverflowMenu();
+          closePaneHeaderImportMenu();
+          var activeMeta = btn.__vscViewMeta || meta;
+          if (activeMeta.isMenuBarButton && (btn.__vscMenuWasOpenOnPress || isNativeMenubarOpen())) {
             btn.__vscMenuWasOpenOnPress = false;
             dismissAllMenubarPopups();
             scheduleSync(80);
             return;
           }
           btn.__vscMenuWasOpenOnPress = false;
-          try { triggerNativeControl(meta.clickTarget, btn); } catch (_) {}
-          if (meta.isMenuBarButton) {
-            setTimeout(function() { clampAndWireMenubarHolders(btn); }, 0);
-            setTimeout(function() { clampAndWireMenubarHolders(btn); }, 50);
+          try { triggerNativeControl(activeMeta.clickTarget, btn); } catch (_) {}
+          if (activeMeta.isMenuBarButton) {
+            setTimeout(function() { clampAndWireMenubarHolders(btn.isConnected ? btn : null); }, 0);
+            setTimeout(function() { clampAndWireMenubarHolders(btn.isConnected ? btn : null); }, 50);
+            scheduleContextViewWire();
           }
           scheduleSync(40);
           scheduleSync(180);
           scheduleSync(420);
-        });
+        }, onPressStartMenuBar);
         viewsStrip.appendChild(btn);
       })(entries[i]);
     }
@@ -1807,9 +2167,7 @@
     overflowIcon.setAttribute('aria-hidden', 'true');
     overflowIcon.className = 'codicon codicon-more';
     overflowBtn.appendChild(overflowIcon);
-    overflowBtn.addEventListener('click', function(e) {
-      if (e && e.cancelable) e.preventDefault();
-      e.stopPropagation();
+    wireActionButtonDirectTap(overflowBtn, function() {
       toggleSidebarViewsOverflowMenu(viewsStrip, overflowBtn);
     });
     viewsStrip.appendChild(overflowBtn);
@@ -1847,9 +2205,10 @@
       widthBtn.setAttribute('data-vsc-role', 'sidebar-width-toggle');
       widthBtn.setAttribute('aria-label', 'Toggle sidebar half or wide width');
       widthBtn.textContent = '50%';
-      widthBtn.addEventListener('click', function(e) {
-        if (e && e.cancelable) e.preventDefault();
-        e.stopPropagation();
+      wireActionButtonDirectTap(widthBtn, function() {
+        closeSidebarViewsOverflowMenu();
+        closePaneHeaderOverflowMenu();
+        closePaneHeaderImportMenu();
         var orient = getOrientationKey();
         var nextPreset = getSavedSidebarPreset(orient) === 'wide' ? 'half' : 'wide';
         saveSidebarPreset(orient, nextPreset);
@@ -1864,9 +2223,7 @@
       closeBtn.setAttribute('data-vsc-role', 'sidebar-close-btn');
       closeBtn.setAttribute('aria-label', 'Close custom sidebar');
       closeBtn.textContent = '\u2715';
-      closeBtn.addEventListener('click', function(e) {
-        if (e && e.cancelable) e.preventDefault();
-        e.stopPropagation();
+      wireActionButtonDirectTap(closeBtn, function() {
         closeSidebarDrawer('custom-bar-close');
       });
 
@@ -1957,10 +2314,12 @@
                 isMenuBarButton: false
               });
               pBtn.appendChild(pSpan);
-              pBtn.addEventListener('click', function(ev) {
-                if (ev && ev.cancelable) ev.preventDefault();
-                ev.stopPropagation();
-                try { triggerNativeControl(srcLabel, pBtn); } catch (_) {}
+              pBtn.__vscSrcLabel = srcLabel;
+              wireActionButtonDirectTap(pBtn, function() {
+                closeSidebarViewsOverflowMenu();
+                closePaneHeaderOverflowMenu();
+                closePaneHeaderImportMenu();
+                try { triggerNativeControl(pBtn.__vscSrcLabel || srcLabel, pBtn); } catch (_) {}
                 scheduleSync(60);
                 scheduleSync(220);
               });
@@ -1971,6 +2330,11 @@
               }
             })(visibleTitleActions[vIdx]);
           }
+        }
+      } else if (visibleTitleActions.length <= 2) {
+        var curProxiedBtns = actionsRowNode.querySelectorAll('[data-vsc-role="sidebar-proxied-action"]');
+        for (var uIdx = 0; uIdx < visibleTitleActions.length && uIdx < curProxiedBtns.length; uIdx++) {
+          curProxiedBtns[uIdx].__vscSrcLabel = visibleTitleActions[uIdx].label;
         }
       }
       if (visibleTitleActions.length <= 2) {
@@ -2202,8 +2566,10 @@
 
   function findVisiblePopupInView(view) {
     if (!view || !view.querySelectorAll) return null;
-    if (view.classList && view.classList.contains('menubar-menu-items-holder')) {
-      var menuChild = view.querySelector('.monaco-menu');
+    if (view.classList && (view.classList.contains('menubar-menu-items-holder') ||
+        view.classList.contains('monaco-submenu') ||
+        view.classList.contains('action-list-submenu-panel'))) {
+      var menuChild = view.querySelector('.monaco-menu, .monaco-action-bar, .monaco-list');
       if (menuChild && isElementVisiblyShown(menuChild)) return menuChild;
       if (isElementVisiblyShown(view)) return view;
     }
@@ -2252,6 +2618,18 @@
           result.push(h);
         } else if (h.__vscTracedOpen) {
           h.__vscTracedOpen = false;
+        }
+      }
+      var submenus = root.querySelectorAll('.monaco-submenu, .action-list-submenu-panel');
+      for (var sIdx = 0; sIdx < submenus.length; sIdx++) {
+        var sub = submenus[sIdx];
+        if (!sub || !sub.isConnected || sub.inert) continue;
+        if (seen.indexOf(sub) !== -1) continue;
+        if (isElementVisiblyShown(sub) && findVisiblePopupInView(sub)) {
+          seen.push(sub);
+          result.push(sub);
+        } else if (sub.__vscTracedOpen) {
+          sub.__vscTracedOpen = false;
         }
       }
     }
@@ -2361,6 +2739,33 @@
     } catch (_) {}
   }
 
+  function clampPopupOrSubmenuToViewport(el, anchorRect) {
+    if (!el || !el.isConnected || !el.getBoundingClientRect) return;
+    if (!isElementVisiblyShown(el)) return;
+    if (!anchorRect && el.classList && el.classList.contains('monaco-submenu') && el.parentElement && el.parentElement.closest) {
+      var parentItem = el.parentElement.closest('.action-item');
+      if (parentItem && parentItem.getBoundingClientRect) {
+        var pRect = parentItem.getBoundingClientRect();
+        var sRect = el.getBoundingClientRect();
+        if (pRect && pRect.width > 0 && pRect.height > 0 && sRect && sRect.width > 0 && sRect.height > 0) {
+          var vw = Math.max(240, window.innerWidth || 390);
+          var vh = getVisualViewportHeight();
+          var margin = 8;
+          var desiredLeft = (pRect.right + sRect.width + margin <= vw)
+            ? (pRect.right - 6)
+            : Math.max(margin, Math.min(vw - sRect.width - margin, pRect.left + 20));
+          var desiredTop = Math.max(margin, Math.min(vh - sRect.height - margin, pRect.top + 4));
+          el.style.right = 'auto';
+          el.style.bottom = 'auto';
+          el.style.left = Math.round(desiredLeft) + 'px';
+          el.style.top = Math.round(desiredTop) + 'px';
+          return;
+        }
+      }
+    }
+    clampFloatingElementToViewport(el, anchorRect);
+  }
+
   function clampAllFloatingWidgets() {
     var floatSelectors = [
       '.menubar-menu-items-holder',
@@ -2376,7 +2781,7 @@
     for (var s = 0; s < floatSelectors.length; s++) {
       var nodes = document.querySelectorAll(floatSelectors[s]);
       for (var i = 0; i < nodes.length; i++) {
-        clampFloatingElementToViewport(nodes[i], null);
+        clampPopupOrSubmenuToViewport(nodes[i], null);
       }
     }
     var qi = findVisibleQuickInput();
@@ -2500,76 +2905,119 @@
         } catch (_) {}
         var popupEl = findVisiblePopupInView(view);
         if (popupEl) {
-          clampFloatingElementToViewport(popupEl, null);
+          var popupAnchor = null;
+          if (popupEl.classList && popupEl.classList.contains('menubar-menu-items-holder')) {
+            var holderAppBtn = document.querySelector('[data-vsc-role="sidebar-view-btn"][aria-label="Application Menu"]');
+            popupAnchor = (holderAppBtn && holderAppBtn.getBoundingClientRect) ? holderAppBtn.getBoundingClientRect() : null;
+          }
+          clampPopupOrSubmenuToViewport(popupEl, popupAnchor);
         }
-        if (view.classList && view.classList.contains('menubar-menu-items-holder')) {
+        if (view.classList && (view.classList.contains('menubar-menu-items-holder') || view.classList.contains('monaco-submenu'))) {
           var viewAnchor = null;
           if (!view.classList.contains('monaco-submenu') && !view.classList.contains('context-view')) {
             var sidebarAppBtn = document.querySelector('[data-vsc-role="sidebar-view-btn"][aria-label="Application Menu"]');
             viewAnchor = (sidebarAppBtn && sidebarAppBtn.getBoundingClientRect) ? sidebarAppBtn.getBoundingClientRect() : null;
           }
-          clampFloatingElementToViewport(view, viewAnchor);
+          clampPopupOrSubmenuToViewport(view, viewAnchor);
+        }
+        var hasAncestorPopupView = !!(view.parentElement && view.parentElement.closest &&
+          view.parentElement.closest('.context-view, .menubar-menu-items-holder, .monaco-submenu, .action-list-submenu-panel'));
+        if (!hasAncestorPopupView && view.classList &&
+            (view.classList.contains('menubar-menu-items-holder') ||
+             (view.parentElement && view.parentElement.closest && view.parentElement.closest('.menubar-menu-button'))) &&
+            !view.__vscMenubarBubbleStopped) {
+          view.__vscMenubarBubbleStopped = true;
+          function stopBubbleToMenubarButton(ev) {
+            var bt = getDeepEventTarget(ev);
+            if (bt && bt.closest && bt.closest('.context-view-block') && bt === bt.closest('.context-view-block')) return;
+            ev.stopPropagation();
+          }
+          view.addEventListener('mousedown', stopBubbleToMenubarButton, false);
+          view.addEventListener('mouseup', stopBubbleToMenubarButton, false);
+          view.addEventListener('click', stopBubbleToMenubarButton, false);
         }
         var block = view.querySelector(':scope > .context-view-block');
-        if (!block) {
-          block = document.createElement('div');
-          block.className = 'context-view-block';
-          block.setAttribute('data-vsc-role', 'context-view-block');
-          view.insertBefore(block, view.firstChild);
-        }
-        try {
-          block.style.position = 'fixed';
-          block.style.top = '0px';
-          block.style.left = '0px';
-          block.style.width = '100vw';
-          block.style.height = '100vh';
-          block.style.zIndex = '-1';
-          block.style.pointerEvents = 'auto';
-          block.style.touchAction = 'none';
-        } catch (_) {}
-        if (!block.__vscDismissWired) {
-          block.__vscDismissWired = true;
+        if (hasAncestorPopupView) {
+          if (block) {
+            try { block.remove(); } catch (_) {}
+          }
+        } else {
+          if (!block) {
+            block = document.createElement('div');
+            block.className = 'context-view-block';
+            block.setAttribute('data-vsc-role', 'context-view-block');
+            view.insertBefore(block, view.firstChild);
+          }
+          try {
+            block.style.position = 'fixed';
+            block.style.top = '0px';
+            block.style.left = '0px';
+            block.style.width = '100vw';
+            block.style.height = '100vh';
+            block.style.zIndex = '-1';
+            block.style.pointerEvents = 'auto';
+            block.style.touchAction = 'none';
+          } catch (_) {}
+          if (!block.__vscDismissWired) {
+            block.__vscDismissWired = true;
+            function isInsideMenuPopupInBlock(ev) {
+              var bt = getDeepEventTarget(ev);
+              return !!(bt && bt !== block && bt.closest && bt.closest(MENU_POPUP_SELECTOR));
+            }
 
-          block.addEventListener('touchstart', function(e) {
-            if (e.cancelable) e.preventDefault();
-            e.stopPropagation();
-          }, { passive: false });
-          block.addEventListener('touchmove', function(e) {
-            if (e.cancelable) e.preventDefault();
-            e.stopPropagation();
-          }, { passive: false });
-          block.addEventListener('touchend', function(e) {
-            if (e.cancelable) e.preventDefault();
-            e.stopPropagation();
-            dismissContextView('context-block-touchend', view);
-          }, { passive: false });
-          block.addEventListener('touchcancel', function(e) {
-            e.stopPropagation();
-          }, { passive: true });
-          block.addEventListener('pointerdown', function(e) {
-            if (e.pointerType === 'touch') {
+            block.addEventListener('touchstart', function(e) {
+              if (isInsideMenuPopupInBlock(e)) return;
               if (e.cancelable) e.preventDefault();
               e.stopPropagation();
-              return;
-            }
-            if (e.cancelable) e.preventDefault();
-            e.stopPropagation();
-            dismissContextView('context-block-pointerdown', view);
-          }, { passive: false });
-          block.addEventListener('mousedown', function(e) {
-            if (e.cancelable) e.preventDefault();
-            e.stopPropagation();
-            dismissContextView('context-block-mousedown', view);
-          }, { passive: false });
-          block.addEventListener('click', function(e) {
-            if (e.cancelable) e.preventDefault();
-            e.stopPropagation();
-          }, { passive: false });
+            }, { passive: false });
+            block.addEventListener('touchmove', function(e) {
+              if (isInsideMenuPopupInBlock(e)) return;
+              if (e.cancelable) e.preventDefault();
+              e.stopPropagation();
+            }, { passive: false });
+            block.addEventListener('touchend', function(e) {
+              if (isInsideMenuPopupInBlock(e)) return;
+              if (e.cancelable) e.preventDefault();
+              e.stopPropagation();
+              dismissContextView('context-block-touchend', view);
+            }, { passive: false });
+            block.addEventListener('touchcancel', function(e) {
+              if (isInsideMenuPopupInBlock(e)) return;
+              e.stopPropagation();
+            }, { passive: true });
+            block.addEventListener('pointerdown', function(e) {
+              if (isInsideMenuPopupInBlock(e)) return;
+              if (e.pointerType === 'touch') {
+                if (e.cancelable) e.preventDefault();
+                e.stopPropagation();
+                return;
+              }
+              if (e.cancelable) e.preventDefault();
+              e.stopPropagation();
+              dismissContextView('context-block-pointerdown', view);
+            }, { passive: false });
+            block.addEventListener('mousedown', function(e) {
+              if (isInsideMenuPopupInBlock(e)) return;
+              if (e.cancelable) e.preventDefault();
+              e.stopPropagation();
+              dismissContextView('context-block-mousedown', view);
+            }, { passive: false });
+            block.addEventListener('click', function(e) {
+              if (isInsideMenuPopupInBlock(e)) return;
+              if (e.cancelable) e.preventDefault();
+              e.stopPropagation();
+            }, { passive: false });
+          }
         }
 
         if (!view.__vscTouchDispatchWired) {
           view.__vscTouchDispatchWired = true;
           view.addEventListener('touchstart', function(ev) {
+            var dt = getDeepEventTarget(ev);
+            var ownerView = (dt && dt.closest)
+              ? dt.closest('.context-view, .menubar-menu-items-holder, .monaco-submenu, .action-list-submenu-panel')
+              : null;
+            if (ownerView && ownerView !== view && ownerView.__vscTouchDispatchWired) return;
             if (!view.__vscOpenedAt) view.__vscOpenedAt = Date.now();
             var t = (ev.touches && ev.touches[0]) ? ev.touches[0] : null;
             view.__vscMenuTouch = t ? { x: t.clientX, y: t.clientY } : null;
@@ -2578,6 +3026,10 @@
           view.addEventListener('touchend', function(ev) {
             var deepTarget = getDeepEventTarget(ev);
             if (!deepTarget) return;
+            var ownerView = deepTarget.closest
+              ? deepTarget.closest('.context-view, .menubar-menu-items-holder, .monaco-submenu, .action-list-submenu-panel')
+              : null;
+            if (ownerView && ownerView !== view && ownerView.__vscTouchDispatchWired) return;
             var t = (ev.changedTouches && ev.changedTouches[0]) ? ev.changedTouches[0] : null;
             var startPos = view.__vscMenuTouch;
             view.__vscMenuTouch = null;
@@ -2586,7 +3038,7 @@
                 return;
               }
             }
-            if (deepTarget.closest && deepTarget.closest('.context-view-block')) return;
+            if (deepTarget.closest && deepTarget.closest('.context-view-block') && !deepTarget.closest(MENU_POPUP_SELECTOR)) return;
 
             var listRow = deepTarget.closest ? deepTarget.closest('.monaco-list-row, .action-list-item') : null;
             if (listRow) {
@@ -2648,6 +3100,16 @@
             var cx = t ? t.clientX : (rect ? rect.left + rect.width / 2 : 0);
             var cy = t ? t.clientY : (rect ? rect.top + rect.height / 2 : 0);
 
+            function isPopupViewStillOpen(v) {
+              if (!v || !v.isConnected || !isElementVisiblyShown(v)) return false;
+              var openList = findOpenContextViews();
+              for (var oi = 0; oi < openList.length; oi++) {
+                var ov = openList[oi];
+                if (ov === v || (ov && ov.contains && ov.contains(v))) return true;
+              }
+              return false;
+            }
+
             function fireActivation() {
               try {
                 dispatchTarget.dispatchEvent(new MouseEvent('mouseenter', {
@@ -2668,16 +3130,38 @@
                     clampAllFloatingWidgets();
                   }, 20);
                   setTimeout(function() {
+                    var openChildSub = false;
+                    var hostSubContainer = (item && item.isConnected) ? item : view;
+                    if (hostSubContainer && hostSubContainer.querySelectorAll) {
+                      var nestedSubs = hostSubContainer.querySelectorAll('.monaco-submenu, .action-list-submenu-panel');
+                      for (var ns = 0; ns < nestedSubs.length; ns++) {
+                        if (isElementVisiblyShown(nestedSubs[ns])) {
+                          openChildSub = true;
+                          break;
+                        }
+                      }
+                    }
+                    if (!openChildSub && dispatchTarget.isConnected && isPopupViewStillOpen(view)) {
+                      try {
+                        dispatchTarget.dispatchEvent(new MouseEvent('click', {
+                          bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 0
+                        }));
+                      } catch (_) {}
+                    }
                     clampAndWireMenubarHolders(null);
                     clampAllFloatingWidgets();
-                  }, 90);
+                  }, 45);
+                  setTimeout(function() {
+                    clampAndWireMenubarHolders(null);
+                    clampAllFloatingWidgets();
+                  }, 110);
                   setTimeout(function() {
                     clampAndWireMenubarHolders(null);
                     clampAllFloatingWidgets();
                   }, 220);
                 } else {
                   setTimeout(function() {
-                    var stillOpen = findOpenContextViews().indexOf(view) !== -1;
+                    var stillOpen = isPopupViewStillOpen(view);
                     if (stillOpen && dispatchTarget.isConnected) {
                       dispatchTarget.dispatchEvent(new MouseEvent('click', {
                         bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 0
@@ -3337,6 +3821,15 @@
   var hadDialogAtTouchStart = false;
   var outsideTouchStartPos = null;
   var customMenuDismissSuppressUntil = 0;
+  var customMenuDismissPos = null;
+  function armCustomMenuDismissSuppress(ev) {
+    customMenuDismissSuppressUntil = Date.now() + 260;
+    var pt = null;
+    if (ev && ev.changedTouches && ev.changedTouches[0]) pt = ev.changedTouches[0];
+    else if (ev && ev.touches && ev.touches[0]) pt = ev.touches[0];
+    else if (ev && typeof ev.clientX === 'number' && typeof ev.clientY === 'number') pt = ev;
+    customMenuDismissPos = pt ? { x: pt.clientX, y: pt.clientY } : null;
+  }
   var lastRailTapTs = 0;
   var lastTouchHandledRailTs = 0;
   var lastTouchHandledEdgeTs = 0;
@@ -3441,10 +3934,18 @@
 
   window.addEventListener('click', function(e) {
     if (customMenuDismissSuppressUntil && Date.now() < customMenuDismissSuppressUntil) {
-      customMenuDismissSuppressUntil = 0;
-      if (e.cancelable) e.preventDefault();
-      e.stopPropagation();
-      return;
+      var isGhostClick = true;
+      if (customMenuDismissPos && typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+        isGhostClick = Math.abs(e.clientX - customMenuDismissPos.x) <= 28 &&
+          Math.abs(e.clientY - customMenuDismissPos.y) <= 28;
+      }
+      if (isGhostClick) {
+        customMenuDismissSuppressUntil = 0;
+        customMenuDismissPos = null;
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
     }
     var target = getDeepEventTarget(e);
     var strip = (target && target.closest)
@@ -3543,7 +4044,11 @@
     handleTouchMove(e);
   }, { capture: false, passive: true });
 
-  function endTouch(e) {
+  var activeTouchEndSeq = 0;
+  var handledTouchEndSeq = 0;
+
+  function endTouch(e, overrideDeepTarget) {
+    handledTouchEndSeq = activeTouchEndSeq;
     detachActiveDragCaptureListeners();
     setControlRailState('sidebar-handle', 'idle');
     setControlRailState('sidebar-edge-tab', 'idle');
@@ -3622,7 +4127,7 @@
         }
       }
     } else if (e && e.type === 'touchend') {
-      var deepTarget = getDeepEventTarget(e);
+      var deepTarget = overrideDeepTarget || getDeepEventTarget(e);
       var endT = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0] : null;
       var wasCleanTap = !outsideTouchStartPos || !endT ||
         (Math.abs(endT.clientX - outsideTouchStartPos.x) <= 12 && Math.abs(endT.clientY - outsideTouchStartPos.y) <= 12);
@@ -3641,7 +4146,7 @@
           closedAnyCustomMenu = true;
         }
         if (closedAnyCustomMenu) {
-          customMenuDismissSuppressUntil = Date.now() + 260;
+          armCustomMenuDismissSuppress(e);
         }
       }
 
@@ -3659,13 +4164,13 @@
         if (openDialog && deepTarget && (deepTarget === openDialog || openDialog.contains(deepTarget)) &&
             (!deepTarget.closest || !deepTarget.closest('.monaco-dialog-box'))) {
           dismissDialogModal('outside-tap');
-          customMenuDismissSuppressUntil = Date.now() + 260;
+          armCustomMenuDismissSuppress(e);
         }
       } else if (hadQuickInputAtTouchStart && wasCleanTap) {
         var openQi = findVisibleQuickInput();
         if (openQi && (!deepTarget || !deepTarget.closest || !deepTarget.closest('.quick-input-widget'))) {
           dismissQuickInputWidget('outside-tap');
-          customMenuDismissSuppressUntil = Date.now() + 260;
+          armCustomMenuDismissSuppress(e);
         }
       }
     }
@@ -3677,6 +4182,50 @@
     scheduleContextViewWire();
     scheduleSync(120);
   }
+  window.addEventListener('touchend', function(e) {
+    var mySeq = ++activeTouchEndSeq;
+    var capturedTarget = getDeepEventTarget(e);
+    var capturedInPopup = isTargetInsideMenuPopup(capturedTarget, e);
+    scheduleContextViewWire();
+    setTimeout(function() {
+      if (handledTouchEndSeq !== mySeq) {
+        if (capturedInPopup) {
+          handledTouchEndSeq = mySeq;
+          detachActiveDragCaptureListeners();
+          setControlRailState('sidebar-handle', 'idle');
+          setControlRailState('sidebar-edge-tab', 'idle');
+          if (activeStrip) {
+            if (activeStrip.__vscStripDragged) {
+              activeStrip.__vscSuppressClickUntil = Date.now() + 260;
+            }
+            activeStrip.__vscStripDragged = false;
+            activeStrip = null;
+          }
+          dragSession = null;
+          hadOpenContextMenuAtTouchStart = false;
+          hadCustomMenuAtTouchStart = false;
+          hadQuickInputAtTouchStart = false;
+          hadDialogAtTouchStart = false;
+          outsideTouchStartPos = null;
+          scheduleContextViewWire();
+          scheduleSync(120);
+        } else {
+          endTouch(e, capturedTarget);
+        }
+      } else {
+        wireContextViewBlocks();
+        syncFloatingBackdrops();
+      }
+    }, 0);
+  }, { capture: true, passive: true });
+  window.addEventListener('touchcancel', function(e) {
+    var mySeq = ++activeTouchEndSeq;
+    setTimeout(function() {
+      if (handledTouchEndSeq !== mySeq) {
+        endTouch(e);
+      }
+    }, 0);
+  }, { capture: true, passive: true });
   window.addEventListener('touchend', endTouch, { capture: false, passive: true });
   window.addEventListener('touchcancel', endTouch, { capture: false, passive: true });
 
