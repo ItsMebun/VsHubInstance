@@ -9,7 +9,13 @@ const ACTIVE_FOLDER_FILE = 'active-folder.json';
 const SESSION_EPOCH_FILE = 'session-epoch.txt';
 const FLUSH_REQ_FILE = 'flush-folder.req';
 const FLUSH_ACK_FILE = 'flush-folder.ack';
+const INSTALLED_EXTENSIONS_FILE = 'installed-extensions.json';
 const DEBOUNCE_MS = 500;
+const BUNDLED_HELPER_EXTENSION_IDS = new Set([
+    'vscodium.vscodium-open-folder',
+    'vscodium.vscodium-folder-tracker',
+    'vscodium-mobile.vscodium-mobile-themes'
+]);
 
 function readCapturedEpoch(ipcDir, envEpoch = process.env.VSCODIUM_FOLDER_EPOCH, fsModule = fs, pathModule = path) {
     if (ipcDir) {
@@ -258,11 +264,58 @@ async function syncWorkspaceFilesFromDisk(vscodeApi = vscode, fsModule = fs, pat
     return { explorerRefreshed, revertedCount };
 }
 
+function collectInstalledExtensions(vscodeApi = vscode) {
+    const out = [];
+    const seen = new Set();
+    try {
+        const all = vscodeApi && vscodeApi.extensions && Array.isArray(vscodeApi.extensions.all)
+            ? vscodeApi.extensions.all
+            : [];
+        for (const ext of all) {
+            if (!ext || typeof ext.id !== 'string') continue;
+            const id = ext.id.trim();
+            if (!id) continue;
+            const pkg = ext.packageJSON && typeof ext.packageJSON === 'object' ? ext.packageJSON : null;
+            if (pkg && pkg.isBuiltin === true) continue;
+            const lower = id.toLowerCase();
+            if (BUNDLED_HELPER_EXTENSION_IDS.has(lower)) continue;
+            if (seen.has(lower)) continue;
+            seen.add(lower);
+            const displayName = pkg && typeof pkg.displayName === 'string' && pkg.displayName.trim()
+                ? pkg.displayName.trim()
+                : (pkg && typeof pkg.name === 'string' && pkg.name.trim() ? pkg.name.trim() : id);
+            const version = pkg && typeof pkg.version === 'string' ? pkg.version.trim() : '';
+            out.push({ id, name: displayName, version });
+        }
+    } catch (_) {}
+    return out;
+}
+
+function writeInstalledExtensionsReport(ipcDir, vscodeApi = vscode, fsModule = fs, pathModule = path) {
+    if (!ipcDir) return { written: false, ignored: true };
+    const stateFile = pathModule.join(ipcDir, INSTALLED_EXTENSIONS_FILE);
+    const payload = {
+        updatedAt: Date.now(),
+        extensions: collectInstalledExtensions(vscodeApi)
+    };
+    try {
+        if (!fsModule.existsSync(ipcDir)) {
+            fsModule.mkdirSync(ipcDir, { recursive: true });
+        }
+        writeAtomicJson(stateFile, payload, fsModule);
+        return { written: true, payload };
+    } catch (err) {
+        console.warn('[vscodium-folder-tracker] Failed to write installed-extensions.json:', err);
+        return { written: false, error: err && err.message ? err.message : 'write-error' };
+    }
+}
+
 function activate(context) {
     const ipcDir = process.env.VSCODIUM_IPC_DIR || '';
     const capturedEpoch = readCapturedEpoch(ipcDir);
     const syncState = { lastTreeSig: undefined, docMeta: new Map(), inFlight: false };
     let debounceTimer = null;
+    let extDebounceTimer = null;
     let fileSyncTimer = null;
     let disposed = false;
 
@@ -284,6 +337,16 @@ function activate(context) {
         }, DEBOUNCE_MS);
     }
 
+    function scheduleExtensionsReport() {
+        if (extDebounceTimer) {
+            clearTimeout(extDebounceTimer);
+        }
+        extDebounceTimer = setTimeout(() => {
+            extDebounceTimer = null;
+            writeInstalledExtensionsReport(ipcDir, vscode, fs, path);
+        }, 150);
+    }
+
     function scheduleFileSyncLoop() {
         if (disposed) return;
         fileSyncTimer = setTimeout(async () => {
@@ -295,8 +358,17 @@ function activate(context) {
     }
 
     flushNow();
+    writeInstalledExtensionsReport(ipcDir, vscode, fs, path);
     syncWorkspaceFilesFromDisk(vscode, fs, path, syncState);
     scheduleFileSyncLoop();
+
+    if (vscode.extensions && typeof vscode.extensions.onDidChange === 'function') {
+        context.subscriptions.push(
+            vscode.extensions.onDidChange(() => {
+                scheduleExtensionsReport();
+            })
+        );
+    }
 
     if (vscode.workspace && typeof vscode.workspace.onDidChangeWorkspaceFolders === 'function') {
         context.subscriptions.push(
@@ -340,6 +412,7 @@ function activate(context) {
             return;
         }
         flushNow();
+        writeInstalledExtensionsReport(ipcDir, vscode, fs, path);
         if (reqId) {
             try {
                 writeAtomicJson(path.join(ipcDir, FLUSH_ACK_FILE), { id: reqId, writtenAt: Date.now() }, fs);
@@ -368,6 +441,10 @@ function activate(context) {
                 clearTimeout(debounceTimer);
                 debounceTimer = null;
             }
+            if (extDebounceTimer) {
+                clearTimeout(extDebounceTimer);
+                extDebounceTimer = null;
+            }
             if (fileSyncTimer) {
                 clearTimeout(fileSyncTimer);
                 fileSyncTimer = null;
@@ -392,6 +469,8 @@ module.exports = {
     readCapturedEpoch,
     resolveWorkspaceTarget,
     writeActiveFolderReport,
+    collectInstalledExtensions,
+    writeInstalledExtensionsReport,
     computeWorkspaceSignature,
     syncWorkspaceFilesFromDisk
 };

@@ -571,7 +571,6 @@ class InstanceHubTest {
                                     onSettingsJsonChanged = {},
                                     onEnvVarsChanged = {},
                                     onNodeMemoryChanged = {},
-                                    onExtensionsChanged = {},
                                     onSave = {}
                                 )
                             }
@@ -758,7 +757,10 @@ class InstanceHubTest {
                 composeRule.onNodeWithTag("editor_settings_input").performScrollTo().assertTextContains("editor.tabSize", substring = true)
                 composeRule.onNodeWithTag("editor_env_input").performScrollTo().assertTextContains("APP_ENV=dev", substring = true)
                 composeRule.onNodeWithTag("editor_memory_input").performScrollTo().assertTextContains("384", substring = true)
-                composeRule.onNodeWithTag("editor_extensions_input").performScrollTo().assertTextContains("esbenp.prettier-vscode", substring = true)
+                composeRule.onNodeWithTag("editor_extensions_search_input").performScrollTo().assertIsDisplayed()
+                composeRule.onNodeWithTag("editor_ext_selected_esbenp.prettier-vscode").performScrollTo().assertIsDisplayed()
+                composeRule.onNodeWithTag("editor_extensions_total").performScrollTo().assertIsDisplayed()
+                composeRule.onNodeWithTag("editor_extensions_applies_helper").performScrollTo().assertIsDisplayed()
 
                 // Cancel returns to list unchanged
                 composeRule.onNodeWithTag("editor_cancel_button").performClick()
@@ -1259,4 +1261,274 @@ class InstanceHubTest {
             )
         )
     }
+
+    @Test
+    fun testOpenVsxSizeAndTotalFormatting() {
+        assertEquals("size unknown", OpenVsxClient.formatSize(null))
+        assertEquals("size unknown", OpenVsxClient.formatSize(0L))
+        assertEquals("size unknown", OpenVsxClient.formatSize(-5L))
+        assertEquals("512.0 KB", OpenVsxClient.formatSize(512L * 1024L))
+        assertEquals("2.5 MB", OpenVsxClient.formatSize((2.5 * 1024 * 1024).toLong()))
+
+        assertEquals(
+            "Total extension size: 0.0 MB",
+            OpenVsxClient.formatTotalSize(emptyList())
+        )
+        assertEquals(
+            "Total extension size: 2.5 MB",
+            OpenVsxClient.formatTotalSize(
+                listOf(
+                    SelectedExtension(id = "a.one", name = "One", sizeBytes = (1.5 * 1024 * 1024).toLong()),
+                    SelectedExtension(id = "b.two", name = "Two", sizeBytes = (1.0 * 1024 * 1024).toLong())
+                )
+            )
+        )
+        assertEquals(
+            "Total extension size: 2.5 MB + unknown",
+            OpenVsxClient.formatTotalSize(
+                listOf(
+                    SelectedExtension(id = "a.one", name = "One", sizeBytes = (2.5 * 1024 * 1024).toLong()),
+                    SelectedExtension(id = "b.two", name = "Two", sizeBytes = null)
+                )
+            )
+        )
+    }
+
+    @Test
+    fun testExtensionListStringRoundTripAndIdValidation() {
+        val raw = "esbenp.prettier-vscode\n  rust-lang.rust-analyzer@0.4.3142  \n\nESBENP.prettier-vscode\ndbaeumer.vscode-eslint"
+        val parsed = OpenVsxClient.parseExtensionsString(raw)
+        assertEquals(
+            listOf("esbenp.prettier-vscode", "rust-lang.rust-analyzer@0.4.3142", "dbaeumer.vscode-eslint"),
+            parsed.map { it.id }
+        )
+        assertTrue(parsed.all { it.name == it.id && it.sizeBytes == null && it.inDesiredSet })
+
+        // Installed-but-not-in-form items are excluded from serialized startup string
+        val withInstalledOnly = parsed + SelectedExtension(
+            id = "ms-python.python",
+            name = "Python",
+            sizeBytes = 1024L * 1024L,
+            isInstalled = true,
+            inDesiredSet = false
+        )
+        assertEquals(
+            "esbenp.prettier-vscode\nrust-lang.rust-analyzer@0.4.3142\ndbaeumer.vscode-eslint",
+            OpenVsxClient.toExtensionsString(withInstalledOnly)
+        )
+
+        assertNull(OpenVsxClient.validateExtensionId("esbenp.prettier-vscode"))
+        assertNull(OpenVsxClient.validateExtensionId("rust-lang.rust-analyzer@0.4.3142"))
+        assertNotNull(OpenVsxClient.validateExtensionId(""))
+        assertNotNull(OpenVsxClient.validateExtensionId("notvalid"))
+        assertNotNull(OpenVsxClient.validateExtensionId(".missingpub"))
+        assertNotNull(OpenVsxClient.validateExtensionId("pub."))
+    }
+
+    @Test
+    fun testOpenVsxParsersAndHeadContentLengthCache() {
+        val recordedSearchJson = """
+            {
+              "extensions": [
+                {
+                  "averageRating": 4.352941176470588,
+                  "deprecated": false,
+                  "description": "Code formatter using prettier",
+                  "displayName": "Prettier - Code formatter",
+                  "downloadCount": 10107466,
+                  "files": {
+                    "download": "https://open-vsx.org/api/esbenp/prettier-vscode/12.4.0/file/esbenp.prettier-vscode-12.4.0.vsix",
+                    "icon": "https://open-vsx.org/api/esbenp/prettier-vscode/12.4.0/file/icon.png"
+                  },
+                  "name": "prettier-vscode",
+                  "namespace": "esbenp",
+                  "version": "12.4.0"
+                }
+              ],
+              "offset": 0,
+              "totalSize": 69
+            }
+        """.trimIndent()
+
+        val searchItems = OpenVsxClient.parseSearchResponse(recordedSearchJson)
+        assertEquals(1, searchItems.size)
+        val first = searchItems.first()
+        assertEquals("esbenp.prettier-vscode", first.id)
+        assertEquals("Prettier - Code formatter", first.displayName)
+        assertEquals("esbenp", first.namespace)
+        assertEquals("12.4.0", first.version)
+        assertEquals("https://open-vsx.org/api/esbenp/prettier-vscode/12.4.0/file/icon.png", first.iconUrl)
+        assertEquals(
+            "https://open-vsx.org/api/esbenp/prettier-vscode/12.4.0/file/esbenp.prettier-vscode-12.4.0.vsix",
+            first.downloadUrl
+        )
+        // Search API response has no size field (files.download is a URL)
+        assertNull(first.sizeBytes)
+
+        val recordedDetailJson = """
+            {
+              "displayName": "Prettier - Code formatter",
+              "downloadSizes": { "universal": 3643663 },
+              "files": {
+                "download": "https://open-vsx.org/api/esbenp/prettier-vscode/12.4.0/file/esbenp.prettier-vscode-12.4.0.vsix",
+                "icon": "https://open-vsx.org/api/esbenp/prettier-vscode/12.4.0/file/icon.png"
+              },
+              "name": "prettier-vscode",
+              "namespace": "esbenp",
+              "targetPlatform": "universal",
+              "version": "12.4.0"
+            }
+        """.trimIndent()
+        val detail = OpenVsxClient.parseExtensionDetailResponse(recordedDetailJson)
+        assertNotNull(detail)
+        assertEquals(3643663L, detail!!.sizeBytes)
+
+        // Verify HEAD Content-Length fallback and per-(id, version) cache
+        var headCalls = 0
+        val transport = object : OpenVsxClient.HttpTransport {
+            override fun getText(url: String, timeoutMs: Int): String = recordedSearchJson
+            override fun headContentLength(url: String, timeoutMs: Int): Long? {
+                headCalls++
+                return 2621440L
+            }
+            override fun getBytes(url: String, timeoutMs: Int): ByteArray? = null
+        }
+        val client = OpenVsxClient(httpTransport = transport)
+        kotlinx.coroutines.test.runTest {
+            val s1 = client.resolveSizeBytes(
+                id = "esbenp.prettier-vscode",
+                version = "12.4.0",
+                downloadUrl = first.downloadUrl
+            )
+            val s2 = client.resolveSizeBytes(
+                id = "esbenp.prettier-vscode",
+                version = "12.4.0",
+                downloadUrl = first.downloadUrl
+            )
+            val sDifferentVersion = client.resolveSizeBytes(
+                id = "esbenp.prettier-vscode",
+                version = "12.3.0",
+                downloadUrl = first.downloadUrl
+            )
+            assertEquals(2621440L, s1)
+            assertEquals(2621440L, s2)
+            assertEquals(2621440L, sDifferentVersion)
+            assertEquals("Same extension+version must hit cache", 2, headCalls)
+        }
+    }
+
+    @Test
+    fun testHubViewModelExtensionDebounceCancelOfflineFallbackAndSync() {
+        val searchQueries = mutableListOf<String>()
+        var failSearch = false
+        val fakeTransport = object : OpenVsxClient.HttpTransport {
+            override fun getText(url: String, timeoutMs: Int): String {
+                if (url.contains("/-/search")) {
+                    if (failSearch) throw java.io.IOException("offline")
+                    val q = url.substringAfter("query=").substringBefore("&")
+                    searchQueries.add(q)
+                    return """
+                        {
+                          "extensions": [
+                            {
+                              "displayName": "Prettier - Code formatter",
+                              "files": {
+                                "download": "https://open-vsx.org/api/esbenp/prettier-vscode/12.4.0/file/esbenp.prettier-vscode-12.4.0.vsix",
+                                "icon": "https://open-vsx.org/api/esbenp/prettier-vscode/12.4.0/file/icon.png"
+                              },
+                              "name": "prettier-vscode",
+                              "namespace": "esbenp",
+                              "version": "12.4.0"
+                            }
+                          ]
+                        }
+                    """.trimIndent()
+                }
+                if (failSearch) throw java.io.IOException("offline")
+                return """
+                    {
+                      "displayName": "Prettier - Code formatter",
+                      "downloadSizes": { "universal": 3643663 },
+                      "files": { "download": "https://open-vsx.org/api/esbenp/prettier-vscode/12.4.0/file/esbenp.prettier-vscode-12.4.0.vsix" },
+                      "name": "prettier-vscode",
+                      "namespace": "esbenp",
+                      "targetPlatform": "universal",
+                      "version": "12.4.0"
+                    }
+                """.trimIndent()
+            }
+
+            override fun headContentLength(url: String, timeoutMs: Int): Long? = 3643663L
+            override fun getBytes(url: String, timeoutMs: Int): ByteArray? = null
+        }
+
+        val rec = InstanceRecord(
+            id = UUID.randomUUID().toString(),
+            name = "ExtTest",
+            preinstalledExtensions = listOf("esbenp.prettier-vscode")
+        )
+        InstanceStore.saveInstance(context, rec)
+        val paths = InstanceStore.resolvePaths(context, rec)
+        paths.ipcDir.mkdirs()
+        // Pre-seed installed-extensions.json as emitted by vscodium-folder-tracker
+        File(paths.ipcDir, ExtensionSyncManager.INSTALLED_EXTENSIONS_FILE).writeText(
+            """{"updatedAt":1700000000,"extensions":[{"id":"esbenp.prettier-vscode","name":"Prettier - Code formatter","version":"12.4.0"},{"id":"dbaeumer.vscode-eslint","name":"ESLint","version":"3.0.10"}]}"""
+        )
+
+        try {
+            val client = OpenVsxClient(httpTransport = fakeTransport)
+            val vm = HubViewModel(openVsxClient = client, searchDebounceMs = 80L)
+            vm.openEditEditor(context, rec)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            // Initial sync merged installed-but-not-in-form item marked as installed
+            val synced = vm.editorState.value!!.selectedExtensions
+            assertEquals(2, synced.size)
+            assertTrue(synced[0].id == "esbenp.prettier-vscode" && synced[0].inDesiredSet && synced[0].isInstalled)
+            assertTrue(synced[1].id == "dbaeumer.vscode-eslint" && !synced[1].inDesiredSet && synced[1].isInstalled)
+            assertFalse(vm.editorState.value!!.hasUnsavedChanges())
+
+            // Debounce + stale request cancellation: rapid queries cancel earlier search
+            vm.onExtensionSearchQueryChanged("pr")
+            vm.onExtensionSearchQueryChanged("pre")
+            vm.onExtensionSearchQueryChanged("prettier")
+            Thread.sleep(180)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf("prettier"), searchQueries)
+            // Already-selected esbenp.prettier-vscode is excluded from visible/returned search results
+            assertTrue(vm.editorState.value!!.extensionSearchResults.none { it.id == "esbenp.prettier-vscode" })
+
+            // Offline fallback: bad manual ID shows inline error, valid manual ID adds, failed search never blocks Save
+            failSearch = true
+            vm.onExtensionSearchQueryChanged("bad_id")
+            Thread.sleep(150)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(vm.editorState.value!!.extensionSearchUnavailable)
+            assertFalse(vm.onAddManualExtension())
+            assertNotNull(vm.editorState.value!!.extensionManualError)
+
+            // Even with failed search / manual input error active, Save still succeeds cleanly
+            vm.onExtensionSearchQueryChanged("rust-lang.rust-analyzer")
+            assertTrue(vm.onAddManualExtension())
+            assertNull(vm.editorState.value!!.extensionManualError)
+
+            vm.onExtensionSearchQueryChanged("another_offline_query")
+            Thread.sleep(150)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(vm.editorState.value!!.extensionSearchUnavailable)
+            assertTrue("Failed search must never block saving", vm.saveEditor(context))
+
+            val saved = InstanceStore.findById(context, rec.id)!!
+            assertEquals(listOf("esbenp.prettier-vscode", "rust-lang.rust-analyzer"), saved.preinstalledExtensions)
+
+            // Verify built-in tracker extension uses atomic IPC write for installed-extensions.json
+            val trackerJs = context.assets.open("extensions/vscodium-folder-tracker/extension.js").bufferedReader().use { it.readText() }
+            assertTrue(trackerJs.contains("installed-extensions.json"))
+            assertTrue(trackerJs.contains("writeInstalledExtensionsReport"))
+            assertTrue(trackerJs.contains("vscode.extensions.onDidChange"))
+        } finally {
+            InstanceStore.deleteInstance(context, rec.id)
+        }
+    }
 }
+

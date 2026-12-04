@@ -15,7 +15,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -23,6 +25,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -37,12 +41,14 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -87,7 +93,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -95,6 +105,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -274,7 +285,11 @@ fun HubRootScreen(
             onSettingsJsonChanged = viewModel::onSettingsJsonChanged,
             onEnvVarsChanged = viewModel::onEnvVarsChanged,
             onNodeMemoryChanged = viewModel::onNodeMemoryChanged,
-            onExtensionsChanged = viewModel::onExtensionsChanged,
+            onExtensionSearchQueryChanged = viewModel::onExtensionSearchQueryChanged,
+            onAddSearchResult = viewModel::onAddSearchResult,
+            onAddManualExtension = { viewModel.onAddManualExtension() },
+            onRemoveExtension = viewModel::onRemoveExtension,
+            onLoadExtensionIcon = viewModel::loadExtensionIconBytes,
             onSave = onSaveEditor,
             rootWidthPx = rootWidthPx,
             rootHeightPx = rootHeightPx,
@@ -761,7 +776,7 @@ internal fun middleTruncatePath(raw: String, maxChars: Int = 52): String {
     return raw.take(headLen) + "\u2026" + raw.takeLast(tailLen)
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun InstanceEditorScreen(
     state: HubViewModel.EditorUiState,
@@ -772,7 +787,11 @@ internal fun InstanceEditorScreen(
     onSettingsJsonChanged: (String) -> Unit,
     onEnvVarsChanged: (String) -> Unit,
     onNodeMemoryChanged: (String) -> Unit,
-    onExtensionsChanged: (String) -> Unit,
+    onExtensionSearchQueryChanged: (String) -> Unit = {},
+    onAddSearchResult: (OpenVsxSearchResult) -> Unit = {},
+    onAddManualExtension: () -> Unit = {},
+    onRemoveExtension: (String) -> Unit = {},
+    onLoadExtensionIcon: (String?, (ByteArray?) -> Unit) -> Unit = { _, cb -> cb(null) },
     onSave: () -> Unit,
     rootWidthPx: Int = 0,
     rootHeightPx: Int = 0,
@@ -1143,28 +1162,138 @@ internal fun InstanceEditorScreen(
 
                 SectionHeader(stringResource(R.string.hub_editor_section_extensions))
 
-                TextField(
-                    value = state.extensionsText,
-                    onValueChange = onExtensionsChanged,
-                    label = { Text(stringResource(R.string.hub_editor_extensions_label)) },
-                    placeholder = {
-                        Text(
-                            text = stringResource(R.string.hub_editor_extensions_placeholder),
-                            fontFamily = FontFamily.Monospace
-                        )
-                    },
-                    textStyle = monospaceStyle,
-                    shape = fieldShape,
-                    colors = fieldColors,
-                    minLines = 2,
-                    maxLines = 6,
-                    isError = state.extensionsError != null,
-                    supportingText = {
-                        Text(state.extensionsError ?: stringResource(R.string.hub_editor_extensions_helper))
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("editor_extensions_input")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    TextField(
+                        value = state.extensionSearchQuery,
+                        onValueChange = onExtensionSearchQueryChanged,
+                        label = { Text(stringResource(R.string.hub_editor_extensions_search_label)) },
+                        singleLine = true,
+                        shape = fieldShape,
+                        colors = fieldColors,
+                        trailingIcon = if (state.extensionSearchQuery.isNotEmpty()) {
+                            {
+                                IconButton(
+                                    onClick = { onExtensionSearchQueryChanged("") },
+                                    modifier = Modifier
+                                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("editor_extensions_search_clear")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Close,
+                                        contentDescription = stringResource(R.string.hub_editor_extensions_search_clear_cd),
+                                        tint = colors.secondaryText
+                                    )
+                                }
+                            }
+                        } else null,
+                        keyboardOptions = KeyboardOptions(
+                            imeAction = if (state.extensionSearchUnavailable) ImeAction.Done else ImeAction.Search
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                if (state.extensionSearchUnavailable) {
+                                    onAddManualExtension()
+                                }
+                            }
+                        ),
+                        isError = state.extensionManualError != null,
+                        supportingText = if (state.extensionManualError != null || state.extensionSearchUnavailable) {
+                            {
+                                Text(
+                                    text = state.extensionManualError
+                                        ?: stringResource(R.string.hub_editor_extensions_search_unavailable)
+                                )
+                            }
+                        } else null,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("editor_extensions_search_input")
+                    )
+
+                    if (state.extensionSearchUnavailable) {
+                        FilledTonalButton(
+                            onClick = onAddManualExtension,
+                            shape = RoundedCornerShape(20.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = colors.tonalContainer,
+                                contentColor = colors.text
+                            ),
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("editor_extensions_manual_add_button")
+                        ) {
+                            Text(stringResource(R.string.hub_editor_extensions_manual_add))
+                        }
+                    }
+                }
+
+                val selectedLowerKeys = state.selectedExtensions
+                    .map { ExtensionSyncManager.baseIdLower(it.id) }
+                    .toSet()
+                val visibleResults = state.extensionSearchResults
+                    .filterNot { ExtensionSyncManager.baseIdLower(it.id) in selectedLowerKeys }
+                    .take(OpenVsxClient.DEFAULT_SEARCH_LIMIT)
+
+                if (visibleResults.isNotEmpty()) {
+                    Surface(
+                        shape = fieldShape,
+                        color = colors.field,
+                        border = BorderStroke(1.dp, colors.outline),
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("editor_extensions_results_list")
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            visibleResults.forEachIndexed { idx, result ->
+                                if (idx > 0) {
+                                    HorizontalDivider(thickness = 1.dp, color = colors.outline)
+                                }
+                                ExtensionSearchResultRow(
+                                    result = result,
+                                    onLoadIcon = onLoadExtensionIcon,
+                                    onClick = { onAddSearchResult(result) }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (state.selectedExtensions.isNotEmpty()) {
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("editor_extensions_selected_list"),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (ext in state.selectedExtensions) {
+                            SelectedExtensionChip(
+                                extension = ext,
+                                onRemove = { onRemoveExtension(ext.id) }
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = OpenVsxClient.formatTotalSize(state.selectedExtensions),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.secondaryText,
+                    modifier = Modifier.testTag("editor_extensions_total")
+                )
+
+                Text(
+                    text = stringResource(R.string.hub_editor_extensions_applies_next_start),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.secondaryText,
+                    modifier = Modifier.testTag("editor_extensions_applies_helper")
                 )
 
                 if (!pinBottomActions) {
@@ -1178,6 +1307,148 @@ internal fun InstanceEditorScreen(
             }
         }
     }
+    }
+}
+
+@Composable
+private fun ExtensionSearchResultRow(
+    result: OpenVsxSearchResult,
+    onLoadIcon: (String?, (ByteArray?) -> Unit) -> Unit,
+    onClick: () -> Unit
+) {
+    val colors = HubTokens.colors
+    var iconBitmap by remember(result.iconUrl) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(result.iconUrl) {
+        iconBitmap = null
+        val url = result.iconUrl
+        if (!url.isNullOrBlank()) {
+            onLoadIcon(url) { bytes ->
+                if (bytes != null) {
+                    val decoded = try {
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    iconBitmap = decoded
+                }
+            }
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .testTag("editor_ext_result_${result.id}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        val loaded = iconBitmap
+        if (loaded != null) {
+            Image(
+                bitmap = loaded,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(6.dp))
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(colors.tonalContainer)
+            )
+        }
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = result.displayName,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = result.namespace,
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.secondaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun SelectedExtensionChip(
+    extension: SelectedExtension,
+    onRemove: () -> Unit
+) {
+    val colors = HubTokens.colors
+    val sizeLabel = OpenVsxClient.formatSize(extension.sizeBytes)
+    val installedText = stringResource(R.string.hub_editor_extensions_installed)
+    val detailsLine = buildString {
+        if (extension.name != extension.id) {
+            append(extension.id)
+            append(" \u00B7 ")
+        }
+        append(sizeLabel)
+        if (extension.isInstalled) {
+            append(" \u00B7 ")
+            append(installedText)
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = colors.tonalContainer,
+        border = BorderStroke(1.dp, colors.outline),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = Modifier.testTag("editor_ext_selected_${extension.id}")
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .padding(vertical = 4.dp)
+            ) {
+                Text(
+                    text = extension.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.text,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = detailsLine,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.secondaryText,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onRemove,
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("editor_ext_remove_${extension.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = stringResource(R.string.hub_editor_extensions_remove_cd, extension.name),
+                    tint = colors.secondaryText
+                )
+            }
+        }
     }
 }
 

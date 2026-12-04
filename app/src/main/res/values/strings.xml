@@ -59,9 +59,13 @@
     <string name="hub_editor_memory_placeholder">512</string>
     <string name="hub_editor_memory_suffix">MB</string>
     <string name="hub_editor_memory_helper">Default %1$d MB, device max %2$d MB</string>
-    <string name="hub_editor_extensions_label">Pre-installed extensions</string>
-    <string name="hub_editor_extensions_placeholder">esbenp.prettier-vscode\nrust-lang.rust-analyzer</string>
-    <string name="hub_editor_extensions_helper">publisher.extension, one per line</string>
+    <string name="hub_editor_extensions_search_label">Search Open VSX</string>
+    <string name="hub_editor_extensions_search_clear_cd">Clear extension search</string>
+    <string name="hub_editor_extensions_search_unavailable">Search unavailable. Enter an ID manually.</string>
+    <string name="hub_editor_extensions_manual_add">Add</string>
+    <string name="hub_editor_extensions_remove_cd">Remove %1$s</string>
+    <string name="hub_editor_extensions_installed">Installed</string>
+    <string name="hub_editor_extensions_applies_next_start">Applies on next start.</string>
     <string name="hub_editor_save">Save</string>
     <string name="hub_editor_back_cd">Back to instances</string>
 
