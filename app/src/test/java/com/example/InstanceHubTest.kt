@@ -1488,12 +1488,20 @@ class InstanceHubTest {
             assertTrue(synced[1].id == "dbaeumer.vscode-eslint" && !synced[1].inDesiredSet && synced[1].isInstalled)
             assertFalse(vm.editorState.value!!.hasUnsavedChanges())
 
+            fun awaitSearchSettled() {
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(150, java.util.concurrent.TimeUnit.MILLISECONDS)
+                val deadline = System.currentTimeMillis() + 1000L
+                while (vm.editorState.value?.isSearchingExtensions == true && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(10)
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+                }
+            }
+
             // Debounce + stale request cancellation: rapid queries cancel earlier search
             vm.onExtensionSearchQueryChanged("pr")
             vm.onExtensionSearchQueryChanged("pre")
             vm.onExtensionSearchQueryChanged("prettier")
-            Thread.sleep(180)
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            awaitSearchSettled()
             assertEquals(listOf("prettier"), searchQueries)
             // Already-selected esbenp.prettier-vscode is excluded from visible/returned search results
             assertTrue(vm.editorState.value!!.extensionSearchResults.none { it.id == "esbenp.prettier-vscode" })
@@ -1501,8 +1509,7 @@ class InstanceHubTest {
             // Offline fallback: bad manual ID shows inline error, valid manual ID adds, failed search never blocks Save
             failSearch = true
             vm.onExtensionSearchQueryChanged("bad_id")
-            Thread.sleep(150)
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            awaitSearchSettled()
             assertTrue(vm.editorState.value!!.extensionSearchUnavailable)
             assertFalse(vm.onAddManualExtension())
             assertNotNull(vm.editorState.value!!.extensionManualError)
@@ -1513,8 +1520,7 @@ class InstanceHubTest {
             assertNull(vm.editorState.value!!.extensionManualError)
 
             vm.onExtensionSearchQueryChanged("another_offline_query")
-            Thread.sleep(150)
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            awaitSearchSettled()
             assertTrue(vm.editorState.value!!.extensionSearchUnavailable)
             assertTrue("Failed search must never block saving", vm.saveEditor(context))
 
