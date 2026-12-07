@@ -7,6 +7,9 @@ import android.content.ServiceConnection
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.os.IBinder
+import android.os.SystemClock
+import android.os.Trace
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -46,7 +49,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -105,6 +107,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -113,9 +116,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /**
@@ -124,10 +130,15 @@ import kotlin.math.roundToInt
  */
 class HubActivity : ComponentActivity() {
 
+    companion object {
+        private const val TAG = "HubActivity"
+    }
+
     private val viewModel: HubViewModel by viewModels()
     private var serverService: ServerService? = null
     private var isBound: Boolean = false
     private var serviceStateJob: Job? = null
+    private var skipNextOnResumeReload: Boolean = false
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -154,51 +165,79 @@ class HubActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        val createStartMs = SystemClock.elapsedRealtime()
+        Trace.beginSection("HubActivity.onCreate")
+        try {
+            super.onCreate(savedInstanceState)
+            enableEdgeToEdge()
 
-        AllFilesAccessHelper.requestOnColdStartIfNeeded(this)
-        viewModel.reloadInstances(this)
-        bindServerService()
-
-        setContent {
-            val darkTheme = isSystemInDarkTheme()
-            LaunchedEffect(darkTheme) {
-                enableEdgeToEdge(
-                    statusBarStyle = SystemBarStyle.auto(
-                        AndroidColor.TRANSPARENT,
-                        AndroidColor.TRANSPARENT
-                    ) { darkTheme },
-                    navigationBarStyle = SystemBarStyle.auto(
-                        AndroidColor.TRANSPARENT,
-                        AndroidColor.TRANSPARENT
-                    ) { darkTheme }
-                )
+            skipNextOnResumeReload = true
+            viewModel.reloadInstancesAsync(this) { loadMs ->
+                Log.d(TAG, "[StartupTiming] instances_loaded_async_ms=$loadMs")
             }
-            HubTheme(darkTheme = darkTheme) {
-                HubRootScreen(
-                    viewModel = viewModel,
-                    onOpenInstance = { record -> openInstance(record) },
-                    onStopInstance = { id -> serverService?.stopInstance(id) },
-                    onCreateInstance = { viewModel.openCreateEditor(this) },
-                    onConfigureInstance = { record -> viewModel.openEditEditor(this, record) },
-                    onSaveEditor = {
-                        val editId = viewModel.editorState.value?.editingId
-                        val isRunning = editId != null && viewModel.instanceStates.value[editId]?.isActive() == true
-                        viewModel.saveEditor(this, isTargetRunning = isRunning)
-                    },
-                    onConfirmDelete = {
-                        viewModel.confirmDelete(this) { id -> serverService?.stopInstanceAndAwait(id) }
+            bindServerService()
+
+            setContent {
+                val darkTheme = isSystemInDarkTheme()
+                LaunchedEffect(Unit) {
+                    Log.d(TAG, "[StartupTiming] first_compose_ms=${SystemClock.elapsedRealtime() - createStartMs}")
+                    val needsAllFilesPrompt = withContext(Dispatchers.IO) {
+                        !AllFilesAccessHelper.hasRequestedAllFilesAccessThisProcess &&
+                            !AllFilesAccessHelper.hasAllFilesAccess()
                     }
-                )
+                    if (needsAllFilesPrompt) {
+                        AllFilesAccessHelper.requestOnColdStartIfNeeded(this@HubActivity)
+                    }
+                }
+                LaunchedEffect(darkTheme) {
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.auto(
+                            AndroidColor.TRANSPARENT,
+                            AndroidColor.TRANSPARENT
+                        ) { darkTheme },
+                        navigationBarStyle = SystemBarStyle.auto(
+                            AndroidColor.TRANSPARENT,
+                            AndroidColor.TRANSPARENT
+                        ) { darkTheme }
+                    )
+                }
+                HubTheme(darkTheme = darkTheme) {
+                    HubRootScreen(
+                        viewModel = viewModel,
+                        onOpenInstance = { record -> openInstance(record) },
+                        onStopInstance = { id -> serverService?.stopInstance(id) },
+                        onCreateInstance = { viewModel.openCreateEditor(this) },
+                        onConfigureInstance = { record -> viewModel.openEditEditor(this, record) },
+                        onSaveEditor = {
+                            val editId = viewModel.editorState.value?.editingId
+                            val isRunning = editId != null && viewModel.instanceStates.value[editId]?.isActive() == true
+                            if (viewModel.saveEditor(this, isTargetRunning = isRunning) &&
+                                isRunning &&
+                                editId != null
+                            ) {
+                                serverService?.onInstanceConfigUpdated(editId)
+                            }
+                        },
+                        onConfirmDelete = {
+                            viewModel.confirmDelete(this) { id -> serverService?.stopInstanceAndAwait(id) }
+                        }
+                    )
+                }
             }
+        } finally {
+            Trace.endSection()
         }
+        Log.d(TAG, "[StartupTiming] onCreate_main_ms=${SystemClock.elapsedRealtime() - createStartMs}")
     }
 
     override fun onResume() {
         super.onResume()
-        viewModel.reloadInstances(this)
-        viewModel.refreshDiskExtensions(this)
+        if (skipNextOnResumeReload) {
+            skipNextOnResumeReload = false
+        } else {
+            viewModel.reloadInstancesAsync(this)
+            viewModel.refreshDiskExtensions(this)
+        }
         serverService?.let { bound ->
             viewModel.updateServiceStates(bound.instanceStates.value)
             lifecycleScope.launch {
@@ -961,13 +1000,7 @@ internal fun InstanceEditorScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.testTag("editor_unsaved_indicator")
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(colors.accent)
-                                            .testTag("editor_unsaved_dot")
-                                    )
+                                    TerminalUnsavedSpinner(color = colors.secondaryText)
                                     Text(
                                         text = stringResource(R.string.hub_editor_unsaved_label),
                                         style = MaterialTheme.typography.labelMedium,
@@ -1495,4 +1528,32 @@ internal fun computeAdjustedImeBottomPaddingPx(
         0
     }
     return (desiredBottomPx - alreadyShrunkPx).coerceAtLeast(0)
+}
+
+private val BRAILLE_SPINNER_FRAMES = listOf("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+@Composable
+private fun TerminalUnsavedSpinner(
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    var frameIndex by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(90L)
+            frameIndex = (frameIndex + 1) % BRAILLE_SPINNER_FRAMES.size
+        }
+    }
+    Text(
+        text = BRAILLE_SPINNER_FRAMES[frameIndex],
+        style = MaterialTheme.typography.labelMedium.copy(
+            fontFamily = FontFamily.Monospace
+        ),
+        color = color,
+        maxLines = 1,
+        softWrap = false,
+        modifier = modifier
+            .clearAndSetSemantics {}
+            .testTag("editor_unsaved_spinner")
+    )
 }

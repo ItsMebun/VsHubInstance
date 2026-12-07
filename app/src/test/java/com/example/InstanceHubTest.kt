@@ -343,7 +343,7 @@ class InstanceHubTest {
             composeRule.onNodeWithTag("editor_section_header_performance").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithTag("editor_section_header_extensions").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithTag("editor_running_helper").assertDoesNotExist()
-            composeRule.onNodeWithTag("editor_unsaved_dot").assertDoesNotExist()
+            composeRule.onNodeWithTag("editor_unsaved_spinner").assertDoesNotExist()
 
             // Browse still launches system OpenDocumentTree inside General
             composeRule.onNodeWithTag("editor_folder_input").performScrollTo().assertIsDisplayed()
@@ -386,7 +386,7 @@ class InstanceHubTest {
             composeRule.onNodeWithTag("editor_memory_input").performScrollTo().performTextReplacement("256abc")
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("editor_memory_input").assertTextContains("256")
-            composeRule.onNodeWithTag("editor_unsaved_dot").assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_unsaved_spinner").assertIsDisplayed()
 
             composeRule.onNodeWithTag("editor_cancel_button").performClick()
             composeRule.waitForIdle()
@@ -400,7 +400,7 @@ class InstanceHubTest {
             composeRule.onNodeWithText("Dev").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithText("FOO=bar").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithTag("editor_memory_input").performScrollTo().assertTextContains("256")
-            composeRule.onNodeWithTag("editor_unsaved_dot").assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_unsaved_spinner").assertIsDisplayed()
 
             // Save valid instance
             composeRule.onNodeWithTag("editor_save_button").performClick()
@@ -1495,6 +1495,11 @@ class InstanceHubTest {
             val client = OpenVsxClient(httpTransport = fakeTransport)
             val vm = HubViewModel(openVsxClient = client, searchDebounceMs = 80L)
             vm.openEditEditor(context, rec)
+            val syncDeadline = System.currentTimeMillis() + 1500L
+            while ((vm.editorState.value?.selectedExtensions?.size ?: 0) < 2 && System.currentTimeMillis() < syncDeadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(20, java.util.concurrent.TimeUnit.MILLISECONDS)
+                Thread.sleep(10)
+            }
             Shadows.shadowOf(Looper.getMainLooper()).idle()
 
             // Initial sync merged installed-but-not-in-form item marked as installed
@@ -1849,7 +1854,7 @@ class InstanceHubTest {
             composeRule.waitForIdle()
             val expectedHigh = vm.editorState.value!!.computeMemoryPresets().highMb.toString()
             composeRule.onNodeWithTag("editor_memory_input").performScrollTo().assertTextContains(expectedHigh)
-            composeRule.onNodeWithTag("editor_unsaved_dot").assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_unsaved_spinner").assertIsDisplayed()
 
             // Open full-screen Extensions Manager -> Browse -> Search -> Install -> Detail README -> Check update
             composeRule.onNodeWithTag("editor_section_header_extensions").performScrollTo().performClick()
@@ -1945,6 +1950,256 @@ class InstanceHubTest {
         assertTrue(errorHtml.contains("vscodium://reconcile_retry"))
         assertTrue(errorHtml.contains("vscodium://reconcile_skip"))
         assertTrue(errorHtml.contains("vscodium://reconcile_cancel"))
+    }
+
+    @Test
+    fun testTerminalUnsavedSpinnerFramesAndCleanHiddenState() {
+        val rec = InstanceRecord(id = UUID.randomUUID().toString(), name = "SpinnerProj")
+        InstanceStore.saveInstance(context, rec)
+        try {
+            val vm = HubViewModel()
+            vm.openEditEditor(context, rec)
+            ActivityScenario.launch(HubActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    activity.setContent {
+                        HubTheme(darkTheme = true) {
+                            HubRootScreen(
+                                viewModel = vm,
+                                onOpenInstance = {},
+                                onStopInstance = {},
+                                onCreateInstance = {},
+                                onConfigureInstance = {},
+                                onSaveEditor = {},
+                                onConfirmDelete = {}
+                            )
+                        }
+                    }
+                }
+                composeRule.waitForIdle()
+
+                // Clean state: spinner must NOT exist
+                composeRule.onNodeWithTag("editor_unsaved_spinner").assertDoesNotExist()
+                composeRule.onNodeWithTag("editor_unsaved_indicator").assertDoesNotExist()
+
+                // Dirty state: spinner appears with braille frame and advances
+                vm.onNameChanged("SpinnerProjEdited")
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("editor_unsaved_indicator").assertIsDisplayed()
+                val spinnerNode = composeRule.onNodeWithTag("editor_unsaved_spinner").assertIsDisplayed()
+                val textObj = spinnerNode.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Text]
+                    .joinToString("") { it.text }
+                val brailleFrames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+                assertTrue("Expected braille frame in spinner, got '$textObj'", textObj.length == 1 && textObj[0] in brailleFrames)
+
+                composeRule.mainClock.advanceTimeBy(180L)
+                composeRule.waitForIdle()
+                val nextText = composeRule.onNodeWithTag("editor_unsaved_spinner")
+                    .fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Text]
+                    .joinToString("") { it.text }
+                assertTrue("Expected spinner frame to advance", nextText.length == 1 && nextText[0] in brailleFrames && nextText != textObj)
+
+                // Revert back to initial name: spinner hides again
+                vm.onNameChanged("SpinnerProj")
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("editor_unsaved_spinner").assertDoesNotExist()
+            }
+        } finally {
+            InstanceStore.deleteInstance(context, rec.id)
+        }
+    }
+
+    @Test
+    fun testAsyncStartupReloadAndNonBlockingConfigureSync() {
+        val rec = InstanceRecord(id = UUID.randomUUID().toString(), name = "StartupAsync")
+        InstanceStore.saveInstance(context, rec)
+        val paths = InstanceStore.resolvePaths(context, rec)
+        val extDir = File(paths.extensionsDir, "demo.fast-1.0.0").apply { mkdirs() }
+        File(extDir, "package.json").writeText("""{"publisher":"demo","name":"fast","displayName":"Fast Ext","version":"1.0.0"}""")
+
+        try {
+            val vm = HubViewModel()
+            var loadedElapsed = -1L
+            vm.reloadInstancesAsync(context) { elapsed -> loadedElapsed = elapsed }
+            val reloadDeadline = System.currentTimeMillis() + 1500L
+            while (vm.instances.value.isEmpty() && System.currentTimeMillis() < reloadDeadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(20, java.util.concurrent.TimeUnit.MILLISECONDS)
+                Thread.sleep(10)
+            }
+            assertEquals(1, vm.instances.value.size)
+            assertEquals("StartupAsync", vm.instances.value.first().name)
+            assertTrue(loadedElapsed >= 0L)
+
+            // openEditEditor returns immediately and populates diskExtensions asynchronously
+            vm.openEditEditor(context, rec)
+            assertNotNull(vm.editorState.value)
+            val diskDeadline = System.currentTimeMillis() + 1500L
+            while (vm.editorState.value?.diskExtensions.orEmpty().isEmpty() && System.currentTimeMillis() < diskDeadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(20, java.util.concurrent.TimeUnit.MILLISECONDS)
+                Thread.sleep(10)
+            }
+            val editor = vm.editorState.value!!
+            assertTrue(editor.diskExtensions.any { it.id == "demo.fast" })
+            assertTrue(editor.selectedExtensions.any { it.id.startsWith("demo.fast") && it.isInstalled })
+            assertFalse(editor.hasUnsavedChanges())
+        } finally {
+            InstanceStore.deleteInstance(context, rec.id)
+        }
+    }
+
+    @Test
+    fun testAutoEnableOnInstallReconcileAndWorkspaceIndexedDbSyncScript() = kotlinx.coroutines.test.runTest {
+        val vm = HubViewModel()
+        vm.openCreateEditor(context)
+        vm.onNameChanged("AutoEnableProj")
+
+        // Adding via Browse or Manual sets enabled=true and pendingEnablementOverrides[id]=true
+        vm.onAddSearchResult(
+            OpenVsxSearchResult(
+                id = "esbenp.prettier-vscode",
+                displayName = "Prettier",
+                namespace = "esbenp",
+                name = "prettier-vscode",
+                version = "12.4.0",
+                description = "",
+                downloadCount = 100L,
+                averageRating = 4.5,
+                iconUrl = null,
+                downloadUrl = null,
+                sizeBytes = 1024L
+            )
+        )
+        vm.onExtensionSearchQueryChanged("dbaeumer.vscode-eslint")
+        assertTrue(vm.onAddManualExtension())
+
+        val stAfterAdd = vm.editorState.value!!
+        assertEquals(true, stAfterAdd.pendingEnablementOverrides["esbenp.prettier-vscode"])
+        assertEquals(true, stAfterAdd.pendingEnablementOverrides["dbaeumer.vscode-eslint"])
+        assertTrue(stAfterAdd.selectedExtensions.all { it.enabled })
+
+        // User-disabled stays disabled and persists across save
+        vm.onToggleExtensionEnabled("dbaeumer.vscode-eslint", false)
+        assertTrue(vm.saveEditor(context))
+        val saved = InstanceStore.loadAll(context).first { it.name == "AutoEnableProj" }
+        try {
+            assertEquals(true, saved.pendingEnablementOverrides["esbenp.prettier-vscode"])
+            assertEquals(false, saved.pendingEnablementOverrides["dbaeumer.vscode-eslint"])
+            assertTrue(saved.extensionsManifest.first { it.id == "esbenp.prettier-vscode" }.enabled)
+            assertFalse(saved.extensionsManifest.first { it.id == "dbaeumer.vscode-eslint" }.enabled)
+
+            // Reconcile installing a fresh VSIX sets pendingEnablementOverrides[id]=true automatically
+            val root = File(context.cacheDir, "auto-enable-reconcile-${System.nanoTime()}").apply { mkdirs() }
+            try {
+                val extDir = File(root, "extensions").apply { mkdirs() }
+                val tmpDir = File(root, "tmp").apply { mkdirs() }
+                val vsixFile = File(tmpDir, "fresh.vsix")
+                java.util.zip.ZipOutputStream(vsixFile.outputStream()).use { zos ->
+                    zos.putNextEntry(java.util.zip.ZipEntry("extension/package.json"))
+                    zos.write("""{"publisher":"fresh","name":"ext","displayName":"Fresh","version":"2.0.0"}""".toByteArray())
+                    zos.closeEntry()
+                }
+                val vsixBytes = vsixFile.readBytes()
+                val transport = object : OpenVsxClient.HttpTransport {
+                    override fun getText(url: String, timeoutMs: Int): String = """
+                        {
+                          "namespace":"fresh","name":"ext","displayName":"Fresh","version":"2.0.0",
+                          "files":{"download":"https://open-vsx.org/api/fresh/ext/2.0.0/file/fresh.ext-2.0.0.vsix"}
+                        }
+                    """.trimIndent()
+                    override fun headContentLength(url: String, timeoutMs: Int): Long = vsixBytes.size.toLong()
+                    override fun getBytes(url: String, timeoutMs: Int): ByteArray = vsixBytes
+                    override fun downloadFile(url: String, destFile: File, timeoutMs: Int, onProgress: ((Long, Long) -> Unit)?) {
+                        destFile.parentFile?.mkdirs()
+                        destFile.writeBytes(vsixBytes)
+                    }
+                }
+                val rec2 = InstanceRecord(
+                    id = UUID.randomUUID().toString(),
+                    name = "FreshInstall",
+                    extensionsManifest = listOf(ManagedExtension(id = "fresh.ext", version = "2.0.0", enabled = true))
+                )
+                InstanceStore.saveInstance(context, rec2)
+                try {
+                    val res = ExtensionInstaller.reconcile(
+                        context = context,
+                        instance = rec2,
+                        extensionsDir = extDir,
+                        tmpDir = tmpDir,
+                        openVsxClient = OpenVsxClient(transport),
+                        persistToStore = true
+                    )
+                    assertTrue(res is ExtensionInstaller.ReconcileResult.Success)
+                    val updated2 = InstanceStore.findById(context, rec2.id)!!
+                    assertEquals(true, updated2.pendingEnablementOverrides["fresh.ext"])
+                } finally {
+                    InstanceStore.deleteInstance(context, rec2.id)
+                }
+            } finally {
+                root.deleteRecursively()
+            }
+
+            // Generated IndexedDB script syncs both global DB and workspace DB keys via dynamic bridge
+            var injectedJs = ""
+            val fakeWebView = object : android.webkit.WebView(context) {
+                override fun evaluateJavascript(script: String, resultCallback: android.webkit.ValueCallback<String>?) {
+                    injectedJs = script
+                }
+            }
+            WebViewConfigurator.installExtensionEnablementSyncScript(
+                webView = fakeWebView,
+                bridgeToken = "tok123",
+                pendingOverridesJson = "{}"
+            )
+            assertTrue(injectedJs.contains("getPendingOverridesJson"))
+            assertTrue(injectedJs.contains("extensionsIdentifiers/enabled"))
+            assertTrue(injectedJs.contains("extensionsIdentifiers/disabled"))
+            assertTrue(injectedJs.contains("vscode-web-state-db-global"))
+        } finally {
+            InstanceStore.deleteInstance(context, saved.id)
+        }
+    }
+
+    @Test
+    fun testStopInstanceTransitionsImmediatelyAndPersistsAsyncSafely() = runBlocking {
+        val wsDir = File(context.cacheDir, "stop-async-ws-${System.nanoTime()}").apply { mkdirs() }
+        val rec = InstanceRecord(id = UUID.randomUUID().toString(), name = "StopAsyncTest")
+        InstanceStore.saveInstance(context, rec)
+        val ipcDir = InstanceStore.resolvePaths(context, rec).ipcDir.apply { mkdirs() }
+        File(ipcDir, FolderPickerIpc.ACTIVE_FOLDER_FILE).writeText(
+            """{"path":"${wsDir.canonicalPath}","kind":"folder","epoch":0,"updatedAt":1234}"""
+        )
+
+        val controller = Robolectric.buildService(ServerService::class.java).create()
+        val service = controller.get()
+        try {
+            service.startInstance(rec.id, recordOverride = rec) { h, _ -> h.markReady(44111, "t") }
+            assertEquals(1, service.activeInstanceCount())
+
+            // stopInstance returns immediately with Stopped state while persisting activeFolder + lastActiveAt asynchronously on IO
+            service.stopInstance(rec.id)
+            assertEquals(ServerService.ServerState.Stopped, service.getState(rec.id))
+            assertEquals(0, service.activeInstanceCount())
+
+            service.stopInstanceAndAwait(rec.id)
+            val updated = InstanceStore.findById(context, rec.id)!!
+            assertEquals(wsDir.canonicalPath, updated.activeFolder?.path)
+            assertTrue("lastActiveAt should be updated after async stop completes", updated.lastActiveAt > 0L)
+
+            // watchDirectories stop() is idempotent and ExtensionSyncManager supports preScannedDisk
+            val extRoot = File(context.cacheDir, "watch-stop-${System.nanoTime()}").apply { mkdirs() }
+            try {
+                val disk = ExtensionSyncManager.scanExtensionsFolder(extRoot)
+                assertTrue(ExtensionSyncManager.readInstalledExtensions(ipcDir, extRoot, preScannedDisk = disk).isEmpty())
+                val handle = ExtensionSyncManager.watchDirectories(ipcDir, extRoot) {}
+                handle.stop()
+                handle.stop()
+            } finally {
+                extRoot.deleteRecursively()
+            }
+        } finally {
+            controller.destroy()
+            InstanceStore.deleteInstance(context, rec.id)
+            wsDir.deleteRecursively()
+        }
     }
 }
 

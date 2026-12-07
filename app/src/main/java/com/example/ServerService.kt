@@ -105,6 +105,7 @@ class ServerService : Service() {
         var process: ServerProcess? = null,
         var launchJob: Job? = null,
         var stopJob: Job? = null,
+        var reconcileJob: Job? = null,
         var pendingReconcilePrompt: CompletableDeferred<ExtensionInstaller.ReconcileDecision>? = null
     )
 
@@ -125,12 +126,21 @@ class ServerService : Service() {
 
     internal var openVsxClient: OpenVsxClient = OpenVsxClient()
 
+    @Volatile
+    private var isServiceDestroyed: Boolean = false
+
+    @Volatile
     private var dnsNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onCreate() {
         super.onCreate()
+        isServiceDestroyed = false
         createNotificationChannel()
-        registerDnsNetworkCallback()
+        serviceScope.launch(Dispatchers.IO) {
+            if (!isServiceDestroyed) {
+                registerDnsNetworkCallback()
+            }
+        }
     }
 
     private fun refreshDnsAsync() {
@@ -259,6 +269,8 @@ class ServerService : Service() {
             gen = managed.generation.incrementAndGet()
             staleLaunchJob = managed.launchJob
             managed.launchJob = null
+            managed.reconcileJob?.cancel()
+            managed.reconcileJob = null
             managed.pendingReconcilePrompt?.cancel()
             managed.pendingReconcilePrompt = null
             staleProcessToStop = managed.process
@@ -268,7 +280,9 @@ class ServerService : Service() {
         }
         staleLaunchJob?.cancel()
         if (staleProcessToStop != null) {
+            val prevStop = synchronized(stateLock) { managed.stopJob }
             val stopPending = CoroutineScope(Dispatchers.IO).launch {
+                prevStop?.join()
                 staleProcessToStop.stop()
             }
             synchronized(stateLock) {
@@ -465,6 +479,8 @@ class ServerService : Service() {
     fun stopInstance(instanceId: String) {
         val processToStop: ServerProcess?
         val jobToCancel: Job?
+        val reconcileToCancel: Job?
+        val prevStopJob: Job?
         val promptToCancel: CompletableDeferred<ExtensionInstaller.ReconcileDecision>?
         val remainingActive: Int
         synchronized(stateLock) {
@@ -472,6 +488,9 @@ class ServerService : Service() {
             m.generation.incrementAndGet()
             jobToCancel = m.launchJob
             m.launchJob = null
+            reconcileToCancel = m.reconcileJob
+            m.reconcileJob = null
+            prevStopJob = m.stopJob
             promptToCancel = m.pendingReconcilePrompt
             m.pendingReconcilePrompt = null
             processToStop = m.process
@@ -482,31 +501,43 @@ class ServerService : Service() {
         }
         promptToCancel?.cancel()
         jobToCancel?.cancel()
-        if (processToStop != null) {
-            val pending = CoroutineScope(Dispatchers.IO).launch {
-                processToStop.stop()
-            }
-            synchronized(stateLock) {
-                managedInstances[instanceId]?.stopJob = pending
-            }
-        }
-        InstanceStore.findById(applicationContext, instanceId)?.let { rec ->
-            val ipcDir = InstanceStore.resolvePaths(applicationContext, rec).ipcDir
-            FolderPickerIpc.readActiveFolderReport(ipcDir)?.let { report ->
-                InstanceStore.updateActiveFolder(
-                    applicationContext,
-                    instanceId,
-                    report.folder,
-                    report.epoch
-                )
-            }
-        }
-        InstanceStore.touchLastActive(applicationContext, instanceId)
+        reconcileToCancel?.cancel()
 
         if (remainingActive == 0) {
-            stopForegroundAndSelf()
+            detachForegroundNotification()
         } else {
             startForegroundServiceMinimal()
+        }
+
+        val appCtx = applicationContext
+        val pending = CoroutineScope(Dispatchers.IO).launch {
+            try {
+                prevStopJob?.join()
+                processToStop?.stop()
+                InstanceStore.findById(appCtx, instanceId)?.let { rec ->
+                    val ipcDir = InstanceStore.resolvePaths(appCtx, rec).ipcDir
+                    FolderPickerIpc.readActiveFolderReport(ipcDir)?.let { report ->
+                        InstanceStore.updateActiveFolder(
+                            appCtx,
+                            instanceId,
+                            report.folder,
+                            report.epoch
+                        )
+                    }
+                }
+                InstanceStore.touchLastActive(appCtx, instanceId)
+            } finally {
+                if (activeInstanceCount() == 0 && !isServiceDestroyed) {
+                    serviceScope.launch {
+                        if (activeInstanceCount() == 0 && !isServiceDestroyed) {
+                            stopForegroundAndSelf()
+                        }
+                    }
+                }
+            }
+        }
+        synchronized(stateLock) {
+            managedInstances[instanceId]?.stopJob = pending
         }
     }
 
@@ -516,26 +547,85 @@ class ServerService : Service() {
         pendingStop?.join()
     }
 
+    fun onInstanceConfigUpdated(instanceId: String) {
+        val gen: Int
+        val isActiveNow: Boolean
+        val prevReconcile: Job?
+        synchronized(stateLock) {
+            val m = managedInstances[instanceId] ?: return
+            isActiveNow = m.state.isActive()
+            if (!isActiveNow) return
+            gen = m.generation.get()
+            prevReconcile = m.reconcileJob
+        }
+        prevReconcile?.cancel()
+        val appCtx = applicationContext
+        val job = serviceScope.launch(Dispatchers.IO) {
+            val record = InstanceStore.findById(appCtx, instanceId) ?: return@launch
+            val dirs = when (val ensure = ServerInstaller.ensureInstalled(appCtx, record)) {
+                is ServerInstaller.InstallResult.Success -> ensure.dirs
+                is ServerInstaller.InstallResult.Error -> return@launch
+            }
+            val stillCurrent = synchronized(stateLock) {
+                managedInstances[instanceId]?.generation?.get() == gen
+            }
+            if (!stillCurrent) return@launch
+            ExtensionInstaller.reconcile(
+                context = appCtx,
+                instance = record,
+                extensionsDir = dirs.extensionsDir,
+                tmpDir = dirs.tmpDir,
+                openVsxClient = openVsxClient,
+                persistToStore = true
+            )
+        }
+        synchronized(stateLock) {
+            val m = managedInstances[instanceId]
+            if (m != null && m.generation.get() == gen) {
+                m.reconcileJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    suspend fun awaitPendingReconcile(instanceId: String) {
+        val job = synchronized(stateLock) { managedInstances[instanceId]?.reconcileJob }
+        job?.join()
+    }
+
     fun restartInstance(instanceId: String): StartResult {
         val processToStop: ServerProcess?
         val jobToCancel: Job?
+        val reconcileToCancel: Job?
         synchronized(stateLock) {
             val m = managedInstances[instanceId]
             if (m != null) {
                 m.generation.incrementAndGet()
                 jobToCancel = m.launchJob
                 m.launchJob = null
+                reconcileToCancel = m.reconcileJob
+                m.reconcileJob = null
                 processToStop = m.process
                 m.process = null
                 m.state = ServerState.Idle
                 publishStatesLocked()
             } else {
                 jobToCancel = null
+                reconcileToCancel = null
                 processToStop = null
             }
         }
         jobToCancel?.cancel()
-        processToStop?.stop()
+        reconcileToCancel?.cancel()
+        if (processToStop != null) {
+            val pending = CoroutineScope(Dispatchers.IO).launch {
+                processToStop.stop()
+            }
+            synchronized(stateLock) {
+                managedInstances[instanceId]?.stopJob = pending
+            }
+        }
         return startInstance(instanceId)
     }
 
@@ -547,6 +637,8 @@ class ServerService : Service() {
                 m.generation.incrementAndGet()
                 m.launchJob?.let { jobs.add(it) }
                 m.launchJob = null
+                m.reconcileJob?.let { jobs.add(it) }
+                m.reconcileJob = null
                 m.process?.let { processes.add(it) }
                 m.process = null
                 m.state = ServerState.Stopped
@@ -556,11 +648,23 @@ class ServerService : Service() {
         }
         jobs.forEach { it.cancel() }
         if (processes.isNotEmpty()) {
+            detachForegroundNotification()
             CoroutineScope(Dispatchers.IO).launch {
-                processes.forEach { it.stop() }
+                try {
+                    processes.forEach { it.stop() }
+                } finally {
+                    if (activeInstanceCount() == 0 && !isServiceDestroyed) {
+                        serviceScope.launch {
+                            if (activeInstanceCount() == 0 && !isServiceDestroyed) {
+                                stopForegroundAndSelf()
+                            }
+                        }
+                    }
+                }
             }
+        } else {
+            stopForegroundAndSelf()
         }
-        stopForegroundAndSelf()
     }
 
     suspend fun probeServerHealth(instanceId: String): Boolean = withContext(Dispatchers.IO) {
@@ -641,13 +745,17 @@ class ServerService : Service() {
         _serverState.value = firstActiveOrLatest
     }
 
-    private fun stopForegroundAndSelf() {
+    private fun detachForegroundNotification() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
             @Suppress("DEPRECATION")
             stopForeground(true)
         }
+    }
+
+    private fun stopForegroundAndSelf() {
+        detachForegroundNotification()
         stopSelf()
     }
 
@@ -706,6 +814,7 @@ class ServerService : Service() {
     }
 
     override fun onDestroy() {
+        isServiceDestroyed = true
         super.onDestroy()
         unregisterDnsNetworkCallback()
         val processes = mutableListOf<ServerProcess>()
@@ -714,6 +823,7 @@ class ServerService : Service() {
             for (m in managedInstances.values) {
                 m.generation.incrementAndGet()
                 m.launchJob?.let { jobs.add(it) }
+                m.reconcileJob?.let { jobs.add(it) }
                 m.process?.let { processes.add(it) }
                 m.state = ServerState.Stopped
             }
@@ -721,7 +831,11 @@ class ServerService : Service() {
             _instanceStates.value = emptyMap()
         }
         jobs.forEach { it.cancel() }
-        processes.forEach { it.stop() }
+        if (processes.isNotEmpty()) {
+            CoroutineScope(Dispatchers.IO).launch {
+                processes.forEach { it.stop() }
+            }
+        }
         serviceScope.cancel()
     }
 }

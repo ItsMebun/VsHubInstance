@@ -85,6 +85,7 @@ object WebViewConfigurator {
     interface ExtensionEnablementHandler {
         fun onIdeDisabledExtensionsChanged(disabledBaseIdsLower: Set<String>)
         fun onPendingEnablementSynced()
+        fun getPendingEnablementOverridesJson(): String = "{}"
     }
 
     interface ReconcileActionHandler {
@@ -173,6 +174,12 @@ object WebViewConfigurator {
         fun notifyPendingSynced(authToken: String?) {
             if (!isAuthorized(authToken)) return
             handler.onPendingEnablementSynced()
+        }
+
+        @JavascriptInterface
+        fun getPendingOverridesJson(authToken: String?): String {
+            if (!isAuthorized(authToken)) return "{}"
+            return handler.getPendingEnablementOverridesJson()
         }
 
         internal fun isAuthorized(authToken: String?): Boolean {
@@ -682,7 +689,8 @@ object WebViewConfigurator {
 
     /**
      * Installs a document-start IndexedDB bridge on the workbench origin that synchronizes
-     * VSCodium's `vscode-web-state-db-global` / `ItemTable["extensionsIdentifiers/disabled"]`
+     * VSCodium's `vscode-web-state-db-global*` and workspace `vscode-web-state-db-*`
+     * `ItemTable["extensionsIdentifiers/disabled"]` & `extensionsIdentifiers/enabled`
      * two-way with [InstanceRecord.extensionsManifest] and [InstanceRecord.pendingEnablementOverrides].
      */
     fun installExtensionEnablementSyncScript(
@@ -705,18 +713,52 @@ object WebViewConfigurator {
 
                 var bridgeToken = $quotedToken;
                 var KEY = 'extensionsIdentifiers/disabled';
-                var DB_NAME = 'vscode-web-state-db-global';
+                var ENABLED_KEY = 'extensionsIdentifiers/enabled';
+                var GLOBAL_DB = 'vscode-web-state-db-global';
+                var DB_PREFIX = 'vscode-web-state-db-';
                 var STORE = 'ItemTable';
-                var pendingOverrides = {};
-                try { pendingOverrides = JSON.parse($quotedPending || '{}') || {}; } catch (_) { pendingOverrides = {}; }
-                var hasPending = Object.keys(pendingOverrides).length > 0;
-                var pendingApplied = false;
+                var fallbackPendingJson = $quotedPending || '{}';
 
                 function getBridge() {
                     return window.$EXTENSION_JS_INTERFACE_NAME;
                 }
 
-                function parseDisabledArray(raw) {
+                function readLivePendingOverrides() {
+                    var raw = fallbackPendingJson;
+                    try {
+                        var b = getBridge();
+                        if (b && typeof b.getPendingOverridesJson === 'function') {
+                            var live = b.getPendingOverridesJson(bridgeToken);
+                            if (live && typeof live === 'string') {
+                                raw = live;
+                            }
+                        }
+                    } catch (_) {}
+                    try {
+                        var parsed = JSON.parse(raw || '{}');
+                        return (parsed && typeof parsed === 'object') ? parsed : {};
+                    } catch (_) {
+                        return {};
+                    }
+                }
+
+                var sessionPending = readLivePendingOverrides();
+                var appliedDbNames = Object.create(null);
+                var globalCommitNotified = false;
+                var suppressPutNotify = false;
+
+                function isGlobalDbName(name) {
+                    return typeof name === 'string' &&
+                        (name === GLOBAL_DB || name.indexOf(GLOBAL_DB + '-') === 0);
+                }
+
+                function isWorkspaceStateDbName(name) {
+                    return typeof name === 'string' &&
+                        name.indexOf(DB_PREFIX) === 0 &&
+                        !isGlobalDbName(name);
+                }
+
+                function parseIdArray(raw) {
                     if (!raw) return [];
                     try {
                         var arr = (typeof raw === 'string') ? JSON.parse(raw) : raw;
@@ -726,19 +768,23 @@ object WebViewConfigurator {
                     }
                 }
 
-                function applyPendingOverrides(currentArr) {
+                function extractBaseLower(item) {
+                    var rawId = (item && typeof item === 'object') ? item.id : (typeof item === 'string' ? item : '');
+                    return rawId ? String(rawId).split('@')[0].toLowerCase() : '';
+                }
+
+                function applyGlobalPendingOverrides(currentArr, overrides) {
                     var byLower = Object.create(null);
                     for (var i = 0; i < currentArr.length; i++) {
                         var item = currentArr[i];
-                        var rawId = (item && typeof item === 'object') ? item.id : (typeof item === 'string' ? item : '');
-                        if (!rawId) continue;
-                        var key = String(rawId).split('@')[0].toLowerCase();
-                        byLower[key] = (item && typeof item === 'object') ? item : { id: rawId };
+                        var key = extractBaseLower(item);
+                        if (!key) continue;
+                        byLower[key] = (item && typeof item === 'object') ? item : { id: String(item) };
                     }
-                    var overrideKeys = Object.keys(pendingOverrides);
+                    var overrideKeys = Object.keys(overrides);
                     for (var j = 0; j < overrideKeys.length; j++) {
                         var extKey = overrideKeys[j];
-                        var enabled = !!pendingOverrides[extKey];
+                        var enabled = !!overrides[extKey];
                         if (enabled) {
                             delete byLower[extKey];
                         } else if (!byLower[extKey]) {
@@ -753,6 +799,21 @@ object WebViewConfigurator {
                     return result;
                 }
 
+                function filterArrayRemovingKeys(currentArr, predicateFn) {
+                    var out = [];
+                    var changed = false;
+                    for (var i = 0; i < currentArr.length; i++) {
+                        var item = currentArr[i];
+                        var key = extractBaseLower(item);
+                        if (key && predicateFn(key)) {
+                            changed = true;
+                        } else {
+                            out.push(item);
+                        }
+                    }
+                    return { list: out, changed: changed };
+                }
+
                 function notifyDisabled(rawOrArray) {
                     var b = getBridge();
                     if (!b || typeof b.notifyDisabledExtensions !== 'function') return;
@@ -762,14 +823,103 @@ object WebViewConfigurator {
                     } catch (_) {}
                 }
 
+                function notifySynced() {
+                    if (globalCommitNotified) return;
+                    globalCommitNotified = true;
+                    var b = getBridge();
+                    if (!b || typeof b.notifyPendingSynced !== 'function') return;
+                    try {
+                        b.notifyPendingSynced(bridgeToken);
+                    } catch (_) {}
+                }
+
+                function syncGlobalDb(db, overrides) {
+                    var hasOverrides = Object.keys(overrides).length > 0;
+                    if (hasOverrides) {
+                        var tx = db.transaction(STORE, 'readwrite');
+                        var store = tx.objectStore(STORE);
+                        var getReq = store.get(KEY);
+                        var finalSerialized = '[]';
+                        getReq.onsuccess = function() {
+                            try {
+                                var merged = applyGlobalPendingOverrides(parseIdArray(getReq.result), overrides);
+                                finalSerialized = JSON.stringify(merged);
+                                suppressPutNotify = true;
+                                try {
+                                    store.put(finalSerialized, KEY);
+                                } finally {
+                                    suppressPutNotify = false;
+                                }
+                            } catch (_) {}
+                        };
+                        tx.oncomplete = function() {
+                            notifyDisabled(finalSerialized);
+                            notifySynced();
+                        };
+                    } else {
+                        var rtx = db.transaction(STORE, 'readonly');
+                        var rstore = rtx.objectStore(STORE);
+                        var rget = rstore.get(KEY);
+                        rget.onsuccess = function() {
+                            notifyDisabled(parseIdArray(rget.result));
+                        };
+                    }
+                }
+
+                function syncWorkspaceDb(db, overrides) {
+                    if (Object.keys(overrides).length === 0) return;
+                    var tx = db.transaction(STORE, 'readwrite');
+                    var store = tx.objectStore(STORE);
+                    var disReq = store.get(KEY);
+                    disReq.onsuccess = function() {
+                        try {
+                            var res = filterArrayRemovingKeys(parseIdArray(disReq.result), function(k) {
+                                return overrides[k] === true;
+                            });
+                            if (res.changed) {
+                                suppressPutNotify = true;
+                                try {
+                                    store.put(JSON.stringify(res.list), KEY);
+                                } finally {
+                                    suppressPutNotify = false;
+                                }
+                            }
+                        } catch (_) {}
+                    };
+                    var enReq = store.get(ENABLED_KEY);
+                    enReq.onsuccess = function() {
+                        try {
+                            var res = filterArrayRemovingKeys(parseIdArray(enReq.result), function(k) {
+                                return overrides[k] === false;
+                            });
+                            if (res.changed) {
+                                suppressPutNotify = true;
+                                try {
+                                    store.put(JSON.stringify(res.list), ENABLED_KEY);
+                                } finally {
+                                    suppressPutNotify = false;
+                                }
+                            }
+                        } catch (_) {}
+                    };
+                }
+
+                window.__vscodiumApplyPendingEnablement = function() {
+                    var fresh = readLivePendingOverrides();
+                    if (Object.keys(fresh).length === 0) return;
+                    sessionPending = fresh;
+                    appliedDbNames = Object.create(null);
+                    globalCommitNotified = false;
+                };
+
                 // Patch IDBObjectStore.prototype.put and .delete for live UI toggle writes
                 if (typeof IDBObjectStore !== 'undefined' && !IDBObjectStore.prototype.__vscExtPatched) {
                     IDBObjectStore.prototype.__vscExtPatched = true;
                     var origPut = IDBObjectStore.prototype.put;
                     IDBObjectStore.prototype.put = function(value, key) {
                         try {
-                            if (this && this.name === STORE && key === KEY &&
-                                this.transaction && this.transaction.db && this.transaction.db.name === DB_NAME) {
+                            if (!suppressPutNotify && this && this.name === STORE && key === KEY &&
+                                this.transaction && this.transaction.db && isGlobalDbName(this.transaction.db.name)) {
                                 notifyDisabled(value);
                             }
                         } catch (_) {}
@@ -778,8 +928,8 @@ object WebViewConfigurator {
                     var origDelete = IDBObjectStore.prototype.delete;
                     IDBObjectStore.prototype.delete = function(key) {
                         try {
-                            if (this && this.name === STORE && key === KEY &&
-                                this.transaction && this.transaction.db && this.transaction.db.name === DB_NAME) {
+                            if (!suppressPutNotify && this && this.name === STORE && key === KEY &&
+                                this.transaction && this.transaction.db && isGlobalDbName(this.transaction.db.name)) {
                                 notifyDisabled('[]');
                             }
                         } catch (_) {}
@@ -794,35 +944,28 @@ object WebViewConfigurator {
                     var origOpen = window.indexedDB.open.bind(window.indexedDB);
                     window.indexedDB.open = function(name, version) {
                         var req = (arguments.length > 1) ? origOpen(name, version) : origOpen(name);
-                        if (name === DB_NAME && req && typeof req.addEventListener === 'function') {
+                        if ((isGlobalDbName(name) || isWorkspaceStateDbName(name)) &&
+                            req && typeof req.addEventListener === 'function') {
                             req.addEventListener('success', function() {
                                 try {
                                     var db = req.result;
                                     if (!db || !db.objectStoreNames || !db.objectStoreNames.contains(STORE)) return;
-                                    if (hasPending && !pendingApplied) {
-                                        pendingApplied = true;
-                                        var tx = db.transaction(STORE, 'readwrite');
-                                        var store = tx.objectStore(STORE);
-                                        var getReq = store.get(KEY);
-                                        getReq.onsuccess = function() {
-                                            try {
-                                                var merged = applyPendingOverrides(parseDisabledArray(getReq.result));
-                                                var serialized = JSON.stringify(merged);
-                                                store.put(serialized, KEY);
-                                                notifyDisabled(serialized);
-                                                var b = getBridge();
-                                                if (b && typeof b.notifyPendingSynced === 'function') {
-                                                    b.notifyPendingSynced(bridgeToken);
-                                                }
-                                            } catch (_) {}
-                                        };
-                                    } else {
-                                        var rtx = db.transaction(STORE, 'readonly');
-                                        var rstore = rtx.objectStore(STORE);
-                                        var rget = rstore.get(KEY);
-                                        rget.onsuccess = function() {
-                                            notifyDisabled(parseDisabledArray(rget.result));
-                                        };
+                                    if (Object.keys(sessionPending).length === 0) {
+                                        var latest = readLivePendingOverrides();
+                                        if (Object.keys(latest).length > 0) {
+                                            sessionPending = latest;
+                                        }
+                                    }
+                                    if (isGlobalDbName(name)) {
+                                        if (!appliedDbNames[name]) {
+                                            appliedDbNames[name] = true;
+                                            syncGlobalDb(db, sessionPending);
+                                        }
+                                    } else if (isWorkspaceStateDbName(name)) {
+                                        if (!appliedDbNames[name]) {
+                                            appliedDbNames[name] = true;
+                                            syncWorkspaceDb(db, sessionPending);
+                                        }
                                     }
                                 } catch (_) {}
                             }, true);

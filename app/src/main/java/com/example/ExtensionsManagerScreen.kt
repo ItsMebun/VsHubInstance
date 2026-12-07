@@ -94,6 +94,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
@@ -1176,17 +1178,30 @@ private fun ExtensionIconBox(
     onLoadIcon: (String?, (ByteArray?) -> Unit) -> Unit
 ) {
     val colors = HubTokens.colors
+    val density = LocalDensity.current
+    val targetPx = with(density) { sizeDp.dp.roundToPx() }.coerceAtLeast(36).coerceAtMost(256)
     var iconBitmap by remember(localIconFile?.absolutePath, iconUrl) {
         mutableStateOf<ImageBitmap?>(null)
     }
 
-    LaunchedEffect(localIconFile?.absolutePath, iconUrl) {
+    var pendingRemoteBytes by remember(localIconFile?.absolutePath, iconUrl) {
+        mutableStateOf<ByteArray?>(null)
+    }
+
+    LaunchedEffect(localIconFile?.absolutePath, iconUrl, targetPx) {
         iconBitmap = null
-        if (localIconFile != null && localIconFile.exists()) {
-            val decoded = runCatching {
-                val bytes = localIconFile.readBytes()
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }.getOrNull()
+        pendingRemoteBytes = null
+        if (localIconFile != null) {
+            val decoded = withContext(Dispatchers.IO) {
+                if (!localIconFile.exists() || !localIconFile.isFile || localIconFile.length() > 2L * 1024L * 1024L) {
+                    null
+                } else {
+                    decodeSampledBitmapFromBytes(
+                        runCatching { localIconFile.readBytes() }.getOrNull(),
+                        targetPx
+                    )
+                }
+            }
             if (decoded != null) {
                 iconBitmap = decoded
                 return@LaunchedEffect
@@ -1194,13 +1209,20 @@ private fun ExtensionIconBox(
         }
         if (!iconUrl.isNullOrBlank()) {
             onLoadIcon(iconUrl) { bytes ->
-                if (bytes != null) {
-                    val decoded = runCatching {
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                    }.getOrNull()
-                    if (decoded != null) iconBitmap = decoded
+                if (bytes != null && bytes.size <= 2 * 1024 * 1024) {
+                    pendingRemoteBytes = bytes
                 }
             }
+        }
+    }
+
+    LaunchedEffect(pendingRemoteBytes, targetPx) {
+        val bytes = pendingRemoteBytes ?: return@LaunchedEffect
+        val decoded = withContext(Dispatchers.IO) {
+            decodeSampledBitmapFromBytes(bytes, targetPx)
+        }
+        if (decoded != null) {
+            iconBitmap = decoded
         }
     }
 
@@ -1230,4 +1252,21 @@ private fun ExtensionIconBox(
             )
         }
     }
+}
+
+private fun decodeSampledBitmapFromBytes(bytes: ByteArray?, targetSizePx: Int): ImageBitmap? {
+    if (bytes == null || bytes.isEmpty()) return null
+    return runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sampleSize = 1
+        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+        if (maxDim > targetSizePx) {
+            while ((maxDim / (sampleSize * 2)) >= targetSizePx) {
+                sampleSize *= 2
+            }
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+    }.getOrNull()
 }

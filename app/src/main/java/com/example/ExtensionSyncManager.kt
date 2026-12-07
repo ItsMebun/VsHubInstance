@@ -6,6 +6,7 @@ import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Coordinates file-based extension state sync between an isolated VSCodium instance and the Hub editor.
@@ -227,8 +228,13 @@ object ExtensionSyncManager {
         }
     }
 
-    fun readInstalledExtensions(ipcDir: File, extensionsDir: File): List<InstalledExtensionInfo> {
-        val fromDisk = scanExtensionsFolder(extensionsDir).map {
+    @JvmOverloads
+    fun readInstalledExtensions(
+        ipcDir: File,
+        extensionsDir: File,
+        preScannedDisk: List<DiskInstalledExtension>? = null
+    ): List<InstalledExtensionInfo> {
+        val fromDisk = (preScannedDisk ?: scanExtensionsFolder(extensionsDir)).map {
             InstalledExtensionInfo(id = it.id, name = it.displayName, version = it.version)
         }
         val ipcList = readInstalledFromIpcFile(File(ipcDir, INSTALLED_EXTENSIONS_FILE)).orEmpty()
@@ -400,17 +406,18 @@ object ExtensionSyncManager {
             try { extensionsDir.mkdirs() } catch (_: Exception) {}
         }
 
+        val stopped = AtomicBoolean(false)
         val ipcMask = FileObserver.CREATE or FileObserver.MOVED_TO or FileObserver.CLOSE_WRITE
         val extMask = FileObserver.CREATE or FileObserver.DELETE or
             FileObserver.MOVED_TO or FileObserver.MOVED_FROM or FileObserver.CLOSE_WRITE
 
         val ipcObserver = createObserver(ipcDir, ipcMask) { path ->
-            if (path == null || path == INSTALLED_EXTENSIONS_FILE) {
+            if (!stopped.get() && (path == null || path == INSTALLED_EXTENSIONS_FILE)) {
                 onChanged()
             }
         }
         val extObserver = createObserver(extensionsDir, extMask) { path ->
-            if (path == null || !path.startsWith(".") || path == VSCODE_OBSOLETE_FILE) {
+            if (!stopped.get() && (path == null || !path.startsWith(".") || path == VSCODE_OBSOLETE_FILE)) {
                 onChanged()
             }
         }
@@ -427,8 +434,10 @@ object ExtensionSyncManager {
         }
 
         return SyncHandle {
-            try { ipcObserver.stopWatching() } catch (_: Exception) {}
-            try { extObserver.stopWatching() } catch (_: Exception) {}
+            if (stopped.compareAndSet(false, true)) {
+                try { ipcObserver.stopWatching() } catch (_: Exception) {}
+                try { extObserver.stopWatching() } catch (_: Exception) {}
+            }
         }
     }
 

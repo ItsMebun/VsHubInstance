@@ -117,6 +117,11 @@ object ExtensionInstaller {
         }
 
         // Step 4: Determine missing or version-mismatched extensions to install
+        val workingPending = instance.pendingEnablementOverrides
+            .mapKeys { it.key.trim().substringBefore('@').lowercase() }
+            .filterKeys { it.isNotEmpty() }
+            .toMutableMap()
+
         val toInstallIndices = workingManifest.indices.filter { idx ->
             val item = workingManifest[idx]
             val key = item.baseIdLower()
@@ -201,6 +206,10 @@ object ExtensionInstaller {
                             downloadUrl = meta.downloadUrl,
                             iconUrl = meta.iconUrl ?: ext.iconUrl
                         )
+                        val installedKey = ExtensionSyncManager.baseIdLower(installed.id)
+                        if (installedKey.isNotEmpty() && !workingPending.containsKey(installedKey)) {
+                            workingPending[installedKey] = ext.enabled
+                        }
                         doneOrSkipped = true
                     } finally {
                         if (vsixFile.exists()) vsixFile.delete()
@@ -249,15 +258,17 @@ object ExtensionInstaller {
                 id = instance.id,
                 manifest = finalManifest,
                 deletedExtensionIds = emptyList(),
-                pendingEnablementOverrides = instance.pendingEnablementOverrides
+                pendingEnablementOverrides = workingPending
             ) ?: instance.copy(
                 extensionsManifest = finalManifest,
-                deletedExtensionIds = emptyList()
+                deletedExtensionIds = emptyList(),
+                pendingEnablementOverrides = workingPending
             )
         } else {
             instance.copy(
                 extensionsManifest = finalManifest,
-                deletedExtensionIds = emptyList()
+                deletedExtensionIds = emptyList(),
+                pendingEnablementOverrides = workingPending
             )
         }
 

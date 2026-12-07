@@ -209,6 +209,9 @@ class InstanceActivity : ComponentActivity(),
     @Volatile
     private var isSidebarDrawerOpen: Boolean = false
     private var isShowingLoadingHtml: Boolean = false
+    @Volatile
+    private var cachedPendingOverridesJson: String = "{}"
+    private var lastAppliedExtensionsSignature: List<Triple<String, String, Boolean>> = emptyList()
 
     internal var showExitPrompt by mutableStateOf(false)
     internal var exitActionInFlight by mutableStateOf(false)
@@ -280,7 +283,7 @@ class InstanceActivity : ComponentActivity(),
             serverService = boundService
             isBound = true
 
-            when (boundService.startInstance(instanceRecord.id)) {
+            when (boundService.startInstance(instanceRecord.id, recordOverride = instanceRecord)) {
                 is ServerService.StartResult.LimitReached -> {
                     val builder = ThemeColorHelper.createHubAlertDialogBuilder(this@InstanceActivity)
                         .setTitle(R.string.hub_limit_title)
@@ -321,6 +324,10 @@ class InstanceActivity : ComponentActivity(),
             return
         }
         instanceRecord = loaded
+        cachedPendingOverridesJson = WebViewConfigurator.buildPendingOverridesJson(loaded.pendingEnablementOverrides)
+        lastAppliedExtensionsSignature = loaded.effectiveManifest().map {
+            Triple(ExtensionSyncManager.baseIdLower(it.id), it.version.trim(), it.enabled)
+        }
         showExitPrompt = savedInstanceState?.getBoolean(KEY_EXIT_PROMPT_VISIBLE, false) == true
 
         keyInjector = WebKeyInjector(
@@ -710,6 +717,33 @@ class InstanceActivity : ComponentActivity(),
         super.onResume()
         lifecycleScope.launch(Dispatchers.IO) {
             ServerProcess.refreshRuntimeDnsConfig(applicationContext)
+            if (::instanceRecord.isInitialized && activePort > 0 && currentLoadedUrl != null) {
+                serverService?.awaitPendingReconcile(instanceRecord.id)
+                val latest = InstanceStore.findById(applicationContext, instanceRecord.id)
+                if (latest != null) {
+                    instanceRecord = latest
+                    cachedPendingOverridesJson = WebViewConfigurator.buildPendingOverridesJson(
+                        latest.pendingEnablementOverrides
+                    )
+                    val latestSig = latest.effectiveManifest().map {
+                        Triple(ExtensionSyncManager.baseIdLower(it.id), it.version.trim(), it.enabled)
+                    }
+                    val needsWorkbenchRefresh = latest.pendingEnablementOverrides.isNotEmpty() ||
+                        latestSig != lastAppliedExtensionsSignature
+                    if (needsWorkbenchRefresh) {
+                        lastAppliedExtensionsSignature = latestSig
+                        withContext(Dispatchers.Main) {
+                            if (!isFinishing && !isDestroyed && webView != null) {
+                                webView?.evaluateJavascript(
+                                    "window.__vscodiumApplyPendingEnablement && window.__vscodiumApplyPendingEnablement();",
+                                    null
+                                )
+                                webView?.reload()
+                            }
+                        }
+                    }
+                }
+            }
         }
         val reqId = pendingFolderRequestId
         if (reqId != null && awaitingPermissionForFolderRequest) {
@@ -1046,14 +1080,23 @@ class InstanceActivity : ComponentActivity(),
         if (!::instanceRecord.isInitialized) return
         InstanceStore.applyIdeDisabledExtensions(this, instanceRecord.id, disabledBaseIdsLower)?.let { updated ->
             instanceRecord = updated
+            cachedPendingOverridesJson = WebViewConfigurator.buildPendingOverridesJson(updated.pendingEnablementOverrides)
+            lastAppliedExtensionsSignature = updated.effectiveManifest().map {
+                Triple(ExtensionSyncManager.baseIdLower(it.id), it.version.trim(), it.enabled)
+            }
         }
     }
 
     override fun onPendingEnablementSynced() {
         if (!::instanceRecord.isInitialized) return
         InstanceStore.markPendingEnablementSynced(this, instanceRecord.id)
-        InstanceStore.findById(this, instanceRecord.id)?.let { instanceRecord = it }
+        InstanceStore.findById(this, instanceRecord.id)?.let { updated ->
+            instanceRecord = updated
+            cachedPendingOverridesJson = WebViewConfigurator.buildPendingOverridesJson(updated.pendingEnablementOverrides)
+        }
     }
+
+    override fun getPendingEnablementOverridesJson(): String = cachedPendingOverridesJson
 
     override fun onWorkbenchPageFinished(url: String) {
         crashGuard.reset()
@@ -1089,7 +1132,13 @@ class InstanceActivity : ComponentActivity(),
                 activePort = state.port
                 activeToken = state.token
                 val latestRecord = InstanceStore.findById(this, instanceRecord.id)
-                    ?.also { instanceRecord = it }
+                    ?.also {
+                        instanceRecord = it
+                        cachedPendingOverridesJson = WebViewConfigurator.buildPendingOverridesJson(it.pendingEnablementOverrides)
+                        lastAppliedExtensionsSignature = it.effectiveManifest().map { ext ->
+                            Triple(ExtensionSyncManager.baseIdLower(ext.id), ext.version.trim(), ext.enabled)
+                        }
+                    }
                     ?: instanceRecord
                 val ipcDir = InstanceStore.resolvePaths(this, latestRecord).ipcDir
                 FolderPickerIpc.writeSessionEpoch(ipcDir, latestRecord.folderEpoch)

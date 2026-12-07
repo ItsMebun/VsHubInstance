@@ -162,6 +162,10 @@ class HubViewModel @JvmOverloads constructor(
     private val _showDiscardDialog = MutableStateFlow(false)
     val showDiscardDialog: StateFlow<Boolean> = _showDiscardDialog.asStateFlow()
 
+    private var reloadJob: Job? = null
+    private var syncScanJob: Job? = null
+    private var syncDebounceJob: Job? = null
+    private var syncGeneration: Long = 0L
     private var searchJob: Job? = null
     private var loadMoreJob: Job? = null
     private var detailJob: Job? = null
@@ -173,6 +177,19 @@ class HubViewModel @JvmOverloads constructor(
 
     fun reloadInstances(context: Context) {
         _instances.value = InstanceStore.loadAll(context)
+    }
+
+    fun reloadInstancesAsync(context: Context, onLoaded: ((Long) -> Unit)? = null) {
+        val appContext = context.applicationContext
+        val startMs = android.os.SystemClock.elapsedRealtime()
+        reloadJob?.cancel()
+        reloadJob = viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                InstanceStore.loadAll(appContext)
+            }
+            _instances.value = loaded
+            onLoaded?.invoke(android.os.SystemClock.elapsedRealtime() - startMs)
+        }
     }
 
     fun updateServiceStates(states: Map<String, ServerService.ServerState>) {
@@ -250,55 +267,89 @@ class HubViewModel @JvmOverloads constructor(
     fun refreshDiskExtensions(context: Context) {
         val current = _editorState.value ?: return
         val editId = current.editingId ?: return
-        val record = InstanceStore.findById(context, editId) ?: return
-        val paths = try {
-            InstanceStore.resolvePaths(context, record)
-        } catch (_: Exception) {
-            return
-        }
-        viewModelScope.launch {
-            val disk = withContext(Dispatchers.IO) {
-                ExtensionSyncManager.scanExtensionsFolder(paths.extensionsDir)
-            }
-            val ipcInstalled = withContext(Dispatchers.IO) {
-                ExtensionSyncManager.readInstalledExtensions(paths.ipcDir, paths.extensionsDir)
-            }
-            applyDiskAndIpcSnapshot(editId, disk, ipcInstalled)
+        val appContext = context.applicationContext
+        val gen = ++syncGeneration
+        syncScanJob?.cancel()
+        syncScanJob = viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val record = InstanceStore.findById(appContext, editId) ?: return@withContext null
+                val paths = try {
+                    InstanceStore.resolvePaths(appContext, record)
+                } catch (_: Exception) {
+                    return@withContext null
+                }
+                val disk = ExtensionSyncManager.scanExtensionsFolder(paths.extensionsDir)
+                val ipcInstalled = ExtensionSyncManager.readInstalledExtensions(
+                    ipcDir = paths.ipcDir,
+                    extensionsDir = paths.extensionsDir,
+                    preScannedDisk = disk
+                )
+                disk to ipcInstalled
+            } ?: return@launch
+            if (!isActive || gen != syncGeneration) return@launch
+            applyDiskAndIpcSnapshot(editId, result.first, result.second)
         }
     }
 
     /**
      * Real event-driven sync for existing instances using [ExtensionSyncManager.handleSync] +
-     * direct `--extensions-dir` folder scanning.
+     * direct `--extensions-dir` folder scanning, executed asynchronously off the main thread
+     * with debounced FileObserver callbacks so Configure opens without blocking the UI thread.
      */
     fun handleSync(context: Context, record: InstanceRecord) {
         syncHandle?.stop()
         syncHandle = null
-        val paths = try {
-            InstanceStore.resolvePaths(context, record)
-        } catch (_: Exception) {
-            return
-        }
+        syncDebounceJob?.cancel()
+        syncDebounceJob = null
+        syncScanJob?.cancel()
+        val appContext = context.applicationContext
         val targetEditingId = record.id
+        val gen = ++syncGeneration
 
-        // Immediate synchronous read so unit tests and UI state see initial snapshot right away
-        val initialDisk = ExtensionSyncManager.scanExtensionsFolder(paths.extensionsDir)
-        val initialInstalled = ExtensionSyncManager.readInstalledExtensions(paths.ipcDir, paths.extensionsDir)
-        applyDiskAndIpcSnapshot(targetEditingId, initialDisk, initialInstalled)
+        syncScanJob = viewModelScope.launch {
+            val initialSnapshot = withContext(Dispatchers.IO) {
+                val paths = try {
+                    InstanceStore.resolvePaths(appContext, record)
+                } catch (_: Exception) {
+                    return@withContext null
+                }
+                val disk = ExtensionSyncManager.scanExtensionsFolder(paths.extensionsDir)
+                val installed = ExtensionSyncManager.readInstalledExtensions(
+                    ipcDir = paths.ipcDir,
+                    extensionsDir = paths.extensionsDir,
+                    preScannedDisk = disk
+                )
+                val handle = ExtensionSyncManager.watchDirectories(
+                    ipcDir = paths.ipcDir,
+                    extensionsDir = paths.extensionsDir
+                ) {
+                    syncDebounceJob?.cancel()
+                    syncDebounceJob = viewModelScope.launch {
+                        delay(250L)
+                        if (gen != syncGeneration) return@launch
+                        val refreshed = withContext(Dispatchers.IO) {
+                            val updatedDisk = ExtensionSyncManager.scanExtensionsFolder(paths.extensionsDir)
+                            val updatedInstalled = ExtensionSyncManager.readInstalledExtensions(
+                                ipcDir = paths.ipcDir,
+                                extensionsDir = paths.extensionsDir,
+                                preScannedDisk = updatedDisk
+                            )
+                            updatedDisk to updatedInstalled
+                        }
+                        if (!isActive || gen != syncGeneration) return@launch
+                        applyDiskAndIpcSnapshot(targetEditingId, refreshed.first, refreshed.second)
+                    }
+                }
+                Triple(disk, installed, handle)
+            } ?: return@launch
 
-        syncHandle = ExtensionSyncManager.watchDirectories(
-            ipcDir = paths.ipcDir,
-            extensionsDir = paths.extensionsDir
-        ) {
-            viewModelScope.launch {
-                val disk = withContext(Dispatchers.IO) {
-                    ExtensionSyncManager.scanExtensionsFolder(paths.extensionsDir)
-                }
-                val installed = withContext(Dispatchers.IO) {
-                    ExtensionSyncManager.readInstalledExtensions(paths.ipcDir, paths.extensionsDir)
-                }
-                applyDiskAndIpcSnapshot(targetEditingId, disk, installed)
+            if (!isActive || gen != syncGeneration || _editorState.value?.editingId != targetEditingId) {
+                initialSnapshot.third.stop()
+                return@launch
             }
+            syncHandle?.stop()
+            syncHandle = initialSnapshot.third
+            applyDiskAndIpcSnapshot(targetEditingId, initialSnapshot.first, initialSnapshot.second)
         }
     }
 
@@ -630,6 +681,7 @@ class HubViewModel @JvmOverloads constructor(
             deletedExtensionIds = current.deletedExtensionIds.filterNot {
                 ExtensionSyncManager.baseIdLower(it) == key
             },
+            pendingEnablementOverrides = current.pendingEnablementOverrides + (key to true),
             extensionManualError = null
         )
 
@@ -678,6 +730,7 @@ class HubViewModel @JvmOverloads constructor(
             deletedExtensionIds = current.deletedExtensionIds.filterNot {
                 ExtensionSyncManager.baseIdLower(it) == key
             },
+            pendingEnablementOverrides = current.pendingEnablementOverrides + (key to true),
             extensionSearchQuery = "",
             isSearchingExtensions = false,
             extensionManualError = null
@@ -762,9 +815,6 @@ class HubViewModel @JvmOverloads constructor(
         val browseMatch = current.extensionSearchResults.firstOrNull {
             ExtensionSyncManager.baseIdLower(it.id) == baseLower
         }
-        val localReadme = diskMatch?.localReadmeFile?.let { f ->
-            try { f.readText(Charsets.UTF_8) } catch (_: Exception) { null }
-        }
 
         detailJob?.cancel()
         updateCheckJob?.cancel()
@@ -772,7 +822,7 @@ class HubViewModel @JvmOverloads constructor(
             detailExtensionId = cleanBaseId,
             detailDiskExtension = diskMatch,
             detailMetadata = browseMatch,
-            detailReadmeText = localReadme,
+            detailReadmeText = null,
             isDetailLoading = true,
             detailErrorMessage = null,
             isCheckingUpdate = false,
@@ -783,12 +833,38 @@ class HubViewModel @JvmOverloads constructor(
 
         val ns = cleanBaseId.substringBefore('.')
         val name = cleanBaseId.substringAfter('.', "")
-        if (ns.isBlank() || name.isBlank()) {
-            _editorState.value = _editorState.value?.copy(isDetailLoading = false)
-            return
-        }
+        val localReadmeFile = diskMatch?.localReadmeFile
 
         detailJob = viewModelScope.launch {
+            val localReadme = withContext(Dispatchers.IO) {
+                localReadmeFile?.let { f ->
+                    try {
+                        if (f.exists() && f.isFile && f.length() <= 512L * 1024L) {
+                            f.readText(Charsets.UTF_8)
+                        } else if (f.exists() && f.isFile) {
+                            f.bufferedReader(Charsets.UTF_8).use { reader ->
+                                val buf = CharArray(512 * 1024)
+                                val n = reader.read(buf)
+                                if (n > 0) String(buf, 0, n) else null
+                            }
+                        } else {
+                            null
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            }
+            if (!isActive || _editorState.value?.detailExtensionId != cleanBaseId) return@launch
+            if (!localReadme.isNullOrBlank()) {
+                _editorState.value = _editorState.value?.copy(detailReadmeText = localReadme)
+            }
+
+            if (ns.isBlank() || name.isBlank()) {
+                _editorState.value = _editorState.value?.copy(isDetailLoading = false)
+                return@launch
+            }
+
             val detailResult = openVsxClient.fetchDetail(ns, name, null)
             if (!isActive || _editorState.value?.detailExtensionId != cleanBaseId) return@launch
 
@@ -882,8 +958,10 @@ class HubViewModel @JvmOverloads constructor(
     fun applyExtensionUpdate(remote: OpenVsxSearchResult) {
         val current = _editorState.value ?: return
         val key = ExtensionSyncManager.baseIdLower(remote.id)
+        var targetEnabled = true
         val updatedList = current.selectedExtensions.map { ext ->
             if (ExtensionSyncManager.baseIdLower(ext.id) == key) {
+                targetEnabled = ext.enabled
                 ext.copy(
                     id = if (remote.version.isNotBlank()) "${remote.id}@${remote.version}" else remote.id,
                     name = remote.displayName.ifBlank { ext.name },
@@ -898,6 +976,7 @@ class HubViewModel @JvmOverloads constructor(
         }
         _editorState.value = current.copy(
             selectedExtensions = updatedList,
+            pendingEnablementOverrides = current.pendingEnablementOverrides + (key to targetEnabled),
             detailUpdateResult = null,
             detailUpdateChecked = true
         )
@@ -975,6 +1054,11 @@ class HubViewModel @JvmOverloads constructor(
     }
 
     private fun stopExtensionBackgroundTasks() {
+        syncScanJob?.cancel()
+        syncScanJob = null
+        syncDebounceJob?.cancel()
+        syncDebounceJob = null
+        syncGeneration++
         searchJob?.cancel()
         searchJob = null
         loadMoreJob?.cancel()
