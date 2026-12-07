@@ -10,28 +10,17 @@ import java.io.File
 /**
  * Coordinates file-based extension state sync between an isolated VSCodium instance and the Hub editor.
  *
- * Sync Rules (explicit specification):
- * 1. The editor form's desired list (`preinstalledExtensions`, `inDesiredSet = true`) is the target set
- *    passed to `--install-extension` on the instance's next start.
- * 2. Installed extensions actually present in the instance are discovered from:
- *    a) `<ipcDir>/installed-extensions.json` written atomically by the built-in `vscodium-folder-tracker`
- *       extension whenever VS Code starts or `vscode.extensions.onDidChange` fires; or
- *    b) `<extensionsDir>/extensions.json` (VS Code's extension registry) if the IPC file has not yet
- *       been written.
- * 3. Merging desired + installed preserves desired items in their existing order (marking `isInstalled = true`
- *    when also present in the installed set), and appends any installed-but-not-in-form items with
- *    `isInstalled = true, inDesiredSet = false` so they appear marked as installed without altering
- *    `preinstalledExtensions` on Save.
- * 4. [handleSync] watches `<ipcDir>` via Android [FileObserver] (no polling loop, no WebSocket server) so
- *    install/uninstall changes inside a running VS Code instance update the open editor live as soon as
- *    `installed-extensions.json` is written. Removal from a running instance applies on next start.
+ * The instance's `--extensions-dir` folder is treated as the single source of truth:
+ * every non-hidden subfolder (not marked obsolete in `.obsolete`) with a valid `package.json`
+ * is scanned directly for metadata, local icon, local README, and recursive disk usage.
  */
 object ExtensionSyncManager {
     private const val TAG = "ExtensionSyncManager"
     const val INSTALLED_EXTENSIONS_FILE = "installed-extensions.json"
     private const val VSCODE_EXTENSIONS_REGISTRY_FILE = "extensions.json"
+    private const val VSCODE_OBSOLETE_FILE = ".obsolete"
 
-    private val BUNDLED_HELPER_IDS = setOf(
+    val BUNDLED_HELPER_IDS = setOf(
         "vscodium.vscodium-open-folder",
         "vscodium.vscodium-folder-tracker",
         "vscodium-mobile.vscodium-mobile-themes"
@@ -43,16 +32,222 @@ object ExtensionSyncManager {
         val version: String = ""
     )
 
+    data class DiskInstalledExtension(
+        val id: String,
+        val publisher: String,
+        val name: String,
+        val displayName: String,
+        val version: String,
+        val description: String,
+        val license: String?,
+        val repositoryUrl: String?,
+        val sizeBytes: Long,
+        val folder: File,
+        val localIconFile: File?,
+        val localReadmeFile: File?,
+        val enabled: Boolean = true
+    )
+
     fun interface SyncHandle {
         fun stop()
     }
 
-    fun readInstalledExtensions(ipcDir: File, extensionsDir: File): List<InstalledExtensionInfo> {
-        val ipcFile = File(ipcDir, INSTALLED_EXTENSIONS_FILE)
-        readInstalledFromIpcFile(ipcFile)?.let { return it }
+    /**
+     * Scans `--extensions-dir` directly by inspecting every extension subfolder's `package.json`,
+     * honoring `.obsolete` markers and excluding bundled mobile helper extensions.
+     */
+    fun scanExtensionsFolder(extensionsDir: File): List<DiskInstalledExtension> {
+        if (!extensionsDir.exists() || !extensionsDir.isDirectory) return emptyList()
+        val obsoleteFolders = readObsoleteSet(File(extensionsDir, VSCODE_OBSOLETE_FILE))
+        val children = extensionsDir.listFiles() ?: return emptyList()
 
-        val registryFile = File(extensionsDir, VSCODE_EXTENSIONS_REGISTRY_FILE)
-        return readInstalledFromRegistryFile(registryFile)
+        val bestByIdLower = linkedMapOf<String, DiskInstalledExtension>()
+        for (child in children) {
+            if (!child.isDirectory) continue
+            val folderName = child.name
+            if (folderName.startsWith(".")) continue
+            if (folderName in obsoleteFolders) continue
+
+            val pkgFile = File(child, "package.json")
+            if (!pkgFile.exists() || !pkgFile.isFile) continue
+
+            val scanned = parseExtensionDirectory(child, pkgFile) ?: continue
+            val key = baseIdLower(scanned.id)
+            if (key in BUNDLED_HELPER_IDS) continue
+
+            val existing = bestByIdLower[key]
+            if (existing == null || OpenVsxClient.compareVersions(scanned.version, existing.version) > 0) {
+                bestByIdLower[key] = scanned
+            }
+        }
+        return bestByIdLower.values.sortedBy { it.displayName.lowercase() }
+    }
+
+    private fun parseExtensionDirectory(dir: File, pkgFile: File): DiskInstalledExtension? {
+        return try {
+            val raw = pkgFile.readText(Charsets.UTF_8)
+            val pkg = JSONObject(raw)
+            if (pkg.optBoolean("isBuiltin", false)) return null
+            val publisher = pkg.optString("publisher", "").trim()
+            val name = pkg.optString("name", "").trim()
+            if (publisher.isEmpty() || name.isEmpty()) return null
+            val id = "$publisher.$name"
+
+            val nlsMap = readPackageNls(dir)
+            val rawDisplayName = pkg.optString("displayName", "").trim()
+            val resolvedDisplayName = resolveNlsValue(rawDisplayName, nlsMap)
+                .ifBlank { name }
+            val version = pkg.optString("version", "").trim()
+            val rawDescription = pkg.optString("description", "").trim()
+            val description = resolveNlsValue(rawDescription, nlsMap)
+
+            val license = when (val rawLicense = pkg.opt("license")) {
+                is String -> rawLicense.trim().takeIf { it.isNotEmpty() }
+                is JSONObject -> rawLicense.optString("type", "").trim().takeIf { it.isNotEmpty() }
+                else -> null
+            }
+            val repositoryUrl = OpenVsxClient.extractRepositoryUrl(pkg.opt("repository"))
+                ?: pkg.optString("homepage", "").trim()
+                    .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+
+            val iconRelPath = pkg.optString("icon", "").trim().takeIf { it.isNotEmpty() }
+            val localIconFile = iconRelPath?.let { rel ->
+                resolveSafeChildFile(dir, rel)
+            }
+            val localReadmeFile = findLocalReadmeFile(dir)
+            val sizeBytes = calculateDirectorySizeBytes(dir)
+
+            DiskInstalledExtension(
+                id = id,
+                publisher = publisher,
+                name = name,
+                displayName = resolvedDisplayName,
+                version = version,
+                description = description,
+                license = license,
+                repositoryUrl = repositoryUrl,
+                sizeBytes = sizeBytes,
+                folder = dir,
+                localIconFile = localIconFile,
+                localReadmeFile = localReadmeFile,
+                enabled = true
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Skipping unreadable extension dir ${dir.name}: ${e.message}")
+            null
+        }
+    }
+
+    private fun readPackageNls(dir: File): JSONObject? {
+        val nlsFile = File(dir, "package.nls.json")
+        if (!nlsFile.exists() || !nlsFile.isFile) return null
+        return try {
+            JSONObject(nlsFile.readText(Charsets.UTF_8))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun resolveNlsValue(raw: String, nls: JSONObject?): String {
+        if (raw.length >= 3 && raw.startsWith("%") && raw.endsWith("%") && nls != null) {
+            val key = raw.substring(1, raw.length - 1)
+            val resolved = nls.optString(key, "").trim()
+            if (resolved.isNotEmpty()) return resolved
+        }
+        return raw
+    }
+
+    private fun resolveSafeChildFile(rootDir: File, relativePath: String): File? {
+        return try {
+            val clean = relativePath.trimStart('/', '\\')
+            val rootCanonical = rootDir.canonicalPath
+            val candidate = File(rootDir, clean).canonicalFile
+            val prefix = if (rootCanonical.endsWith(File.separator)) rootCanonical else rootCanonical + File.separator
+            if (candidate.path.startsWith(prefix) && candidate.exists() && candidate.isFile) {
+                candidate
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun findLocalReadmeFile(dir: File): File? {
+        val candidates = listOf("README.md", "readme.md", "Readme.md", "README.MD", "README.txt", "readme.txt")
+        for (name in candidates) {
+            val f = File(dir, name)
+            if (f.exists() && f.isFile) return f
+        }
+        return dir.listFiles()?.firstOrNull {
+            it.isFile && it.name.equals("README.md", ignoreCase = true)
+        }
+    }
+
+    fun calculateDirectorySizeBytes(dir: File): Long {
+        if (!dir.exists()) return 0L
+        if (dir.isFile) return dir.length()
+        var total = 0L
+        val stack = ArrayDeque<File>()
+        stack.addLast(dir)
+        while (stack.isNotEmpty()) {
+            val current = stack.removeLast()
+            val files = current.listFiles() ?: continue
+            for (child in files) {
+                try {
+                    if (java.nio.file.Files.isSymbolicLink(child.toPath())) continue
+                    if (child.isDirectory) {
+                        stack.addLast(child)
+                    } else if (child.isFile) {
+                        total += child.length()
+                    }
+                } catch (_: Exception) {
+                    if (child.isFile) total += child.length()
+                }
+            }
+        }
+        return total
+    }
+
+    internal fun readObsoleteSet(obsoleteFile: File): Set<String> {
+        if (!obsoleteFile.exists() || !obsoleteFile.isFile) return emptySet()
+        return try {
+            val obj = JSONObject(obsoleteFile.readText(Charsets.UTF_8))
+            val out = mutableSetOf<String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (obj.optBoolean(key, false)) {
+                    out.add(key)
+                }
+            }
+            out
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    fun readInstalledExtensions(ipcDir: File, extensionsDir: File): List<InstalledExtensionInfo> {
+        val fromDisk = scanExtensionsFolder(extensionsDir).map {
+            InstalledExtensionInfo(id = it.id, name = it.displayName, version = it.version)
+        }
+        val ipcList = readInstalledFromIpcFile(File(ipcDir, INSTALLED_EXTENSIONS_FILE)).orEmpty()
+        val registryList = readInstalledFromRegistryFile(File(extensionsDir, VSCODE_EXTENSIONS_REGISTRY_FILE))
+
+        // Prefer real disk scan first, enriched with IPC display names if disk had plain ID.
+        if (fromDisk.isNotEmpty()) {
+            val ipcByLower = ipcList.associateBy { baseIdLower(it.id) }
+            return fromDisk.map { disk ->
+                val ipc = ipcByLower[baseIdLower(disk.id)]
+                if (ipc != null && disk.name == disk.id && ipc.name != ipc.id) {
+                    disk.copy(name = ipc.name)
+                } else {
+                    disk
+                }
+            }
+        }
+        if (ipcList.isNotEmpty()) return ipcList
+        return registryList
     }
 
     internal fun readInstalledFromIpcFile(file: File): List<InstalledExtensionInfo>? {
@@ -112,16 +307,6 @@ object ExtensionSyncManager {
         return out
     }
 
-    /**
-     * Merges the form's current extensions with [installed] extensions according to the sync rules:
-     * - Existing desired items (`inDesiredSet = true`) stay in their current order, with `isInstalled`
-     *   updated and any missing display name filled from [installed].
-     * - Extensions present in [installed] but not in the desired list (and not explicitly dismissed by
-     *   the user in the current session via [dismissedInstalledLowerIds]) are appended with
-     *   `isInstalled = true, inDesiredSet = false`.
-     * - Previously synced installed-only items (`inDesiredSet = false`) that are no longer in [installed]
-     *   (uninstalled inside VS Code) are removed.
-     */
     fun mergeExtensions(
         current: List<SelectedExtension>,
         installed: List<InstalledExtensionInfo>,
@@ -139,7 +324,6 @@ object ExtensionSyncManager {
             val key = baseIdLower(item.id)
             val instMatch = installedByBaseLower[key]
             if (!item.inDesiredSet && instMatch == null) {
-                // Uninstalled inside VS Code while not part of desired startup list: remove cleanly.
                 continue
             }
             if (!seenBaseLower.add(key)) continue
@@ -148,9 +332,15 @@ object ExtensionSyncManager {
             } else {
                 item.name
             }
+            val updatedVersion = if (item.version.isBlank() && instMatch != null && instMatch.version.isNotBlank()) {
+                instMatch.version
+            } else {
+                item.version
+            }
             merged.add(
                 item.copy(
                     name = updatedName,
+                    version = updatedVersion,
                     isInstalled = instMatch != null
                 )
             )
@@ -166,7 +356,9 @@ object ExtensionSyncManager {
                         name = inst.name,
                         sizeBytes = null,
                         isInstalled = true,
-                        inDesiredSet = false
+                        inDesiredSet = false,
+                        version = inst.version,
+                        enabled = true
                     )
                 )
             }
@@ -177,58 +369,83 @@ object ExtensionSyncManager {
     internal fun baseIdLower(id: String): String =
         id.trim().substringBefore('@').lowercase()
 
-    /**
-     * Event-driven file sync using Android [FileObserver] on [ipcDir] (no polling loop, no WebSocket).
-     * Performs an immediate initial read of installed extensions and invokes [onInstalledChanged]
-     * whenever `installed-extensions.json` is written or updated by the running VS Code extension host.
-     */
     fun handleSync(
         ipcDir: File,
         extensionsDir: File,
         onInstalledChanged: (List<InstalledExtensionInfo>) -> Unit
     ): SyncHandle {
+        val observerHandle = watchDirectories(
+            ipcDir = ipcDir,
+            extensionsDir = extensionsDir
+        ) {
+            onInstalledChanged(readInstalledExtensions(ipcDir, extensionsDir))
+        }
+        onInstalledChanged(readInstalledExtensions(ipcDir, extensionsDir))
+        return observerHandle
+    }
+
+    /**
+     * Watches both `--extensions-dir` (disk truth) and `ipcDir` (live VS Code host reports)
+     * so changes inside VSCodium or directly in the extensions directory trigger [onChanged].
+     */
+    fun watchDirectories(
+        ipcDir: File,
+        extensionsDir: File,
+        onChanged: () -> Unit
+    ): SyncHandle {
         if (!ipcDir.exists()) {
-            try {
-                ipcDir.mkdirs()
-            } catch (_: Exception) {}
+            try { ipcDir.mkdirs() } catch (_: Exception) {}
+        }
+        if (!extensionsDir.exists()) {
+            try { extensionsDir.mkdirs() } catch (_: Exception) {}
         }
 
-        // Immediate initial read for existing instances when editor opens.
-        onInstalledChanged(readInstalledExtensions(ipcDir, extensionsDir))
+        val ipcMask = FileObserver.CREATE or FileObserver.MOVED_TO or FileObserver.CLOSE_WRITE
+        val extMask = FileObserver.CREATE or FileObserver.DELETE or
+            FileObserver.MOVED_TO or FileObserver.MOVED_FROM or FileObserver.CLOSE_WRITE
 
-        val eventMask = FileObserver.CREATE or FileObserver.MOVED_TO or FileObserver.CLOSE_WRITE
-        val observer = createObserver(ipcDir, eventMask) { path ->
+        val ipcObserver = createObserver(ipcDir, ipcMask) { path ->
             if (path == null || path == INSTALLED_EXTENSIONS_FILE) {
-                onInstalledChanged(readInstalledExtensions(ipcDir, extensionsDir))
+                onChanged()
             }
         }
+        val extObserver = createObserver(extensionsDir, extMask) { path ->
+            if (path == null || !path.startsWith(".") || path == VSCODE_OBSOLETE_FILE) {
+                onChanged()
+            }
+        }
+
         try {
-            observer.startWatching()
+            ipcObserver.startWatching()
         } catch (e: Exception) {
             Log.w(TAG, "FileObserver start failed for ${ipcDir.absolutePath}: ${e.message}")
         }
+        try {
+            extObserver.startWatching()
+        } catch (e: Exception) {
+            Log.w(TAG, "FileObserver start failed for ${extensionsDir.absolutePath}: ${e.message}")
+        }
 
         return SyncHandle {
-            try {
-                observer.stopWatching()
-            } catch (_: Exception) {}
+            try { ipcObserver.stopWatching() } catch (_: Exception) {}
+            try { extObserver.stopWatching() } catch (_: Exception) {}
         }
     }
 
     private fun createObserver(
-        ipcDir: File,
+        dir: File,
         eventMask: Int,
         onPathEvent: (String?) -> Unit
     ): FileObserver {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            object : FileObserver(ipcDir, eventMask) {
+            object : FileObserver(dir, eventMask) {
                 override fun onEvent(event: Int, path: String?) {
                     onPathEvent(path)
                 }
             }
         } else {
             @Suppress("DEPRECATION")
-            object : FileObserver(ipcDir.absolutePath, eventMask) {
+            object : FileObserver(dir.absolutePath, eventMask) {
                 override fun onEvent(event: Int, path: String?) {
                     onPathEvent(path)
                 }

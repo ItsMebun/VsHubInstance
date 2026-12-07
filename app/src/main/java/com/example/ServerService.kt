@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -65,7 +66,18 @@ class ServerService : Service() {
 
     sealed class ServerState {
         data object Idle : ServerState()
-        data class Installing(val message: String) : ServerState()
+        data class Installing(
+            val message: String,
+            val progressFraction: Float? = null,
+            val detail: String = ""
+        ) : ServerState()
+        data class ReconcileError(
+            val extensionId: String,
+            val extensionName: String,
+            val message: String,
+            val isOffline: Boolean = false,
+            val isRateLimited: Boolean = false
+        ) : ServerState()
         data class Starting(
             val port: Int,
             val attempt: Int = 1,
@@ -77,7 +89,7 @@ class ServerService : Service() {
         data object Stopped : ServerState()
 
         fun isActive(): Boolean =
-            this is Installing || this is Starting || this is Ready
+            this is Installing || this is ReconcileError || this is Starting || this is Ready
     }
 
     sealed class StartResult {
@@ -92,7 +104,8 @@ class ServerService : Service() {
         var state: ServerState = ServerState.Idle,
         var process: ServerProcess? = null,
         var launchJob: Job? = null,
-        var stopJob: Job? = null
+        var stopJob: Job? = null,
+        var pendingReconcilePrompt: CompletableDeferred<ExtensionInstaller.ReconcileDecision>? = null
     )
 
     inner class LocalBinder : Binder() {
@@ -109,6 +122,8 @@ class ServerService : Service() {
 
     private val _serverState = MutableStateFlow<ServerState>(ServerState.Idle)
     val serverState: StateFlow<ServerState> = _serverState.asStateFlow()
+
+    internal var openVsxClient: OpenVsxClient = OpenVsxClient()
 
     private var dnsNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -244,9 +259,11 @@ class ServerService : Service() {
             gen = managed.generation.incrementAndGet()
             staleLaunchJob = managed.launchJob
             managed.launchJob = null
+            managed.pendingReconcilePrompt?.cancel()
+            managed.pendingReconcilePrompt = null
             staleProcessToStop = managed.process
             managed.process = null
-            managed.state = ServerState.Installing("Verifying server runtime...")
+            managed.state = ServerState.Installing("Preparing instance")
             publishStatesLocked()
         }
         staleLaunchJob?.cancel()
@@ -282,14 +299,88 @@ class ServerService : Service() {
                     updateInstanceState(instanceId, gen, ServerState.Error(installResult.message))
                 }
                 is ServerInstaller.InstallResult.Success -> {
-                    updateInstanceState(instanceId, gen, ServerState.Installing("Spawning VSCodium server..."))
+                    val dirs = installResult.dirs
+                    var lastPublishedPct = -1
+                    var lastStageText = ""
+                    val reconcileResult = withContext(Dispatchers.IO) {
+                        ExtensionInstaller.reconcile(
+                            context = applicationContext,
+                            instance = record,
+                            extensionsDir = dirs.extensionsDir,
+                            tmpDir = dirs.tmpDir,
+                            openVsxClient = openVsxClient,
+                            persistToStore = true,
+                            onStage = { stageLabel, fraction, detail ->
+                                val pctInt = fraction?.let { (it * 100f).toInt().coerceIn(0, 100) } ?: -1
+                                if (stageLabel != lastStageText || pctInt != lastPublishedPct) {
+                                    lastStageText = stageLabel
+                                    lastPublishedPct = pctInt
+                                    updateInstanceState(
+                                        instanceId,
+                                        gen,
+                                        ServerState.Installing(
+                                            message = stageLabel,
+                                            progressFraction = fraction,
+                                            detail = detail
+                                        )
+                                    )
+                                }
+                            },
+                            onFailurePrompt = { extId, extName, msg, isOffline, isRateLimited ->
+                                val deferred = CompletableDeferred<ExtensionInstaller.ReconcileDecision>()
+                                val registered = synchronized(stateLock) {
+                                    val m = managedInstances[instanceId]
+                                    if (m == null || m.generation.get() != gen) {
+                                        false
+                                    } else {
+                                        m.pendingReconcilePrompt = deferred
+                                        m.state = ServerState.ReconcileError(
+                                            extensionId = extId,
+                                            extensionName = extName,
+                                            message = msg,
+                                            isOffline = isOffline,
+                                            isRateLimited = isRateLimited
+                                        )
+                                        publishStatesLocked()
+                                        true
+                                    }
+                                }
+                                if (!registered) {
+                                    ExtensionInstaller.ReconcileDecision.CANCEL
+                                } else {
+                                    try {
+                                        deferred.await()
+                                    } finally {
+                                        synchronized(stateLock) {
+                                            val m = managedInstances[instanceId]
+                                            if (m != null && m.pendingReconcilePrompt === deferred) {
+                                                m.pendingReconcilePrompt = null
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        )
+                    }
+
+                    if (managed.generation.get() != gen) return@launch
+
+                    val updatedRecord = when (reconcileResult) {
+                        is ExtensionInstaller.ReconcileResult.Success -> reconcileResult.updatedRecord
+                        ExtensionInstaller.ReconcileResult.Cancelled -> {
+                            updateInstanceState(instanceId, gen, ServerState.Stopped)
+                            return@launch
+                        }
+                    }
+
+                    updateInstanceState(instanceId, gen, ServerState.Installing("Starting VSCodium"))
 
                     val proc = ServerProcess(
                         context = applicationContext,
-                        dirs = installResult.dirs,
+                        dirs = dirs,
                         onReady = { port, token ->
                             serviceScope.launch {
-                                InstanceStore.touchLastActive(applicationContext, record.id)
+                                InstanceStore.touchLastActive(applicationContext, updatedRecord.id)
                                 updateInstanceState(instanceId, gen, ServerState.Ready(port, token))
                             }
                         },
@@ -310,10 +401,11 @@ class ServerService : Service() {
                                 }
                             }
                         },
-                        instance = record,
+                        instance = updatedRecord,
                         onPortAssigned = { assignedPort ->
-                            InstanceStore.updatePortIfNeeded(applicationContext, record.id, assignedPort)
-                        }
+                            InstanceStore.updatePortIfNeeded(applicationContext, updatedRecord.id, assignedPort)
+                        },
+                        includeCliExtensionInstalls = false
                     )
 
                     val stillCurrent = synchronized(stateLock) {
@@ -327,7 +419,11 @@ class ServerService : Service() {
                     }
                     if (stillCurrent) {
                         proc.start(serviceScope)
-                        updateInstanceState(instanceId, gen, ServerState.Starting(proc.currentPort))
+                        updateInstanceState(
+                            instanceId,
+                            gen,
+                            ServerState.Starting(proc.currentPort, message = "Starting VSCodium")
+                        )
                     }
                 }
             }
@@ -348,21 +444,43 @@ class ServerService : Service() {
         }
     }
 
+    fun respondToReconcileFailure(
+        instanceId: String,
+        decision: ExtensionInstaller.ReconcileDecision
+    ) {
+        val deferred = synchronized(stateLock) {
+            val m = managedInstances[instanceId]
+            val p = m?.pendingReconcilePrompt
+            if (decision == ExtensionInstaller.ReconcileDecision.CANCEL && m != null) {
+                m.pendingReconcilePrompt = null
+            }
+            p
+        }
+        deferred?.complete(decision)
+        if (decision == ExtensionInstaller.ReconcileDecision.CANCEL) {
+            stopInstance(instanceId)
+        }
+    }
+
     fun stopInstance(instanceId: String) {
         val processToStop: ServerProcess?
         val jobToCancel: Job?
+        val promptToCancel: CompletableDeferred<ExtensionInstaller.ReconcileDecision>?
         val remainingActive: Int
         synchronized(stateLock) {
             val m = managedInstances[instanceId] ?: return
             m.generation.incrementAndGet()
             jobToCancel = m.launchJob
             m.launchJob = null
+            promptToCancel = m.pendingReconcilePrompt
+            m.pendingReconcilePrompt = null
             processToStop = m.process
             m.process = null
             m.state = ServerState.Stopped
             publishStatesLocked()
             remainingActive = managedInstances.values.count { it.state.isActive() }
         }
+        promptToCancel?.cancel()
         jobToCancel?.cancel()
         if (processToStop != null) {
             val pending = CoroutineScope(Dispatchers.IO).launch {

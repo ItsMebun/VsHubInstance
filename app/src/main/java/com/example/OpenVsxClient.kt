@@ -3,9 +3,13 @@ package com.example
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -14,16 +18,20 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * - [id]: Canonical `publisher.extension` identifier (with optional `@version` suffix).
  * - [name]: Display name when known, falling back to [id] until metadata loads.
- * - [sizeBytes]: VSIX download size in bytes if known, or `null` when unknown.
- * - [isInstalled]: `true` when reported as currently installed in the instance.
- * - [inDesiredSet]: `true` when included in the form's desired startup list (`preinstalledExtensions`).
+ * - [sizeBytes]: VSIX download size or on-disk size in bytes if known, or `null` when unknown.
+ * - [isInstalled]: `true` when reported as currently installed on disk in the instance.
+ * - [inDesiredSet]: `true` when included in the instance's desired manifest.
+ * - [version]: Version string when known.
+ * - [enabled]: Whether the extension is enabled in the two-way enablement manifest.
  */
 data class SelectedExtension(
     val id: String,
     val name: String = id,
     val sizeBytes: Long? = null,
     val isInstalled: Boolean = false,
-    val inDesiredSet: Boolean = true
+    val inDesiredSet: Boolean = true,
+    val version: String = "",
+    val enabled: Boolean = true
 )
 
 data class OpenVsxSearchResult(
@@ -34,11 +42,36 @@ data class OpenVsxSearchResult(
     val version: String,
     val iconUrl: String?,
     val downloadUrl: String?,
-    val sizeBytes: Long? = null
+    val sizeBytes: Long? = null,
+    val downloadCount: Long = 0L,
+    val averageRating: Double? = null,
+    val reviewCount: Int = 0,
+    val description: String = "",
+    val readmeUrl: String? = null,
+    val license: String? = null,
+    val repositoryUrl: String? = null,
+    val homepageUrl: String? = null
 )
 
+data class OpenVsxSearchPage(
+    val results: List<OpenVsxSearchResult>,
+    val offset: Int,
+    val totalSize: Int
+) {
+    val hasMore: Boolean get() = offset + results.size < totalSize
+}
+
+class OpenVsxException(
+    message: String,
+    val isOffline: Boolean = false,
+    val isRateLimited: Boolean = false,
+    val retryAfterSeconds: Int? = null,
+    val httpCode: Int? = null,
+    cause: Throwable? = null
+) : IOException(message, cause)
+
 /**
- * Free Open VSX HTTP client, response parser, extension ID validator, and size formatter/cache.
+ * Free Open VSX HTTP client, response parser, VSIX downloader, extension ID validator, and caches.
  */
 class OpenVsxClient(
     private val httpTransport: HttpTransport = DefaultHttpTransport(),
@@ -48,17 +81,36 @@ class OpenVsxClient(
         fun getText(url: String, timeoutMs: Int): String
         fun headContentLength(url: String, timeoutMs: Int): Long?
         fun getBytes(url: String, timeoutMs: Int): ByteArray?
+        fun downloadFile(
+            url: String,
+            destFile: File,
+            timeoutMs: Int,
+            onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null
+        ) {
+            val bytes = getBytes(url, timeoutMs)
+                ?: throw OpenVsxException("Failed to download $url")
+            destFile.parentFile?.mkdirs()
+            FileOutputStream(destFile).use { out ->
+                out.write(bytes)
+                out.fd.sync()
+            }
+            onProgress?.invoke(bytes.size.toLong(), bytes.size.toLong())
+        }
     }
 
     class DefaultHttpTransport : HttpTransport {
         override fun getText(url: String, timeoutMs: Int): String {
-            val conn = openFollowedConnection(url, method = "GET", timeoutMs = timeoutMs)
+            val conn = openFollowedConnection(url, method = "GET", timeoutMs = timeoutMs, accept = "application/json,text/markdown,text/plain,*/*")
             try {
                 val code = conn.responseCode
                 if (code !in 200..299) {
-                    throw IllegalStateException("HTTP $code from Open VSX")
+                    throw buildHttpException(conn, code)
                 }
                 return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } catch (e: OpenVsxException) {
+                throw e
+            } catch (e: IOException) {
+                throw classifyIoException(e)
             } finally {
                 conn.disconnect()
             }
@@ -79,7 +131,7 @@ class OpenVsxClient(
         }
 
         override fun getBytes(url: String, timeoutMs: Int): ByteArray? {
-            val conn = openFollowedConnection(url, method = "GET", timeoutMs = timeoutMs)
+            val conn = openFollowedConnection(url, method = "GET", timeoutMs = timeoutMs, accept = "image/*,*/*")
             return try {
                 val code = conn.responseCode
                 if (code in 200..299) {
@@ -93,28 +145,89 @@ class OpenVsxClient(
             }
         }
 
+        override fun downloadFile(
+            url: String,
+            destFile: File,
+            timeoutMs: Int,
+            onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)?
+        ) {
+            val conn = openFollowedConnection(
+                initialUrl = url,
+                method = "GET",
+                timeoutMs = timeoutMs.coerceAtLeast(DOWNLOAD_TIMEOUT_MS),
+                accept = "application/octet-stream,application/zip,*/*"
+            )
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    throw buildHttpException(conn, code)
+                }
+                val totalBytes = conn.contentLengthLong
+                destFile.parentFile?.mkdirs()
+                val tmp = File(destFile.parentFile, "${destFile.name}.part")
+                if (tmp.exists()) tmp.delete()
+                var downloaded = 0L
+                val buf = ByteArray(16 * 1024)
+                conn.inputStream.use { input ->
+                    FileOutputStream(tmp).use { output ->
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read == -1) break
+                            output.write(buf, 0, read)
+                            downloaded += read
+                            onProgress?.invoke(downloaded, totalBytes)
+                        }
+                        output.fd.sync()
+                    }
+                }
+                if (destFile.exists()) destFile.delete()
+                if (!tmp.renameTo(destFile)) {
+                    tmp.copyTo(destFile, overwrite = true)
+                    tmp.delete()
+                }
+                val finalTotal = if (totalBytes > 0L) totalBytes else downloaded
+                onProgress?.invoke(downloaded, finalTotal)
+            } catch (e: OpenVsxException) {
+                throw e
+            } catch (e: IOException) {
+                throw classifyIoException(e)
+            } finally {
+                conn.disconnect()
+            }
+        }
+
         private fun openFollowedConnection(
             initialUrl: String,
             method: String,
-            timeoutMs: Int
+            timeoutMs: Int,
+            accept: String = if (method == "GET") "application/json,image/*,*/*" else "*/*"
         ): HttpURLConnection {
             var currentUrl = initialUrl
             var redirects = 0
             while (true) {
-                val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = method
-                    connectTimeout = timeoutMs
-                    readTimeout = timeoutMs
-                    instanceFollowRedirects = false
-                    setRequestProperty("Accept", if (method == "GET") "application/json,image/*,*/*" else "*/*")
-                    setRequestProperty("User-Agent", "VSCodium-Android")
+                val conn = try {
+                    (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = method
+                        connectTimeout = timeoutMs
+                        readTimeout = timeoutMs
+                        instanceFollowRedirects = false
+                        setRequestProperty("Accept", accept)
+                        setRequestProperty("User-Agent", "VSCodium-Android")
+                    }
+                } catch (e: IOException) {
+                    throw classifyIoException(e)
                 }
-                val code = conn.responseCode
+                val code = try {
+                    conn.responseCode
+                } catch (e: IOException) {
+                    conn.disconnect()
+                    throw classifyIoException(e)
+                }
                 if (code in 300..399 && redirects < MAX_REDIRECTS) {
                     val location = conn.getHeaderField("Location")?.trim()
                     conn.disconnect()
                     if (location.isNullOrEmpty()) {
-                        throw IllegalStateException("Redirect without Location header ($code)")
+                        throw OpenVsxException("Redirect without Location header ($code)", httpCode = code)
                     }
                     currentUrl = URL(URL(currentUrl), location).toString()
                     redirects++
@@ -123,39 +236,90 @@ class OpenVsxClient(
                 return conn
             }
         }
+
+        private fun buildHttpException(conn: HttpURLConnection, code: Int): OpenVsxException {
+            val retryAfter = conn.getHeaderField("Retry-After")?.trim()?.toIntOrNull()
+            return if (code == 429) {
+                val waitHint = if (retryAfter != null && retryAfter > 0) " Retry after ${retryAfter}s." else ""
+                OpenVsxException(
+                    message = "Open VSX rate limit reached (HTTP 429).$waitHint",
+                    isRateLimited = true,
+                    retryAfterSeconds = retryAfter,
+                    httpCode = 429
+                )
+            } else {
+                OpenVsxException("Open VSX returned HTTP $code", httpCode = code)
+            }
+        }
+
+        private fun classifyIoException(e: IOException): OpenVsxException {
+            if (e is OpenVsxException) return e
+            val offline = e is UnknownHostException ||
+                e is java.net.ConnectException ||
+                e is java.net.NoRouteToHostException ||
+                e is java.net.SocketTimeoutException ||
+                (e.message?.contains("Unable to resolve host", ignoreCase = true) == true) ||
+                (e.message?.contains("Network is unreachable", ignoreCase = true) == true)
+            val msg = if (offline) {
+                "Offline or Open VSX unreachable (${e.message ?: "network error"})."
+            } else {
+                e.message ?: "Network error"
+            }
+            return OpenVsxException(msg, isOffline = offline, cause = e)
+        }
     }
 
     private val sizeCache = ConcurrentHashMap<String, Long>()
     private val iconCache = ConcurrentHashMap<String, ByteArray>()
+    private val detailCache = ConcurrentHashMap<String, OpenVsxSearchResult>()
+    private val readmeCache = ConcurrentHashMap<String, String>()
 
-    suspend fun search(query: String, size: Int = DEFAULT_SEARCH_LIMIT): Result<List<OpenVsxSearchResult>> {
+    suspend fun search(query: String, size: Int = DEFAULT_SEARCH_LIMIT): Result<List<OpenVsxSearchResult>> =
+        searchPage(query = query, size = size, offset = 0).map { it.results }
+
+    suspend fun searchPage(
+        query: String,
+        size: Int = BROWSE_PAGE_SIZE,
+        offset: Int = 0
+    ): Result<OpenVsxSearchPage> {
         val trimmed = query.trim()
-        if (trimmed.isEmpty()) return Result.success(emptyList())
+        if (trimmed.isEmpty()) {
+            return Result.success(OpenVsxSearchPage(emptyList(), offset = 0, totalSize = 0))
+        }
         return withContext(Dispatchers.IO) {
             runCatching {
                 val encoded = URLEncoder.encode(trimmed, "UTF-8")
-                val url = "$BASE_API_URL/-/search?query=$encoded&size=$size"
+                val safeOffset = offset.coerceAtLeast(0)
+                val safeSize = size.coerceIn(1, 50)
+                val url = "$BASE_API_URL/-/search?query=$encoded&size=$safeSize&offset=$safeOffset"
                 val raw = httpTransport.getText(url, timeoutMs)
-                parseSearchResponse(raw)
+                parseSearchPageResponse(raw)
             }
         }
     }
 
-    suspend fun fetchMetadata(extensionId: String): Result<OpenVsxSearchResult?> {
-        val trimmed = extensionId.trim()
-        if (!isValidExtensionId(trimmed)) {
-            return Result.success(null)
-        }
+    suspend fun fetchDetail(
+        namespace: String,
+        name: String,
+        version: String? = null
+    ): Result<OpenVsxSearchResult?> {
+        val cleanNs = namespace.trim()
+        val cleanName = name.trim()
+        if (cleanNs.isEmpty() || cleanName.isEmpty()) return Result.success(null)
+        val ver = version?.trim().orEmpty()
+        val key = "${cleanNs.lowercase()}.${cleanName.lowercase()}@${ver.ifBlank { "latest" }}"
+        detailCache[key]?.let { return Result.success(it) }
+
         return withContext(Dispatchers.IO) {
             runCatching {
-                val baseId = trimmed.substringBefore('@')
-                val version = trimmed.substringAfter('@', "").ifBlank { "latest" }
-                val namespace = baseId.substringBefore('.')
-                val name = baseId.substringAfter('.')
-                val encodedNs = URLEncoder.encode(namespace, "UTF-8")
-                val encodedName = URLEncoder.encode(name, "UTF-8")
-                val encodedVersion = URLEncoder.encode(version, "UTF-8")
-                val url = "$BASE_API_URL/$encodedNs/$encodedName/$encodedVersion"
+                val encodedNs = URLEncoder.encode(cleanNs, "UTF-8")
+                val encodedName = URLEncoder.encode(cleanName, "UTF-8")
+                val url = if (ver.isNotEmpty()) {
+                    val encodedVer = URLEncoder.encode(ver, "UTF-8")
+                    "$BASE_API_URL/$encodedNs/$encodedName/$encodedVer"
+                } else {
+                    "$BASE_API_URL/$encodedNs/$encodedName"
+                }
                 val raw = httpTransport.getText(url, timeoutMs)
                 val parsed = parseExtensionDetailResponse(raw) ?: return@runCatching null
                 val resolvedSize = parsed.sizeBytes ?: resolveSizeBytes(
@@ -166,10 +330,52 @@ class OpenVsxClient(
                 if (resolvedSize != null && parsed.version.isNotBlank()) {
                     sizeCache[cacheKey(parsed.id, parsed.version)] = resolvedSize
                 }
-                parsed.copy(
-                    id = trimmed,
-                    sizeBytes = resolvedSize
+                val enriched = parsed.copy(sizeBytes = resolvedSize)
+                detailCache[key] = enriched
+                enriched
+            }
+        }
+    }
+
+    suspend fun fetchMetadata(extensionId: String): Result<OpenVsxSearchResult?> {
+        val trimmed = extensionId.trim()
+        if (!isValidExtensionId(trimmed)) {
+            return Result.success(null)
+        }
+        val baseId = trimmed.substringBefore('@')
+        val version = trimmed.substringAfter('@', "").ifBlank { null }
+        val namespace = baseId.substringBefore('.')
+        val name = baseId.substringAfter('.')
+        return fetchDetail(namespace, name, version).map { it?.copy(id = trimmed) }
+    }
+
+    suspend fun fetchReadme(readmeUrl: String?): Result<String?> {
+        val url = readmeUrl?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?: return Result.success(null)
+        readmeCache[url]?.let { return Result.success(it) }
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val text = httpTransport.getText(url, timeoutMs)
+                readmeCache[url] = text
+                text
+            }
+        }
+    }
+
+    suspend fun downloadVsix(
+        downloadUrl: String,
+        destFile: File,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null
+    ): Result<File> {
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                httpTransport.downloadFile(
+                    url = downloadUrl,
+                    destFile = destFile,
+                    timeoutMs = maxOf(timeoutMs, DOWNLOAD_TIMEOUT_MS),
+                    onProgress = onProgress
                 )
+                destFile
             }
         }
     }
@@ -225,13 +431,17 @@ class OpenVsxClient(
     fun clearCachesForTest() {
         sizeCache.clear()
         iconCache.clear()
+        detailCache.clear()
+        readmeCache.clear()
     }
 
     companion object {
         private const val BASE_API_URL = "https://open-vsx.org/api"
         const val DEFAULT_SEARCH_LIMIT = 5
-        const val DEFAULT_TIMEOUT_MS = 5000
-        private const val MAX_REDIRECTS = 4
+        const val BROWSE_PAGE_SIZE = 20
+        const val DEFAULT_TIMEOUT_MS = 6000
+        const val DOWNLOAD_TIMEOUT_MS = 30000
+        private const val MAX_REDIRECTS = 5
         private const val MAX_ICON_BYTES = 512 * 1024
 
         private val EXTENSION_ID_REGEX = Regex(
@@ -255,10 +465,6 @@ class OpenVsxClient(
             return null
         }
 
-        /**
-         * Parses a newline-separated `publisher.extension` string into [SelectedExtension] items,
-         * preserving order and deduplicating case-insensitively.
-         */
         fun parseExtensionsString(raw: String): List<SelectedExtension> {
             val out = mutableListOf<SelectedExtension>()
             val seen = mutableSetOf<String>()
@@ -266,13 +472,17 @@ class OpenVsxClient(
                 val id = rawLine.trim()
                 if (id.isEmpty()) continue
                 if (seen.add(id.lowercase())) {
+                    val base = id.substringBefore('@')
+                    val ver = id.substringAfter('@', "")
                     out.add(
                         SelectedExtension(
                             id = id,
-                            name = id,
+                            name = base,
                             sizeBytes = null,
                             isInstalled = false,
-                            inDesiredSet = true
+                            inDesiredSet = true,
+                            version = ver,
+                            enabled = true
                         )
                     )
                 }
@@ -280,13 +490,6 @@ class OpenVsxClient(
             return out
         }
 
-        /**
-         * Converts the selected extension list back into the newline-separated `publisher.extension`
-         * string in the same order for [InstanceRecord.preinstalledExtensions].
-         *
-         * Only extensions marked [SelectedExtension.inDesiredSet] are emitted; installed-but-not-in-form
-         * items remain read-only/status items until explicitly added to the desired set.
-         */
         fun toExtensionsString(list: List<SelectedExtension>): String =
             list.asSequence()
                 .filter { it.inDesiredSet }
@@ -307,10 +510,6 @@ class OpenVsxClient(
             return out
         }
 
-        /**
-         * Formats byte size as KB or MB with one decimal (e.g. `2.5 MB`, `512.0 KB`),
-         * or `"size unknown"` when [sizeBytes] is null or non-positive.
-         */
         fun formatSize(sizeBytes: Long?): String {
             if (sizeBytes == null || sizeBytes <= 0L) return "size unknown"
             val oneMb = 1024.0 * 1024.0
@@ -321,10 +520,6 @@ class OpenVsxClient(
             }
         }
 
-        /**
-         * Formats the aggregate total line below the selected extensions list:
-         * `"Total extension size: X.X MB"`, appending `" + unknown"` when any item has an unknown size.
-         */
         fun formatTotalSize(list: List<SelectedExtension>): String {
             var totalBytes = 0L
             var hasUnknown = false
@@ -344,14 +539,48 @@ class OpenVsxClient(
             }
         }
 
+        fun formatDownloadCount(count: Long): String {
+            if (count <= 0L) return "0"
+            return when {
+                count >= 1_000_000L -> String.format(Locale.US, "%.1fM", count / 1_000_000.0)
+                count >= 1_000L -> String.format(Locale.US, "%.1fK", count / 1_000.0)
+                else -> count.toString()
+            }
+        }
+
+        fun formatRating(rating: Double?): String? {
+            if (rating == null || rating.isNaN() || rating <= 0.0) return null
+            return String.format(Locale.US, "%.1f", rating)
+        }
+
         /**
-         * Parses a recorded `/api/-/search` Open VSX response.
-         * Real response shape verified live (`extensions[]`: `namespace`, `name`, `displayName`,
-         * `version`, `files.icon`, `files.download`). Note: `files.download` is a VSIX URL, never a byte size.
+         * Compares two version strings (e.g. `12.4.0` vs `12.3.1`).
+         * Returns > 0 if [a] > [b], < 0 if [a] < [b], 0 if equal.
          */
-        fun parseSearchResponse(rawJson: String): List<OpenVsxSearchResult> {
+        fun compareVersions(a: String, b: String): Int {
+            val cleanA = a.trim().removePrefix("v").substringBefore('-')
+            val cleanB = b.trim().removePrefix("v").substringBefore('-')
+            val partsA = cleanA.split('.').map { it.toIntOrNull() ?: 0 }
+            val partsB = cleanB.split('.').map { it.toIntOrNull() ?: 0 }
+            val len = maxOf(partsA.size, partsB.size)
+            for (i in 0 until len) {
+                val pa = partsA.getOrElse(i) { 0 }
+                val pb = partsB.getOrElse(i) { 0 }
+                if (pa != pb) return pa.compareTo(pb)
+            }
+            val preA = a.substringAfter('-', "")
+            val preB = b.substringAfter('-', "")
+            if (preA.isEmpty() && preB.isNotEmpty()) return 1
+            if (preA.isNotEmpty() && preB.isEmpty()) return -1
+            return preA.compareTo(preB)
+        }
+
+        fun parseSearchPageResponse(rawJson: String): OpenVsxSearchPage {
             val root = JSONObject(rawJson)
-            val arr = root.optJSONArray("extensions") ?: return emptyList()
+            val offset = root.optInt("offset", 0).coerceAtLeast(0)
+            val totalSize = root.optInt("totalSize", 0).coerceAtLeast(0)
+            val arr = root.optJSONArray("extensions")
+                ?: return OpenVsxSearchPage(emptyList(), offset, totalSize)
             val out = mutableListOf<OpenVsxSearchResult>()
             val seen = mutableSetOf<String>()
             for (i in 0 until arr.length()) {
@@ -361,13 +590,16 @@ class OpenVsxClient(
                     out.add(parsed)
                 }
             }
-            return out
+            return OpenVsxSearchPage(
+                results = out,
+                offset = offset,
+                totalSize = maxOf(totalSize, offset + out.size)
+            )
         }
 
-        /**
-         * Parses a single-extension response (`/api/{namespace}/{name}/latest` or `/{version}`).
-         * Extracts real `downloadSizes` map when present in the API response.
-         */
+        fun parseSearchResponse(rawJson: String): List<OpenVsxSearchResult> =
+            parseSearchPageResponse(rawJson).results
+
         fun parseExtensionDetailResponse(rawJson: String): OpenVsxSearchResult? {
             val obj = JSONObject(rawJson)
             if (obj.has("error") && !obj.has("name")) return null
@@ -384,7 +616,18 @@ class OpenVsxClient(
             val filesObj = obj.optJSONObject("files")
             val iconUrl = filesObj?.optString("icon", "")?.trim()?.takeIf { it.isNotEmpty() }
             val downloadUrl = filesObj?.optString("download", "")?.trim()?.takeIf { it.isNotEmpty() }
+            val readmeUrl = filesObj?.optString("readme", "")?.trim()?.takeIf { it.isNotEmpty() }
             val sizeBytes = extractDownloadSizeBytes(obj)
+            val downloadCount = obj.optLong("downloadCount", 0L).coerceAtLeast(0L)
+            val avgRating = if (obj.has("averageRating") && !obj.isNull("averageRating")) {
+                obj.optDouble("averageRating", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
+            } else null
+            val reviewCount = obj.optInt("reviewCount", 0).coerceAtLeast(0)
+            val description = obj.optString("description", "").trim()
+            val license = obj.optString("license", "").trim().takeIf { it.isNotEmpty() }
+            val repoUrl = extractRepositoryUrl(obj.opt("repository"))
+            val homepageUrl = obj.optString("homepage", "").trim().takeIf { it.isNotEmpty() }
+
             return OpenVsxSearchResult(
                 id = id,
                 namespace = namespace,
@@ -393,14 +636,30 @@ class OpenVsxClient(
                 version = version,
                 iconUrl = iconUrl,
                 downloadUrl = downloadUrl,
-                sizeBytes = sizeBytes
+                sizeBytes = sizeBytes,
+                downloadCount = downloadCount,
+                averageRating = avgRating,
+                reviewCount = reviewCount,
+                description = description,
+                readmeUrl = readmeUrl,
+                license = license,
+                repositoryUrl = repoUrl,
+                homepageUrl = homepageUrl
             )
         }
 
-        /**
-         * Extracts real byte size from `downloadSizes` map if present on Open VSX detail responses
-         * (`downloadSizes["universal"]` when universal, or `downloadSizes["linux-arm64"]` / first positive value).
-         */
+        internal fun extractRepositoryUrl(rawRepo: Any?): String? {
+            return when (rawRepo) {
+                is String -> rawRepo.trim().takeIf { it.isNotEmpty() }
+                is JSONObject -> rawRepo.optString("url", "").trim().takeIf { it.isNotEmpty() }
+                else -> null
+            }?.let { raw ->
+                raw.removePrefix("git+")
+                    .removeSuffix(".git")
+                    .let { if (it.startsWith("http://") || it.startsWith("https://")) it else null }
+            }
+        }
+
         internal fun extractDownloadSizeBytes(obj: JSONObject): Long? {
             val sizesObj = obj.optJSONObject("downloadSizes") ?: return null
             val targetPlatform = obj.optString("targetPlatform", "").trim()

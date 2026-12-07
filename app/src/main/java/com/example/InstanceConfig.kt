@@ -47,6 +47,69 @@ data class ActiveFolder(
 }
 
 /**
+ * Desired-state manifest entry for a VSCodium extension managed per instance.
+ */
+data class ManagedExtension(
+    val id: String,
+    val version: String = "",
+    val enabled: Boolean = true,
+    val name: String = id,
+    val sizeBytes: Long? = null,
+    val downloadUrl: String? = null,
+    val iconUrl: String? = null
+) {
+    fun baseIdLower(): String = id.trim().substringBefore('@').lowercase()
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id.trim().substringBefore('@'))
+        if (version.isNotBlank()) put("version", version.trim())
+        put("enabled", enabled)
+        if (name.isNotBlank() && name != id) put("name", name)
+        if (sizeBytes != null && sizeBytes > 0L) put("sizeBytes", sizeBytes)
+        if (!downloadUrl.isNullOrBlank()) put("downloadUrl", downloadUrl)
+        if (!iconUrl.isNullOrBlank()) put("iconUrl", iconUrl)
+    }
+
+    companion object {
+        fun fromLegacySpec(rawSpec: String): ManagedExtension? {
+            val trimmed = rawSpec.trim()
+            if (trimmed.isEmpty()) return null
+            val baseId = trimmed.substringBefore('@').trim()
+            if (baseId.isEmpty()) return null
+            val version = trimmed.substringAfter('@', "").trim()
+            return ManagedExtension(
+                id = baseId,
+                version = version,
+                enabled = true,
+                name = baseId
+            )
+        }
+
+        fun fromJson(obj: JSONObject?): ManagedExtension? {
+            if (obj == null) return null
+            val rawId = obj.optString("id", "").trim()
+            if (rawId.isEmpty()) return null
+            val baseId = rawId.substringBefore('@').trim()
+            val version = obj.optString("version", rawId.substringAfter('@', "")).trim()
+            val enabled = obj.optBoolean("enabled", true)
+            val name = obj.optString("name", "").trim().ifEmpty { baseId }
+            val sizeBytes = obj.optLong("sizeBytes", -1L).takeIf { it > 0L }
+            val downloadUrl = obj.optString("downloadUrl", "").trim().takeIf { it.isNotEmpty() }
+            val iconUrl = obj.optString("iconUrl", "").trim().takeIf { it.isNotEmpty() }
+            return ManagedExtension(
+                id = baseId,
+                version = version,
+                enabled = enabled,
+                name = name,
+                sizeBytes = sizeBytes,
+                downloadUrl = downloadUrl,
+                iconUrl = iconUrl
+            )
+        }
+    }
+}
+
+/**
  * Immutable configuration for a single isolated VSCodium instance managed by [InstanceStore].
  */
 data class InstanceRecord(
@@ -62,7 +125,10 @@ data class InstanceRecord(
     val port: Int = 0,
     val usesLegacyPaths: Boolean = false,
     val stablePort: Int = port,
-    val lastActiveAt: Long = 0L
+    val lastActiveAt: Long = 0L,
+    val extensionsManifest: List<ManagedExtension> = preinstalledExtensions.mapNotNull { ManagedExtension.fromLegacySpec(it) },
+    val deletedExtensionIds: List<String> = emptyList(),
+    val pendingEnablementOverrides: Map<String, Boolean> = emptyMap()
 ) {
     data class OpenTarget(
         val path: String,
@@ -70,6 +136,11 @@ data class InstanceRecord(
     )
 
     fun effectiveStablePort(): Int = if (stablePort > 0) stablePort else port
+
+    fun effectiveManifest(): List<ManagedExtension> {
+        if (extensionsManifest.isNotEmpty()) return extensionsManifest
+        return preinstalledExtensions.mapNotNull { ManagedExtension.fromLegacySpec(it) }
+    }
 
     /**
      * Rule R1: Computes the open target on EVERY open and server spawn, never cached:
@@ -340,6 +411,56 @@ data class InstanceRecord(
                 }
             }
 
+            val manifestList = mutableListOf<ManagedExtension>()
+            val manifestArr = obj.optJSONArray("extensionsManifest")
+            if (manifestArr != null) {
+                val seenIds = mutableSetOf<String>()
+                for (i in 0 until manifestArr.length()) {
+                    val item = ManagedExtension.fromJson(manifestArr.optJSONObject(i)) ?: continue
+                    if (seenIds.add(item.baseIdLower())) {
+                        manifestList.add(item)
+                    }
+                }
+            } else {
+                val seenIds = mutableSetOf<String>()
+                for (spec in extList) {
+                    val migrated = ManagedExtension.fromLegacySpec(spec) ?: continue
+                    if (seenIds.add(migrated.baseIdLower())) {
+                        manifestList.add(migrated)
+                    }
+                }
+            }
+
+            val deletedList = mutableListOf<String>()
+            val deletedArr = obj.optJSONArray("deletedExtensionIds")
+            if (deletedArr != null) {
+                val seenDel = mutableSetOf<String>()
+                for (i in 0 until deletedArr.length()) {
+                    val delId = deletedArr.optString(i, "").trim().substringBefore('@').lowercase()
+                    if (delId.isNotEmpty() && seenDel.add(delId)) {
+                        deletedList.add(delId)
+                    }
+                }
+            }
+
+            val pendingEnableMap = linkedMapOf<String, Boolean>()
+            val pendingObj = obj.optJSONObject("pendingEnablementOverrides")
+            if (pendingObj != null) {
+                val keys = pendingObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next().trim().substringBefore('@').lowercase()
+                    if (k.isNotEmpty()) {
+                        pendingEnableMap[k] = pendingObj.optBoolean(k, true)
+                    }
+                }
+            }
+
+            val effectiveLegacyList = if (extList.isNotEmpty()) {
+                extList
+            } else {
+                manifestList.map { if (it.version.isNotBlank()) "${it.id}@${it.version}" else it.id }
+            }
+
             val legacyPort = obj.optInt("port", 0).coerceAtLeast(0)
             val resolvedStablePort = obj.optInt("stablePort", legacyPort).coerceAtLeast(0)
                 .let { if (it > 0) it else legacyPort }
@@ -358,17 +479,26 @@ data class InstanceRecord(
                 envVars = envMap,
                 nodeMemoryMb = obj.optInt("nodeMemoryMb", DEFAULT_NODE_MEMORY_MB)
                     .coerceAtLeast(MIN_NODE_MEMORY_MB),
-                preinstalledExtensions = extList,
+                preinstalledExtensions = effectiveLegacyList,
                 port = effectivePort,
                 usesLegacyPaths = obj.optBoolean("usesLegacyPaths", false),
                 stablePort = resolvedStablePort,
-                lastActiveAt = obj.optLong("lastActiveAt", 0L).coerceAtLeast(0L)
+                lastActiveAt = obj.optLong("lastActiveAt", 0L).coerceAtLeast(0L),
+                extensionsManifest = manifestList,
+                deletedExtensionIds = deletedList,
+                pendingEnablementOverrides = pendingEnableMap
             )
         }
     }
 
     fun toJson(): JSONObject {
         val persistedPort = effectiveStablePort()
+        val manifest = effectiveManifest()
+        val syncedLegacy = if (preinstalledExtensions.isNotEmpty() || manifest.isEmpty()) {
+            preinstalledExtensions
+        } else {
+            manifest.map { if (it.version.isNotBlank()) "${it.id}@${it.version}" else it.id }
+        }
         return JSONObject().apply {
             put("id", id)
             put("name", name)
@@ -381,8 +511,21 @@ data class InstanceRecord(
             })
             put("nodeMemoryMb", nodeMemoryMb)
             put("preinstalledExtensions", JSONArray().apply {
-                for (ext in preinstalledExtensions) put(ext)
+                for (ext in syncedLegacy) put(ext)
             })
+            put("extensionsManifest", JSONArray().apply {
+                for (entry in manifest) put(entry.toJson())
+            })
+            if (deletedExtensionIds.isNotEmpty()) {
+                put("deletedExtensionIds", JSONArray().apply {
+                    for (delId in deletedExtensionIds) put(delId)
+                })
+            }
+            if (pendingEnablementOverrides.isNotEmpty()) {
+                put("pendingEnablementOverrides", JSONObject().apply {
+                    for ((k, v) in pendingEnablementOverrides) put(k, v)
+                })
+            }
             put("port", persistedPort)
             put("stablePort", persistedPort)
             if (lastActiveAt > 0L) put("lastActiveAt", lastActiveAt)

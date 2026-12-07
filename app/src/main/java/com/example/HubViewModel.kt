@@ -3,6 +3,7 @@ package com.example
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,16 +11,35 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 /**
- * ViewModel holding Instance Hub list state, live server status snapshots, dialogs, and
- * rotation-safe editor form fields with unsaved-change tracking.
+ * ViewModel holding Instance Hub list state, live server status snapshots, dialogs,
+ * collapsible New/Edit instance form state, and full-screen Open VSX Extensions Manager + Detail state.
  */
 class HubViewModel @JvmOverloads constructor(
     private val openVsxClient: OpenVsxClient = OpenVsxClient(),
-    private val searchDebounceMs: Long = 300L
+    private val searchDebounceMs: Long = 400L
 ) : ViewModel() {
+
+    enum class EditorSection {
+        GENERAL,
+        ENVIRONMENT,
+        PERFORMANCE,
+        EXTENSIONS
+    }
+
+    enum class ExtensionsManagerTab {
+        INSTALLED,
+        BROWSE
+    }
+
+    data class MemoryPresets(
+        val lowMb: Int,
+        val defaultMb: Int,
+        val highMb: Int
+    )
 
     data class EditorUiState(
         val editingId: String? = null,
@@ -30,17 +50,22 @@ class HubViewModel @JvmOverloads constructor(
         val envVarsText: String = "",
         val nodeMemoryMb: String = InstanceRecord.DEFAULT_NODE_MEMORY_MB.toString(),
         val selectedExtensions: List<SelectedExtension> = emptyList(),
+        val diskExtensions: List<ExtensionSyncManager.DiskInstalledExtension> = emptyList(),
+        val deletedExtensionIds: List<String> = emptyList(),
+        val pendingEnablementOverrides: Map<String, Boolean> = emptyMap(),
         val defaultMemoryMb: Int = InstanceRecord.DEFAULT_NODE_MEMORY_MB,
         val maxAllowedMemoryMb: Int = 4096,
         val existingPort: Int = 0,
         val existingLastActiveAt: Long = 0L,
         val usesLegacyPaths: Boolean = false,
+        val expandedSections: Set<EditorSection> = setOf(EditorSection.GENERAL),
         val initialName: String = "",
         val initialStartFolder: String = "",
         val initialSettingsJson: String = "",
         val initialEnvVarsText: String = "",
         val initialNodeMemoryMb: String = InstanceRecord.DEFAULT_NODE_MEMORY_MB.toString(),
-        val initialExtensions: List<String> = emptyList(),
+        val initialManifestSignature: List<Triple<String, String, Boolean>> = emptyList(),
+        val initialDeletedExtensionIds: List<String> = emptyList(),
         val nameError: String? = null,
         val startFolderError: String? = null,
         val settingsJsonError: String? = null,
@@ -48,17 +73,75 @@ class HubViewModel @JvmOverloads constructor(
         val nodeMemoryError: String? = null,
         val extensionSearchQuery: String = "",
         val extensionSearchResults: List<OpenVsxSearchResult> = emptyList(),
+        val browseOffset: Int = 0,
+        val browseTotalSize: Int = 0,
         val isSearchingExtensions: Boolean = false,
+        val isLoadingMoreBrowse: Boolean = false,
         val extensionSearchUnavailable: Boolean = false,
-        val extensionManualError: String? = null
+        val browseErrorMessage: String? = null,
+        val browseIsOffline: Boolean = false,
+        val browseIsRateLimited: Boolean = false,
+        val extensionManualError: String? = null,
+        val isExtensionsManagerOpen: Boolean = false,
+        val extensionsManagerTab: ExtensionsManagerTab = ExtensionsManagerTab.INSTALLED,
+        val detailExtensionId: String? = null,
+        val detailDiskExtension: ExtensionSyncManager.DiskInstalledExtension? = null,
+        val detailMetadata: OpenVsxSearchResult? = null,
+        val detailReadmeText: String? = null,
+        val isDetailLoading: Boolean = false,
+        val detailErrorMessage: String? = null,
+        val isCheckingUpdate: Boolean = false,
+        val detailUpdateChecked: Boolean = false,
+        val detailUpdateResult: OpenVsxSearchResult? = null,
+        val detailUpdateError: String? = null,
+        val pendingDeleteExtension: SelectedExtension? = null
     ) {
+        fun computeMemoryPresets(): MemoryPresets {
+            val min = InstanceRecord.MIN_NODE_MEMORY_MB
+            val cap = maxAllowedMemoryMb.coerceAtLeast(min)
+            val defVal = defaultMemoryMb.coerceIn(min, cap)
+            val lowVal = 256.coerceIn(min, minOf(defVal, cap))
+            val highVal = maxOf(defVal, minOf(2048, cap)).coerceIn(min, cap)
+            return MemoryPresets(lowMb = lowVal, defaultMb = defVal, highMb = highVal)
+        }
+
+        fun currentManifestSignature(): List<Triple<String, String, Boolean>> =
+            selectedExtensions
+                .filter { it.inDesiredSet || it.isInstalled }
+                .map {
+                    Triple(
+                        ExtensionSyncManager.baseIdLower(it.id),
+                        it.version.trim(),
+                        it.enabled
+                    )
+                }
+
         fun hasUnsavedChanges(): Boolean =
             name != initialName ||
                 startFolder != initialStartFolder ||
                 settingsJson != initialSettingsJson ||
                 envVarsText != initialEnvVarsText ||
                 nodeMemoryMb != initialNodeMemoryMb ||
-                OpenVsxClient.toExtensionIdList(selectedExtensions) != initialExtensions
+                deletedExtensionIds != initialDeletedExtensionIds ||
+                currentManifestSignature() != initialManifestSignature
+
+        fun extensionsCountAndSizeSummary(): String {
+            val count = selectedExtensions.size
+            if (count == 0) return "0 extensions"
+            val diskByLower = diskExtensions.associateBy { ExtensionSyncManager.baseIdLower(it.id) }
+            var totalBytes = 0L
+            for (ext in selectedExtensions) {
+                val disk = diskByLower[ExtensionSyncManager.baseIdLower(ext.id)]
+                val bytes = disk?.sizeBytes ?: ext.sizeBytes ?: 0L
+                if (bytes > 0L) totalBytes += bytes
+            }
+            val countLabel = "$count installed"
+            return if (totalBytes > 0L) {
+                "$countLabel, ${OpenVsxClient.formatSize(totalBytes)}"
+            } else {
+                countLabel
+            }
+        }
     }
 
     private val _instances = MutableStateFlow<List<InstanceRecord>>(emptyList())
@@ -80,6 +163,9 @@ class HubViewModel @JvmOverloads constructor(
     val showDiscardDialog: StateFlow<Boolean> = _showDiscardDialog.asStateFlow()
 
     private var searchJob: Job? = null
+    private var loadMoreJob: Job? = null
+    private var detailJob: Job? = null
+    private var updateCheckJob: Job? = null
     private var searchGeneration: Long = 0L
     private val metadataJobs = mutableMapOf<String, Job>()
     private var syncHandle: ExtensionSyncManager.SyncHandle? = null
@@ -102,7 +188,8 @@ class HubViewModel @JvmOverloads constructor(
             nodeMemoryMb = defaultText,
             defaultMemoryMb = defaultMb,
             maxAllowedMemoryMb = maxMb,
-            initialNodeMemoryMb = defaultText
+            initialNodeMemoryMb = defaultText,
+            expandedSections = setOf(EditorSection.GENERAL)
         )
     }
 
@@ -113,10 +200,21 @@ class HubViewModel @JvmOverloads constructor(
         val initialJson = record.settingsJson.orEmpty()
         val initialEnv = InstanceRecord.formatEnvVars(record.envVars)
         val initialMem = record.nodeMemoryMb.toString()
-        val initialExtIds = record.preinstalledExtensions
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-        val initialSelected = OpenVsxClient.parseExtensionsString(initialExtIds.joinToString("\n"))
+        val manifest = record.effectiveManifest()
+        val initialSelected = manifest.map { entry ->
+            SelectedExtension(
+                id = if (entry.version.isNotBlank()) "${entry.id}@${entry.version}" else entry.id,
+                name = entry.name.ifBlank { entry.id },
+                sizeBytes = entry.sizeBytes,
+                isInstalled = false,
+                inDesiredSet = true,
+                version = entry.version,
+                enabled = entry.enabled
+            )
+        }
+        val signature = initialSelected.map {
+            Triple(ExtensionSyncManager.baseIdLower(it.id), it.version.trim(), it.enabled)
+        }
 
         _showDiscardDialog.value = false
         _editorState.value = EditorUiState(
@@ -128,27 +226,50 @@ class HubViewModel @JvmOverloads constructor(
             envVarsText = initialEnv,
             nodeMemoryMb = initialMem,
             selectedExtensions = initialSelected,
+            deletedExtensionIds = record.deletedExtensionIds,
+            pendingEnablementOverrides = record.pendingEnablementOverrides,
             defaultMemoryMb = defaultMb,
             maxAllowedMemoryMb = maxMb,
             existingPort = record.effectiveStablePort(),
             existingLastActiveAt = record.lastActiveAt,
             usesLegacyPaths = record.usesLegacyPaths,
+            expandedSections = setOf(EditorSection.GENERAL),
             initialName = record.name,
             initialStartFolder = initialFolder,
             initialSettingsJson = initialJson,
             initialEnvVarsText = initialEnv,
             initialNodeMemoryMb = initialMem,
-            initialExtensions = OpenVsxClient.toExtensionIdList(initialSelected)
+            initialManifestSignature = signature,
+            initialDeletedExtensionIds = record.deletedExtensionIds
         )
 
         handleSync(context, record)
         hydrateMetadataForExtensions(_editorState.value?.selectedExtensions.orEmpty())
     }
 
+    fun refreshDiskExtensions(context: Context) {
+        val current = _editorState.value ?: return
+        val editId = current.editingId ?: return
+        val record = InstanceStore.findById(context, editId) ?: return
+        val paths = try {
+            InstanceStore.resolvePaths(context, record)
+        } catch (_: Exception) {
+            return
+        }
+        viewModelScope.launch {
+            val disk = withContext(Dispatchers.IO) {
+                ExtensionSyncManager.scanExtensionsFolder(paths.extensionsDir)
+            }
+            val ipcInstalled = withContext(Dispatchers.IO) {
+                ExtensionSyncManager.readInstalledExtensions(paths.ipcDir, paths.extensionsDir)
+            }
+            applyDiskAndIpcSnapshot(editId, disk, ipcInstalled)
+        }
+    }
+
     /**
-     * Real event-driven sync for existing instances using [ExtensionSyncManager.handleSync].
-     * Watches `<ipcDir>/installed-extensions.json` via Android [android.os.FileObserver] (no polling loop,
-     * no WebSocket server) and merges installed extensions into the editor state as they arrive.
+     * Real event-driven sync for existing instances using [ExtensionSyncManager.handleSync] +
+     * direct `--extensions-dir` folder scanning.
      */
     fun handleSync(context: Context, record: InstanceRecord) {
         syncHandle?.stop()
@@ -159,12 +280,24 @@ class HubViewModel @JvmOverloads constructor(
             return
         }
         val targetEditingId = record.id
-        syncHandle = ExtensionSyncManager.handleSync(
+
+        // Immediate synchronous read so unit tests and UI state see initial snapshot right away
+        val initialDisk = ExtensionSyncManager.scanExtensionsFolder(paths.extensionsDir)
+        val initialInstalled = ExtensionSyncManager.readInstalledExtensions(paths.ipcDir, paths.extensionsDir)
+        applyDiskAndIpcSnapshot(targetEditingId, initialDisk, initialInstalled)
+
+        syncHandle = ExtensionSyncManager.watchDirectories(
             ipcDir = paths.ipcDir,
             extensionsDir = paths.extensionsDir
-        ) { installed ->
+        ) {
             viewModelScope.launch {
-                applyInstalledSyncSnapshot(targetEditingId, installed)
+                val disk = withContext(Dispatchers.IO) {
+                    ExtensionSyncManager.scanExtensionsFolder(paths.extensionsDir)
+                }
+                val installed = withContext(Dispatchers.IO) {
+                    ExtensionSyncManager.readInstalledExtensions(paths.ipcDir, paths.extensionsDir)
+                }
+                applyDiskAndIpcSnapshot(targetEditingId, disk, installed)
             }
         }
     }
@@ -174,23 +307,89 @@ class HubViewModel @JvmOverloads constructor(
         installed: List<ExtensionSyncManager.InstalledExtensionInfo>
     ) {
         val current = _editorState.value ?: return
+        applyDiskAndIpcSnapshot(editingId, current.diskExtensions, installed)
+    }
+
+    internal fun applyDiskAndIpcSnapshot(
+        editingId: String,
+        disk: List<ExtensionSyncManager.DiskInstalledExtension>,
+        installed: List<ExtensionSyncManager.InstalledExtensionInfo>
+    ) {
+        val current = _editorState.value ?: return
         if (current.editingId != editingId) return
 
-        val installedBaseKeys = installed.map { ExtensionSyncManager.baseIdLower(it.id) }.toSet()
-        // If an extension was uninstalled inside VS Code, allow future re-installs to re-appear.
+        val deletedSet = current.deletedExtensionIds
+            .map { ExtensionSyncManager.baseIdLower(it) }
+            .toSet()
+
+        val combinedInstalled = buildList {
+            val seen = mutableSetOf<String>()
+            for (d in disk) {
+                val k = ExtensionSyncManager.baseIdLower(d.id)
+                if (k !in deletedSet && seen.add(k)) {
+                    add(ExtensionSyncManager.InstalledExtensionInfo(d.id, d.displayName, d.version))
+                }
+            }
+            for (i in installed) {
+                val k = ExtensionSyncManager.baseIdLower(i.id)
+                if (k !in deletedSet && seen.add(k)) {
+                    add(i)
+                }
+            }
+        }
+
+        val installedBaseKeys = combinedInstalled.map { ExtensionSyncManager.baseIdLower(it.id) }.toSet()
         dismissedInstalledLowerIds.retainAll(installedBaseKeys)
 
-        val merged = ExtensionSyncManager.mergeExtensions(
+        val diskByLower = disk.associateBy { ExtensionSyncManager.baseIdLower(it.id) }
+        val mergedRaw = ExtensionSyncManager.mergeExtensions(
             current = current.selectedExtensions,
-            installed = installed,
-            dismissedInstalledLowerIds = dismissedInstalledLowerIds
+            installed = combinedInstalled,
+            dismissedInstalledLowerIds = dismissedInstalledLowerIds + deletedSet
         )
-        val filteredResults = filterOutSelected(current.extensionSearchResults, merged)
+        val merged = mergedRaw.map { ext ->
+            val key = ExtensionSyncManager.baseIdLower(ext.id)
+            val diskMatch = diskByLower[key]
+            val overrideEnabled = current.pendingEnablementOverrides[key]
+            ext.copy(
+                name = if (diskMatch != null && (ext.name == ext.id || ext.name.isBlank())) diskMatch.displayName else ext.name,
+                version = ext.version.ifBlank { diskMatch?.version.orEmpty() },
+                sizeBytes = diskMatch?.sizeBytes ?: ext.sizeBytes,
+                enabled = overrideEnabled ?: ext.enabled
+            )
+        }
+        val activeDetailDisk = current.detailExtensionId?.let { detId ->
+            diskByLower[ExtensionSyncManager.baseIdLower(detId)]
+        }
+
+        // Keep initial snapshot in sync when auto-discovering disk extensions before any user edits
+        val mergedSignature = merged
+            .filter { it.inDesiredSet || it.isInstalled }
+            .map { Triple(ExtensionSyncManager.baseIdLower(it.id), it.version.trim(), it.enabled) }
+        val nextInitialSig = if (!current.hasUnsavedChanges()) {
+            mergedSignature
+        } else {
+            current.initialManifestSignature
+        }
+
         _editorState.value = current.copy(
             selectedExtensions = merged,
-            extensionSearchResults = filteredResults
+            diskExtensions = disk,
+            detailDiskExtension = activeDetailDisk ?: current.detailDiskExtension,
+            initialManifestSignature = nextInitialSig
         )
         hydrateMetadataForExtensions(merged.filter { it.sizeBytes == null })
+    }
+
+    fun toggleSection(section: EditorSection) {
+        val current = _editorState.value ?: return
+        val next = current.expandedSections.toMutableSet()
+        if (section in next) {
+            next.remove(section)
+        } else {
+            next.add(section)
+        }
+        _editorState.value = current.copy(expandedSections = next)
     }
 
     fun onNameChanged(value: String) {
@@ -214,8 +413,49 @@ class HubViewModel @JvmOverloads constructor(
         _editorState.value = _editorState.value?.copy(nodeMemoryMb = numericOnly, nodeMemoryError = null)
     }
 
+    fun onNodeMemorySliderChanged(mb: Int) {
+        val current = _editorState.value ?: return
+        val clamped = mb.coerceIn(
+            InstanceRecord.MIN_NODE_MEMORY_MB,
+            current.maxAllowedMemoryMb.coerceAtLeast(InstanceRecord.MIN_NODE_MEMORY_MB)
+        )
+        _editorState.value = current.copy(
+            nodeMemoryMb = clamped.toString(),
+            nodeMemoryError = null
+        )
+    }
+
+    fun openExtensionsManager(context: Context? = null, initialTab: ExtensionsManagerTab = ExtensionsManagerTab.INSTALLED) {
+        val current = _editorState.value ?: return
+        _editorState.value = current.copy(
+            isExtensionsManagerOpen = true,
+            extensionsManagerTab = initialTab,
+            detailExtensionId = null
+        )
+        if (context != null) {
+            refreshDiskExtensions(context)
+        }
+    }
+
+    fun closeExtensionsManager() {
+        val current = _editorState.value ?: return
+        detailJob?.cancel()
+        updateCheckJob?.cancel()
+        _editorState.value = current.copy(
+            isExtensionsManagerOpen = false,
+            detailExtensionId = null,
+            pendingDeleteExtension = null
+        )
+    }
+
+    fun selectExtensionsManagerTab(tab: ExtensionsManagerTab) {
+        val current = _editorState.value ?: return
+        _editorState.value = current.copy(extensionsManagerTab = tab)
+    }
+
     fun onExtensionSearchQueryChanged(query: String) {
         searchJob?.cancel()
+        loadMoreJob?.cancel()
         val gen = ++searchGeneration
         val current = _editorState.value ?: return
         val trimmed = query.trim()
@@ -224,8 +464,14 @@ class HubViewModel @JvmOverloads constructor(
             _editorState.value = current.copy(
                 extensionSearchQuery = query,
                 extensionSearchResults = emptyList(),
+                browseOffset = 0,
+                browseTotalSize = 0,
                 isSearchingExtensions = false,
+                isLoadingMoreBrowse = false,
                 extensionSearchUnavailable = false,
+                browseErrorMessage = null,
+                browseIsOffline = false,
+                browseIsRateLimited = false,
                 extensionManualError = null
             )
             return
@@ -234,6 +480,11 @@ class HubViewModel @JvmOverloads constructor(
         _editorState.value = current.copy(
             extensionSearchQuery = query,
             isSearchingExtensions = true,
+            isLoadingMoreBrowse = false,
+            extensionSearchUnavailable = false,
+            browseErrorMessage = null,
+            browseIsOffline = false,
+            browseIsRateLimited = false,
             extensionManualError = null
         )
 
@@ -241,26 +492,101 @@ class HubViewModel @JvmOverloads constructor(
             if (searchDebounceMs > 0L) {
                 delay(searchDebounceMs)
             }
-            val result = openVsxClient.search(trimmed, OpenVsxClient.DEFAULT_SEARCH_LIMIT)
+            val result = openVsxClient.searchPage(
+                query = trimmed,
+                size = OpenVsxClient.BROWSE_PAGE_SIZE,
+                offset = 0
+            )
             if (!isActive || gen != searchGeneration) return@launch
-
             val latest = _editorState.value ?: return@launch
             if (gen != searchGeneration) return@launch
 
             result.fold(
-                onSuccess = { items ->
-                    val filtered = filterOutSelected(items, latest.selectedExtensions)
+                onSuccess = { page ->
                     _editorState.value = latest.copy(
-                        extensionSearchResults = filtered,
+                        extensionSearchResults = page.results,
+                        browseOffset = page.results.size,
+                        browseTotalSize = page.totalSize,
                         isSearchingExtensions = false,
-                        extensionSearchUnavailable = false
+                        extensionSearchUnavailable = false,
+                        browseErrorMessage = null,
+                        browseIsOffline = false,
+                        browseIsRateLimited = false
                     )
                 },
-                onFailure = {
+                onFailure = { err ->
+                    val ovx = err as? OpenVsxException
                     _editorState.value = latest.copy(
                         extensionSearchResults = emptyList(),
+                        browseOffset = 0,
+                        browseTotalSize = 0,
                         isSearchingExtensions = false,
-                        extensionSearchUnavailable = true
+                        extensionSearchUnavailable = true,
+                        browseErrorMessage = err.message ?: "Search failed. Check your connection.",
+                        browseIsOffline = ovx?.isOffline == true,
+                        browseIsRateLimited = ovx?.isRateLimited == true
+                    )
+                }
+            )
+        }
+    }
+
+    fun retryBrowseSearch() {
+        val current = _editorState.value ?: return
+        onExtensionSearchQueryChanged(current.extensionSearchQuery)
+    }
+
+    fun loadNextBrowsePage() {
+        val current = _editorState.value ?: return
+        val trimmed = current.extensionSearchQuery.trim()
+        if (trimmed.isEmpty() ||
+            current.isSearchingExtensions ||
+            current.isLoadingMoreBrowse ||
+            current.extensionSearchResults.size >= current.browseTotalSize
+        ) {
+            return
+        }
+        val gen = searchGeneration
+        val nextOffset = current.extensionSearchResults.size
+        _editorState.value = current.copy(isLoadingMoreBrowse = true, browseErrorMessage = null)
+
+        loadMoreJob?.cancel()
+        loadMoreJob = viewModelScope.launch {
+            val result = openVsxClient.searchPage(
+                query = trimmed,
+                size = OpenVsxClient.BROWSE_PAGE_SIZE,
+                offset = nextOffset
+            )
+            if (!isActive || gen != searchGeneration) return@launch
+            val latest = _editorState.value ?: return@launch
+            if (gen != searchGeneration) return@launch
+
+            result.fold(
+                onSuccess = { page ->
+                    val existingKeys = latest.extensionSearchResults
+                        .map { ExtensionSyncManager.baseIdLower(it.id) }
+                        .toMutableSet()
+                    val combined = latest.extensionSearchResults.toMutableList()
+                    for (item in page.results) {
+                        if (existingKeys.add(ExtensionSyncManager.baseIdLower(item.id))) {
+                            combined.add(item)
+                        }
+                    }
+                    _editorState.value = latest.copy(
+                        extensionSearchResults = combined,
+                        browseOffset = nextOffset + page.results.size,
+                        browseTotalSize = maxOf(latest.browseTotalSize, page.totalSize),
+                        isLoadingMoreBrowse = false,
+                        browseErrorMessage = null
+                    )
+                },
+                onFailure = { err ->
+                    val ovx = err as? OpenVsxException
+                    _editorState.value = latest.copy(
+                        isLoadingMoreBrowse = false,
+                        browseErrorMessage = err.message ?: "Failed to load more results.",
+                        browseIsOffline = ovx?.isOffline == true,
+                        browseIsRateLimited = ovx?.isRateLimited == true
                     )
                 }
             )
@@ -280,8 +606,10 @@ class HubViewModel @JvmOverloads constructor(
             val prev = updatedList[existingIdx]
             updatedList[existingIdx] = prev.copy(
                 name = item.displayName.ifBlank { prev.name },
+                version = item.version.ifBlank { prev.version },
                 sizeBytes = item.sizeBytes ?: prev.sizeBytes,
-                inDesiredSet = true
+                inDesiredSet = true,
+                enabled = true
             )
         } else {
             updatedList.add(
@@ -290,15 +618,18 @@ class HubViewModel @JvmOverloads constructor(
                     name = item.displayName.ifBlank { item.id },
                     sizeBytes = item.sizeBytes,
                     isInstalled = false,
-                    inDesiredSet = true
+                    inDesiredSet = true,
+                    version = item.version,
+                    enabled = true
                 )
             )
         }
 
-        val updatedResults = filterOutSelected(current.extensionSearchResults, updatedList)
         _editorState.value = current.copy(
             selectedExtensions = updatedList,
-            extensionSearchResults = updatedResults,
+            deletedExtensionIds = current.deletedExtensionIds.filterNot {
+                ExtensionSyncManager.baseIdLower(it) == key
+            },
             extensionManualError = null
         )
 
@@ -318,6 +649,8 @@ class HubViewModel @JvmOverloads constructor(
 
         val key = ExtensionSyncManager.baseIdLower(raw)
         dismissedInstalledLowerIds.remove(key)
+        val baseId = raw.substringBefore('@')
+        val version = raw.substringAfter('@', "")
 
         val existingIdx = current.selectedExtensions.indexOfFirst {
             ExtensionSyncManager.baseIdLower(it.id) == key
@@ -325,24 +658,27 @@ class HubViewModel @JvmOverloads constructor(
         val updatedList = current.selectedExtensions.toMutableList()
         if (existingIdx >= 0) {
             val prev = updatedList[existingIdx]
-            updatedList[existingIdx] = prev.copy(inDesiredSet = true)
+            updatedList[existingIdx] = prev.copy(inDesiredSet = true, enabled = true)
         } else {
             updatedList.add(
                 SelectedExtension(
                     id = raw,
-                    name = raw,
+                    name = baseId,
                     sizeBytes = null,
                     isInstalled = false,
-                    inDesiredSet = true
+                    inDesiredSet = true,
+                    version = version,
+                    enabled = true
                 )
             )
         }
 
-        val updatedResults = filterOutSelected(current.extensionSearchResults, updatedList)
         _editorState.value = current.copy(
             selectedExtensions = updatedList,
+            deletedExtensionIds = current.deletedExtensionIds.filterNot {
+                ExtensionSyncManager.baseIdLower(it) == key
+            },
             extensionSearchQuery = "",
-            extensionSearchResults = updatedResults,
             isSearchingExtensions = false,
             extensionManualError = null
         )
@@ -350,6 +686,38 @@ class HubViewModel @JvmOverloads constructor(
             ExtensionSyncManager.baseIdLower(it.id) == key
         }))
         return true
+    }
+
+    fun onToggleExtensionEnabled(id: String, enabled: Boolean) {
+        val current = _editorState.value ?: return
+        val key = ExtensionSyncManager.baseIdLower(id)
+        val updatedList = current.selectedExtensions.map { ext ->
+            if (ExtensionSyncManager.baseIdLower(ext.id) == key) {
+                ext.copy(enabled = enabled, inDesiredSet = true)
+            } else {
+                ext
+            }
+        }
+        val nextPending = current.pendingEnablementOverrides.toMutableMap()
+        nextPending[key] = enabled
+        _editorState.value = current.copy(
+            selectedExtensions = updatedList,
+            pendingEnablementOverrides = nextPending
+        )
+    }
+
+    fun requestDeleteExtension(ext: SelectedExtension) {
+        _editorState.value = _editorState.value?.copy(pendingDeleteExtension = ext)
+    }
+
+    fun dismissDeleteExtension() {
+        _editorState.value = _editorState.value?.copy(pendingDeleteExtension = null)
+    }
+
+    fun confirmDeleteExtension() {
+        val current = _editorState.value ?: return
+        val target = current.pendingDeleteExtension ?: return
+        onRemoveExtension(target.id)
     }
 
     fun onRemoveExtension(id: String) {
@@ -364,9 +732,174 @@ class HubViewModel @JvmOverloads constructor(
         val updatedList = current.selectedExtensions.filterNot {
             ExtensionSyncManager.baseIdLower(it.id) == key
         }
+        val updatedDeleted = if ((target?.isInstalled == true) ||
+            current.diskExtensions.any { ExtensionSyncManager.baseIdLower(it.id) == key }
+        ) {
+            (current.deletedExtensionIds + key).distinct()
+        } else {
+            current.deletedExtensionIds
+        }
+        val closeDetail = current.detailExtensionId?.let {
+            ExtensionSyncManager.baseIdLower(it) == key
+        } == true
+
         _editorState.value = current.copy(
             selectedExtensions = updatedList,
-            extensionSearchResults = filterOutSelected(current.extensionSearchResults, updatedList)
+            deletedExtensionIds = updatedDeleted,
+            pendingEnablementOverrides = current.pendingEnablementOverrides.filterKeys { it != key },
+            pendingDeleteExtension = null,
+            detailExtensionId = if (closeDetail) null else current.detailExtensionId
+        )
+    }
+
+    fun openExtensionDetail(extensionId: String) {
+        val current = _editorState.value ?: return
+        val baseLower = ExtensionSyncManager.baseIdLower(extensionId)
+        val cleanBaseId = extensionId.trim().substringBefore('@')
+        val diskMatch = current.diskExtensions.firstOrNull {
+            ExtensionSyncManager.baseIdLower(it.id) == baseLower
+        }
+        val browseMatch = current.extensionSearchResults.firstOrNull {
+            ExtensionSyncManager.baseIdLower(it.id) == baseLower
+        }
+        val localReadme = diskMatch?.localReadmeFile?.let { f ->
+            try { f.readText(Charsets.UTF_8) } catch (_: Exception) { null }
+        }
+
+        detailJob?.cancel()
+        updateCheckJob?.cancel()
+        _editorState.value = current.copy(
+            detailExtensionId = cleanBaseId,
+            detailDiskExtension = diskMatch,
+            detailMetadata = browseMatch,
+            detailReadmeText = localReadme,
+            isDetailLoading = true,
+            detailErrorMessage = null,
+            isCheckingUpdate = false,
+            detailUpdateChecked = false,
+            detailUpdateResult = null,
+            detailUpdateError = null
+        )
+
+        val ns = cleanBaseId.substringBefore('.')
+        val name = cleanBaseId.substringAfter('.', "")
+        if (ns.isBlank() || name.isBlank()) {
+            _editorState.value = _editorState.value?.copy(isDetailLoading = false)
+            return
+        }
+
+        detailJob = viewModelScope.launch {
+            val detailResult = openVsxClient.fetchDetail(ns, name, null)
+            if (!isActive || _editorState.value?.detailExtensionId != cleanBaseId) return@launch
+
+            val meta = detailResult.getOrNull()
+            val detailErr = detailResult.exceptionOrNull()?.message
+            var readme = localReadme
+            if (meta?.readmeUrl != null) {
+                val remoteReadme = openVsxClient.fetchReadme(meta.readmeUrl).getOrNull()
+                if (!remoteReadme.isNullOrBlank()) {
+                    readme = remoteReadme
+                }
+            }
+            if (!isActive || _editorState.value?.detailExtensionId != cleanBaseId) return@launch
+
+            val latest = _editorState.value ?: return@launch
+            _editorState.value = latest.copy(
+                detailMetadata = meta ?: latest.detailMetadata,
+                detailReadmeText = readme ?: latest.detailReadmeText,
+                isDetailLoading = false,
+                detailErrorMessage = if (meta == null && latest.detailDiskExtension == null) detailErr else null
+            )
+        }
+    }
+
+    fun retryExtensionDetail() {
+        val extId = _editorState.value?.detailExtensionId ?: return
+        openExtensionDetail(extId)
+    }
+
+    fun closeExtensionDetail() {
+        detailJob?.cancel()
+        updateCheckJob?.cancel()
+        _editorState.value = _editorState.value?.copy(
+            detailExtensionId = null,
+            detailErrorMessage = null,
+            detailUpdateError = null
+        )
+    }
+
+    fun checkForExtensionUpdate(extensionId: String) {
+        val current = _editorState.value ?: return
+        val cleanBaseId = extensionId.trim().substringBefore('@')
+        val baseLower = cleanBaseId.lowercase()
+        val ns = cleanBaseId.substringBefore('.')
+        val name = cleanBaseId.substringAfter('.', "")
+        if (ns.isBlank() || name.isBlank()) return
+
+        val installedVersion = current.diskExtensions
+            .firstOrNull { ExtensionSyncManager.baseIdLower(it.id) == baseLower }?.version
+            ?: current.selectedExtensions
+                .firstOrNull { ExtensionSyncManager.baseIdLower(it.id) == baseLower }?.version
+                .orEmpty()
+
+        updateCheckJob?.cancel()
+        _editorState.value = current.copy(
+            isCheckingUpdate = true,
+            detailUpdateChecked = false,
+            detailUpdateResult = null,
+            detailUpdateError = null
+        )
+
+        updateCheckJob = viewModelScope.launch {
+            val result = openVsxClient.fetchDetail(ns, name, version = null)
+            if (!isActive || _editorState.value?.detailExtensionId != cleanBaseId) return@launch
+            val latest = _editorState.value ?: return@launch
+
+            result.fold(
+                onSuccess = { remote ->
+                    val newerAvailable = remote != null &&
+                        remote.version.isNotBlank() &&
+                        (installedVersion.isBlank() || OpenVsxClient.compareVersions(remote.version, installedVersion) > 0)
+                    _editorState.value = latest.copy(
+                        isCheckingUpdate = false,
+                        detailUpdateChecked = true,
+                        detailMetadata = remote ?: latest.detailMetadata,
+                        detailUpdateResult = if (newerAvailable) remote else null,
+                        detailUpdateError = null
+                    )
+                },
+                onFailure = { err ->
+                    _editorState.value = latest.copy(
+                        isCheckingUpdate = false,
+                        detailUpdateChecked = false,
+                        detailUpdateError = err.message ?: "Failed to check for updates."
+                    )
+                }
+            )
+        }
+    }
+
+    fun applyExtensionUpdate(remote: OpenVsxSearchResult) {
+        val current = _editorState.value ?: return
+        val key = ExtensionSyncManager.baseIdLower(remote.id)
+        val updatedList = current.selectedExtensions.map { ext ->
+            if (ExtensionSyncManager.baseIdLower(ext.id) == key) {
+                ext.copy(
+                    id = if (remote.version.isNotBlank()) "${remote.id}@${remote.version}" else remote.id,
+                    name = remote.displayName.ifBlank { ext.name },
+                    version = remote.version,
+                    sizeBytes = remote.sizeBytes ?: ext.sizeBytes,
+                    inDesiredSet = true,
+                    isInstalled = false
+                )
+            } else {
+                ext
+            }
+        }
+        _editorState.value = current.copy(
+            selectedExtensions = updatedList,
+            detailUpdateResult = null,
+            detailUpdateChecked = true
         )
     }
 
@@ -441,18 +974,15 @@ class HubViewModel @JvmOverloads constructor(
         }
     }
 
-    private fun filterOutSelected(
-        results: List<OpenVsxSearchResult>,
-        selected: List<SelectedExtension>
-    ): List<OpenVsxSearchResult> {
-        if (results.isEmpty() || selected.isEmpty()) return results
-        val selectedKeys = selected.map { ExtensionSyncManager.baseIdLower(it.id) }.toSet()
-        return results.filterNot { ExtensionSyncManager.baseIdLower(it.id) in selectedKeys }
-    }
-
     private fun stopExtensionBackgroundTasks() {
         searchJob?.cancel()
         searchJob = null
+        loadMoreJob?.cancel()
+        loadMoreJob = null
+        detailJob?.cancel()
+        detailJob = null
+        updateCheckJob?.cancel()
+        updateCheckJob = null
         searchGeneration++
         metadataJobs.values.forEach { it.cancel() }
         metadataJobs.clear()
@@ -468,6 +998,14 @@ class HubViewModel @JvmOverloads constructor(
 
     fun requestCloseEditor() {
         val current = _editorState.value ?: return
+        if (current.detailExtensionId != null) {
+            closeExtensionDetail()
+            return
+        }
+        if (current.isExtensionsManagerOpen) {
+            closeExtensionsManager()
+            return
+        }
         if (current.hasUnsavedChanges()) {
             _showDiscardDialog.value = true
         } else {
@@ -492,7 +1030,7 @@ class HubViewModel @JvmOverloads constructor(
         _editorState.value = null
     }
 
-    fun saveEditor(context: Context): Boolean {
+    fun saveEditor(context: Context, isTargetRunning: Boolean = false): Boolean {
         val current = _editorState.value ?: return false
         val existing = InstanceStore.loadAll(context)
 
@@ -504,9 +1042,6 @@ class HubViewModel @JvmOverloads constructor(
             current.nodeMemoryMb,
             current.maxAllowedMemoryMb
         )
-        // Convert structured extension list back into the original newline-separated format.
-        val serializedExtensions = OpenVsxClient.toExtensionsString(current.selectedExtensions)
-        val (parsedExts, _) = InstanceRecord.parseAndValidateExtensions(serializedExtensions)
 
         if (nameError != null ||
             folderError != null ||
@@ -515,17 +1050,53 @@ class HubViewModel @JvmOverloads constructor(
             memoryError != null ||
             parsedMemory == null
         ) {
+            val nextExpanded = current.expandedSections.toMutableSet()
+            if (nameError != null || folderError != null) nextExpanded.add(EditorSection.GENERAL)
+            if (jsonError != null || envError != null) nextExpanded.add(EditorSection.ENVIRONMENT)
+            if (memoryError != null) nextExpanded.add(EditorSection.PERFORMANCE)
             _editorState.value = current.copy(
                 nameError = nameError,
                 startFolderError = folderError,
                 settingsJsonError = jsonError,
                 envVarsError = envError,
-                nodeMemoryError = memoryError
+                nodeMemoryError = memoryError,
+                expandedSections = nextExpanded
             )
             return false
         }
 
         val targetId = current.editingId ?: UUID.randomUUID().toString()
+        val manifestToSave = current.selectedExtensions
+            .filter { it.inDesiredSet || it.isInstalled }
+            .distinctBy { ExtensionSyncManager.baseIdLower(it.id) }
+            .map { ext ->
+                val baseId = ext.id.trim().substringBefore('@')
+                val ver = ext.version.trim().ifBlank { ext.id.substringAfter('@', "").trim() }
+                ManagedExtension(
+                    id = baseId,
+                    version = ver,
+                    enabled = ext.enabled,
+                    name = ext.name.ifBlank { baseId },
+                    sizeBytes = ext.sizeBytes
+                )
+            }
+        val legacySpecs = manifestToSave.map {
+            if (it.version.isNotBlank()) "${it.id}@${it.version}" else it.id
+        }
+
+        // Remove deleted extension folders from disk immediately when stopped (or keep queued for reconcile if running)
+        if (!isTargetRunning && current.editingId != null && current.deletedExtensionIds.isNotEmpty()) {
+            val existingRec = existing.firstOrNull { it.id == targetId }
+            if (existingRec != null) {
+                val paths = runCatching { InstanceStore.resolvePaths(context, existingRec) }.getOrNull()
+                if (paths != null) {
+                    for (delId in current.deletedExtensionIds) {
+                        ExtensionInstaller.removeExtensionFromDisk(paths.extensionsDir, delId)
+                    }
+                }
+            }
+        }
+
         _instances.value = InstanceStore.updateUserFields(
             context = context,
             id = targetId,
@@ -535,7 +1106,10 @@ class HubViewModel @JvmOverloads constructor(
                 settingsJson = normalizedJson,
                 envVars = parsedEnv,
                 nodeMemoryMb = parsedMemory,
-                preinstalledExtensions = parsedExts
+                preinstalledExtensions = legacySpecs,
+                extensionsManifest = manifestToSave,
+                deletedExtensionIds = current.deletedExtensionIds,
+                pendingEnablementOverrides = current.pendingEnablementOverrides
             )
         )
         stopExtensionBackgroundTasks()

@@ -22,11 +22,18 @@ class EditorWebView(context: Context) : WebView(context) {
 }
 
 /**
- * Builds local loading and diagnostic error HTML pages rendered inside the workbench WebView.
+ * Builds local loading, extension-reconcile prompt, and diagnostic error HTML pages
+ * rendered inside the workbench WebView.
  */
 internal object WorkbenchHtmlRenderer {
 
-    fun buildLoadingHtml(context: Context, instanceName: String, message: String): String {
+    fun buildLoadingHtml(
+        context: Context,
+        instanceName: String,
+        message: String,
+        progressFraction: Float? = null,
+        detail: String = ""
+    ): String {
         val bgColor = ThemeColorHelper.getLastPageColor(context)
         val isLight = ThemeColorHelper.isLightColor(bgColor)
         val palette = if (isLight) LightHubColors else DarkHubColors
@@ -35,6 +42,11 @@ internal object WorkbenchHtmlRenderer {
         val bodyColor = ThemeColorHelper.toCssHex(palette.secondaryText.toArgb())
         val ringTrack = ThemeColorHelper.toCssHex(palette.outline.toArgb())
         val accentHex = ThemeColorHelper.toCssHex(palette.accent.toArgb())
+
+        val initialPct = progressFraction?.let { (it * 100f).toInt().coerceIn(0, 100) }
+        val barClass = if (initialPct != null) "bar-fill" else "bar-fill indeterminate"
+        val barWidthStyle = if (initialPct != null) "width: ${initialPct}%;" else ""
+        val pctLabel = if (initialPct != null) "${initialPct}%" else ""
 
         return """
             <!DOCTYPE html>
@@ -55,23 +67,33 @@ internal object WorkbenchHtmlRenderer {
                         width: 100vw;
                         overflow: hidden;
                         user-select: none;
+                        padding: 0 24px;
                     }
                     .spinner {
-                        width: 44px;
-                        height: 44px;
+                        width: 40px;
+                        height: 40px;
                         border: 3px solid $ringTrack;
                         border-radius: 50%;
                         border-top-color: $accentHex;
                         animation: spin 0.9s cubic-bezier(0.6, 0.2, 0.4, 0.8) infinite;
-                        margin-bottom: 24px;
+                        margin-bottom: 20px;
                     }
                     @keyframes spin {
                         to { transform: rotate(360deg); }
+                    }
+                    @keyframes indeterminate {
+                        0% { transform: translateX(-100%); }
+                        100% { transform: translateX(350%); }
                     }
                     @media (prefers-reduced-motion: reduce) {
                         .spinner {
                             animation: none;
                             border-color: $accentHex;
+                        }
+                        .bar-fill.indeterminate {
+                            animation: none;
+                            width: 100%;
+                            transform: none;
                         }
                     }
                     .title {
@@ -80,20 +102,201 @@ internal object WorkbenchHtmlRenderer {
                         color: $titleColor;
                         margin-bottom: 8px;
                         letter-spacing: -0.2px;
+                        text-align: center;
                     }
                     .status {
                         font-size: 14px;
-                        color: $bodyColor;
+                        color: $titleColor;
                         text-align: center;
-                        padding: 0 24px;
                         line-height: 1.4;
+                        margin-bottom: 14px;
+                        max-width: 340px;
+                    }
+                    .bar-track {
+                        width: 100%;
+                        max-width: 300px;
+                        height: 6px;
+                        background-color: $ringTrack;
+                        border-radius: 999px;
+                        overflow: hidden;
+                        margin-bottom: 10px;
+                    }
+                    .bar-fill {
+                        height: 100%;
+                        background-color: $accentHex;
+                        border-radius: 999px;
+                        transition: width 120ms ease-out;
+                    }
+                    .bar-fill.indeterminate {
+                        width: 35%;
+                        animation: indeterminate 1.3s ease-in-out infinite;
+                    }
+                    .meta-row {
+                        display: flex;
+                        justify-content: space-between;
+                        align-items: center;
+                        width: 100%;
+                        max-width: 300px;
+                        font-size: 12px;
+                        color: $bodyColor;
+                        min-height: 16px;
+                    }
+                    .pct {
+                        font-variant-numeric: tabular-nums;
+                        font-weight: 600;
+                        color: $accentHex;
                     }
                 </style>
             </head>
             <body>
                 <div class="spinner" aria-hidden="true"></div>
                 <div class="title">${escapeHtml(instanceName)}</div>
-                <div class="status">${escapeHtml(message)}</div>
+                <div id="stage-status" class="status">${escapeHtml(message)}</div>
+                <div class="bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+                    <div id="stage-fill" class="$barClass" style="$barWidthStyle"></div>
+                </div>
+                <div class="meta-row">
+                    <span id="stage-detail">${escapeHtml(detail)}</span>
+                    <span id="stage-pct" class="pct">${escapeHtml(pctLabel)}</span>
+                </div>
+                <script>
+                    window.__vscodiumUpdateLoadingProgress = function(stage, pct, detail) {
+                        var statusEl = document.getElementById('stage-status');
+                        var fillEl = document.getElementById('stage-fill');
+                        var detailEl = document.getElementById('stage-detail');
+                        var pctEl = document.getElementById('stage-pct');
+                        if (statusEl && typeof stage === 'string') statusEl.textContent = stage;
+                        if (detailEl) detailEl.textContent = detail || '';
+                        if (fillEl) {
+                            if (typeof pct === 'number' && !isNaN(pct) && pct >= 0) {
+                                var clamped = Math.max(0, Math.min(100, Math.round(pct)));
+                                fillEl.className = 'bar-fill';
+                                fillEl.style.width = clamped + '%';
+                                if (pctEl) pctEl.textContent = clamped + '%';
+                            } else {
+                                fillEl.className = 'bar-fill indeterminate';
+                                fillEl.style.width = '';
+                                if (pctEl) pctEl.textContent = '';
+                            }
+                        }
+                    };
+                </script>
+            </body>
+            </html>
+        """.trimIndent()
+    }
+
+    fun buildReconcileErrorHtml(
+        extensionName: String,
+        message: String,
+        isOffline: Boolean = false,
+        isRateLimited: Boolean = false,
+        isLightTheme: Boolean = false
+    ): String {
+        val palette = if (isLightTheme) LightHubColors else DarkHubColors
+        val bgHex = ThemeColorHelper.toCssHex(palette.background.toArgb())
+        val surfaceHex = ThemeColorHelper.toCssHex(palette.surface.toArgb())
+        val fieldHex = ThemeColorHelper.toCssHex(palette.field.toArgb())
+        val outlineHex = ThemeColorHelper.toCssHex(palette.outline.toArgb())
+        val textHex = ThemeColorHelper.toCssHex(palette.text.toArgb())
+        val secondaryHex = ThemeColorHelper.toCssHex(palette.secondaryText.toArgb())
+        val accentHex = ThemeColorHelper.toCssHex(palette.accent.toArgb())
+        val onAccentHex = ThemeColorHelper.toCssHex(palette.onAccent.toArgb())
+        val dangerHex = ThemeColorHelper.toCssHex(palette.danger.toArgb())
+
+        val hint = when {
+            isOffline -> "No internet connection detected. Check connectivity to install or skip this extension."
+            isRateLimited -> "Open VSX rate limit reached (HTTP 429). Wait briefly before retrying, or skip for now."
+            else -> "Unable to install this extension before launch."
+        }
+
+        return """
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+                <style>
+                    * { box-sizing: border-box; margin: 0; padding: 0; }
+                    body {
+                        background-color: $bgHex;
+                        color: $textHex;
+                        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                        display: flex;
+                        flex-direction: column;
+                        align-items: center;
+                        justify-content: center;
+                        min-height: 100vh;
+                        padding: 24px 16px;
+                    }
+                    .card {
+                        background: $surfaceHex;
+                        border: 1px solid $outlineHex;
+                        border-radius: 12px;
+                        padding: 20px;
+                        max-width: 520px;
+                        width: 100%;
+                    }
+                    .title {
+                        color: $dangerHex;
+                        font-size: 18px;
+                        font-weight: 600;
+                        margin-bottom: 8px;
+                    }
+                    .hint {
+                        font-size: 13px;
+                        color: $textHex;
+                        margin-bottom: 10px;
+                        line-height: 1.4;
+                    }
+                    .message {
+                        font-size: 13px;
+                        color: $secondaryHex;
+                        margin-bottom: 20px;
+                        line-height: 1.4;
+                        word-break: break-word;
+                    }
+                    .actions {
+                        display: flex;
+                        flex-wrap: wrap;
+                        gap: 10px;
+                    }
+                    .btn {
+                        display: inline-flex;
+                        align-items: center;
+                        justify-content: center;
+                        min-height: 48px;
+                        background-color: $accentHex;
+                        color: $onAccentHex;
+                        text-decoration: none;
+                        padding: 10px 18px;
+                        border-radius: 20px;
+                        font-size: 14px;
+                        font-weight: 600;
+                    }
+                    .btn-secondary {
+                        background-color: $fieldHex;
+                        border: 1px solid $outlineHex;
+                        color: $textHex;
+                    }
+                    .btn-danger {
+                        background-color: transparent;
+                        border: 1px solid $outlineHex;
+                        color: $dangerHex;
+                    }
+                    .btn:active { opacity: 0.85; }
+                </style>
+            </head>
+            <body>
+                <div class="card">
+                    <div class="title">Extension install failed: ${escapeHtml(extensionName)}</div>
+                    <div class="hint">${escapeHtml(hint)}</div>
+                    <div class="message">${escapeHtml(message)}</div>
+                    <div class="actions">
+                        <a href="vscodium://reconcile_retry" class="btn" role="button">Retry</a>
+                        <a href="vscodium://reconcile_skip" class="btn btn-secondary" role="button">Skip</a>
+                        <a href="vscodium://reconcile_cancel" class="btn btn-danger" role="button">Cancel</a>
+                    </div>
+                </div>
             </body>
             </html>
         """.trimIndent()

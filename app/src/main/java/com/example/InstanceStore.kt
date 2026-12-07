@@ -166,7 +166,10 @@ object InstanceStore {
         val settingsJson: String?,
         val envVars: Map<String, String>,
         val nodeMemoryMb: Int,
-        val preinstalledExtensions: List<String>
+        val preinstalledExtensions: List<String>,
+        val extensionsManifest: List<ManagedExtension>? = null,
+        val deletedExtensionIds: List<String> = emptyList(),
+        val pendingEnablementOverrides: Map<String, Boolean>? = null
     )
 
     /**
@@ -196,6 +199,24 @@ object InstanceStore {
                 val startFolderChanged = normalizedNewStart != normalizedPrevStart
                 val nextEpoch = if (startFolderChanged) existing.folderEpoch + 1 else existing.folderEpoch
                 val nextActive = if (startFolderChanged) null else existing.activeFolder
+
+                val nextManifest = patch.extensionsManifest ?: deriveManifestFromSpecs(
+                    specs = patch.preinstalledExtensions,
+                    existingManifest = existing.effectiveManifest()
+                )
+                val nextLegacyExts = if (patch.preinstalledExtensions.isNotEmpty() || patch.extensionsManifest == null) {
+                    patch.preinstalledExtensions
+                } else {
+                    nextManifest.map { if (it.version.isNotBlank()) "${it.id}@${it.version}" else it.id }
+                }
+                val manifestLowerSet = nextManifest.map { it.baseIdLower() }.toSet()
+                val nextDeleted = (existing.deletedExtensionIds + patch.deletedExtensionIds)
+                    .map { it.trim().substringBefore('@').lowercase() }
+                    .filter { it.isNotEmpty() && it !in manifestLowerSet }
+                    .distinct()
+                val nextPendingEnable = (patch.pendingEnablementOverrides ?: existing.pendingEnablementOverrides)
+                    .filterKeys { it in manifestLowerSet }
+
                 val next = existing.copy(
                     name = normalizedName,
                     startFolder = normalizedNewStart,
@@ -204,7 +225,10 @@ object InstanceStore {
                     settingsJson = patch.settingsJson,
                     envVars = patch.envVars,
                     nodeMemoryMb = patch.nodeMemoryMb,
-                    preinstalledExtensions = patch.preinstalledExtensions
+                    preinstalledExtensions = nextLegacyExts,
+                    extensionsManifest = nextManifest,
+                    deletedExtensionIds = nextDeleted,
+                    pendingEnablementOverrides = nextPendingEnable
                 )
                 current[idx] = next
                 if (startFolderChanged) {
@@ -212,6 +236,16 @@ object InstanceStore {
                 }
                 next
             } else {
+                val nextManifest = patch.extensionsManifest ?: deriveManifestFromSpecs(
+                    specs = patch.preinstalledExtensions,
+                    existingManifest = emptyList()
+                )
+                val nextLegacyExts = if (patch.preinstalledExtensions.isNotEmpty() || patch.extensionsManifest == null) {
+                    patch.preinstalledExtensions
+                } else {
+                    nextManifest.map { if (it.version.isNotBlank()) "${it.id}@${it.version}" else it.id }
+                }
+                val manifestLowerSet = nextManifest.map { it.baseIdLower() }.toSet()
                 val created = InstanceRecord(
                     id = id,
                     name = normalizedName,
@@ -221,7 +255,14 @@ object InstanceStore {
                     settingsJson = patch.settingsJson,
                     envVars = patch.envVars,
                     nodeMemoryMb = patch.nodeMemoryMb,
-                    preinstalledExtensions = patch.preinstalledExtensions
+                    preinstalledExtensions = nextLegacyExts,
+                    extensionsManifest = nextManifest,
+                    deletedExtensionIds = patch.deletedExtensionIds
+                        .map { it.trim().substringBefore('@').lowercase() }
+                        .filter { it.isNotEmpty() && it !in manifestLowerSet }
+                        .distinct(),
+                    pendingEnablementOverrides = (patch.pendingEnablementOverrides ?: emptyMap())
+                        .filterKeys { it in manifestLowerSet }
                 )
                 current.add(created)
                 created
@@ -230,6 +271,121 @@ object InstanceStore {
             writeStoreAtomicLocked(context, current)
             Log.d(TAG, "updateUserFields($id): epoch=${updatedRecord.folderEpoch}, start=${updatedRecord.startFolder}, active=${updatedRecord.activeFolder?.path}")
             return current
+        }
+    }
+
+    private fun deriveManifestFromSpecs(
+        specs: List<String>,
+        existingManifest: List<ManagedExtension>
+    ): List<ManagedExtension> {
+        val existingByLower = existingManifest.associateBy { it.baseIdLower() }
+        val out = mutableListOf<ManagedExtension>()
+        val seen = mutableSetOf<String>()
+        for (raw in specs) {
+            val parsed = ManagedExtension.fromLegacySpec(raw) ?: continue
+            val key = parsed.baseIdLower()
+            if (!seen.add(key)) continue
+            val prev = existingByLower[key]
+            out.add(
+                if (prev != null) {
+                    prev.copy(
+                        version = parsed.version.ifBlank { prev.version }
+                    )
+                } else {
+                    parsed
+                }
+            )
+        }
+        return out
+    }
+
+    fun updateExtensionState(
+        context: Context,
+        id: String,
+        manifest: List<ManagedExtension>,
+        deletedExtensionIds: List<String>? = null,
+        pendingEnablementOverrides: Map<String, Boolean>? = null
+    ): InstanceRecord? {
+        if (!InstanceRecord.isValidUuid(id)) return null
+        synchronized(lock) {
+            ensureMigratedLocked(context)
+            val current = readStoreLocked(context).toMutableList()
+            val idx = current.indexOfFirst { it.id == id }
+            if (idx < 0) return null
+            val existing = current[idx]
+            val dedupedManifest = manifest.distinctBy { it.baseIdLower() }
+            val manifestLower = dedupedManifest.map { it.baseIdLower() }.toSet()
+            val nextDeleted = (deletedExtensionIds ?: existing.deletedExtensionIds)
+                .map { it.trim().substringBefore('@').lowercase() }
+                .filter { it.isNotEmpty() && it !in manifestLower }
+                .distinct()
+            val nextPending = (pendingEnablementOverrides ?: existing.pendingEnablementOverrides)
+                .mapKeys { it.key.trim().substringBefore('@').lowercase() }
+                .filterKeys { it.isNotEmpty() && it in manifestLower }
+            val nextLegacy = dedupedManifest.map {
+                if (it.version.isNotBlank()) "${it.id}@${it.version}" else it.id
+            }
+            val updated = existing.copy(
+                preinstalledExtensions = nextLegacy,
+                extensionsManifest = dedupedManifest,
+                deletedExtensionIds = nextDeleted,
+                pendingEnablementOverrides = nextPending
+            )
+            current[idx] = updated
+            writeStoreAtomicLocked(context, current)
+            return updated
+        }
+    }
+
+    fun applyIdeDisabledExtensions(
+        context: Context,
+        id: String,
+        disabledBaseIdsLower: Set<String>
+    ): InstanceRecord? {
+        if (!InstanceRecord.isValidUuid(id)) return null
+        val normalizedDisabled = disabledBaseIdsLower.map { it.trim().substringBefore('@').lowercase() }.toSet()
+        synchronized(lock) {
+            ensureMigratedLocked(context)
+            val current = readStoreLocked(context).toMutableList()
+            val idx = current.indexOfFirst { it.id == id }
+            if (idx < 0) return null
+            val existing = current[idx]
+            var changed = false
+            val pendingMap = existing.pendingEnablementOverrides
+                .mapKeys { it.key.trim().substringBefore('@').lowercase() }
+            val updatedManifest = existing.effectiveManifest().map { ext ->
+                val pendingOverride = pendingMap[ext.baseIdLower()]
+                val shouldBeEnabled = pendingOverride ?: (ext.baseIdLower() !in normalizedDisabled)
+                if (ext.enabled != shouldBeEnabled) {
+                    changed = true
+                    ext.copy(enabled = shouldBeEnabled)
+                } else {
+                    ext
+                }
+            }
+            if (!changed) {
+                return existing
+            }
+            val updated = existing.copy(
+                extensionsManifest = updatedManifest
+            )
+            current[idx] = updated
+            writeStoreAtomicLocked(context, current)
+            return updated
+        }
+    }
+
+    fun markPendingEnablementSynced(context: Context, id: String) {
+        if (!InstanceRecord.isValidUuid(id)) return
+        synchronized(lock) {
+            ensureMigratedLocked(context)
+            val current = readStoreLocked(context).toMutableList()
+            val idx = current.indexOfFirst { it.id == id }
+            if (idx < 0) return
+            val existing = current[idx]
+            if (existing.pendingEnablementOverrides.isEmpty()) return
+            current[idx] = existing.copy(pendingEnablementOverrides = emptyMap())
+            writeStoreAtomicLocked(context, current)
         }
     }
 

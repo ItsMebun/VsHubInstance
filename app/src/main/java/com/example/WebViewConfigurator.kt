@@ -40,6 +40,7 @@ object WebViewConfigurator {
     const val THEME_JS_INTERFACE_NAME = "VSCodiumThemeBridge"
     const val DRAWER_JS_INTERFACE_NAME = "VSCodiumDrawerBridge"
     const val IMPORT_JS_INTERFACE_NAME = "VSCodiumImportBridge"
+    const val EXTENSION_JS_INTERFACE_NAME = "VSCodiumExtensionBridge"
 
     interface FileChooserHandler {
         fun onShowFileChooser(
@@ -79,6 +80,17 @@ object WebViewConfigurator {
     interface ImportActionHandler {
         fun onRequestImportFiles()
         fun onRequestImportFolder()
+    }
+
+    interface ExtensionEnablementHandler {
+        fun onIdeDisabledExtensionsChanged(disabledBaseIdsLower: Set<String>)
+        fun onPendingEnablementSynced()
+    }
+
+    interface ReconcileActionHandler {
+        fun onReconcileRetry()
+        fun onReconcileSkip()
+        fun onReconcileCancel()
     }
 
     class ThemeColorBridge(
@@ -147,6 +159,66 @@ object WebViewConfigurator {
         }
     }
 
+    class ExtensionEnablementBridge(
+        private val bridgeToken: String,
+        private val handler: ExtensionEnablementHandler
+    ) {
+        @JavascriptInterface
+        fun notifyDisabledExtensions(authToken: String?, disabledJson: String?) {
+            if (!isAuthorized(authToken)) return
+            handler.onIdeDisabledExtensionsChanged(parseDisabledExtensionIds(disabledJson))
+        }
+
+        @JavascriptInterface
+        fun notifyPendingSynced(authToken: String?) {
+            if (!isAuthorized(authToken)) return
+            handler.onPendingEnablementSynced()
+        }
+
+        internal fun isAuthorized(authToken: String?): Boolean {
+            if (authToken.isNullOrEmpty() || authToken.length != bridgeToken.length) return false
+            var diff = 0
+            for (i in bridgeToken.indices) {
+                diff = diff or (authToken[i].code xor bridgeToken[i].code)
+            }
+            return diff == 0
+        }
+    }
+
+    internal fun parseDisabledExtensionIds(rawJson: String?): Set<String> {
+        val raw = rawJson?.trim().orEmpty()
+        if (raw.isEmpty() || raw == "null" || raw == "undefined") return emptySet()
+        return try {
+            val arr = org.json.JSONArray(raw)
+            val out = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                when (val item = arr.opt(i)) {
+                    is JSONObject -> {
+                        val id = item.optString("id", "").trim().substringBefore('@').lowercase()
+                        if (id.isNotEmpty()) out.add(id)
+                    }
+                    is String -> {
+                        val id = item.trim().substringBefore('@').lowercase()
+                        if (id.isNotEmpty()) out.add(id)
+                    }
+                }
+            }
+            out
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    internal fun buildPendingOverridesJson(overrides: Map<String, Boolean>): String {
+        if (overrides.isEmpty()) return "{}"
+        val obj = JSONObject()
+        for ((k, v) in overrides) {
+            val baseLower = k.trim().substringBefore('@').lowercase()
+            if (baseLower.isNotEmpty()) obj.put(baseLower, v)
+        }
+        return obj.toString()
+    }
+
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     fun configure(
         webView: WebView,
@@ -162,7 +234,9 @@ object WebViewConfigurator {
         pageFinishedHandler: PageFinishedHandler? = null,
         isAppInitiatedNavigation: (() -> Boolean)? = null,
         workbenchPortProvider: (() -> Int)? = null,
-        importActionBridge: ImportActionBridge? = null
+        importActionBridge: ImportActionBridge? = null,
+        extensionEnablementBridge: ExtensionEnablementBridge? = null,
+        reconcileActionHandler: ReconcileActionHandler? = null
     ) {
         val context = webView.context
 
@@ -220,6 +294,9 @@ object WebViewConfigurator {
         if (importActionBridge != null) {
             webView.addJavascriptInterface(importActionBridge, IMPORT_JS_INTERFACE_NAME)
         }
+        if (extensionEnablementBridge != null) {
+            webView.addJavascriptInterface(extensionEnablementBridge, EXTENSION_JS_INTERFACE_NAME)
+        }
 
         installResponsiveDocumentStartScript(webView)
         installPlainTextThemeScript(webView)
@@ -236,6 +313,18 @@ object WebViewConfigurator {
                         }
                         url.host == "copy_diagnostics" || url.path?.contains("copy_diagnostics") == true -> {
                             diagnosticCopyHandler?.onCopyDiagnostics()
+                            return true
+                        }
+                        url.host == "reconcile_retry" || url.path?.contains("reconcile_retry") == true -> {
+                            reconcileActionHandler?.onReconcileRetry()
+                            return true
+                        }
+                        url.host == "reconcile_skip" || url.path?.contains("reconcile_skip") == true -> {
+                            reconcileActionHandler?.onReconcileSkip()
+                            return true
+                        }
+                        url.host == "reconcile_cancel" || url.path?.contains("reconcile_cancel") == true -> {
+                            reconcileActionHandler?.onReconcileCancel()
                             return true
                         }
                     }
@@ -588,6 +677,170 @@ object WebViewConfigurator {
             WebViewCompat.addDocumentStartJavaScript(webView, script, allowedOrigins)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to install theme & preconnect document-start script", e)
+        }
+    }
+
+    /**
+     * Installs a document-start IndexedDB bridge on the workbench origin that synchronizes
+     * VSCodium's `vscode-web-state-db-global` / `ItemTable["extensionsIdentifiers/disabled"]`
+     * two-way with [InstanceRecord.extensionsManifest] and [InstanceRecord.pendingEnablementOverrides].
+     */
+    fun installExtensionEnablementSyncScript(
+        webView: WebView,
+        port: Int,
+        bridgeToken: String,
+        pendingOverrides: Map<String, Boolean>
+    ) {
+        if (port <= 0 || bridgeToken.isBlank()) return
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
+
+        val quotedToken = JSONObject.quote(bridgeToken)
+        val pendingJson = buildPendingOverridesJson(pendingOverrides)
+        val quotedPending = JSONObject.quote(pendingJson)
+        val script = """
+            (function() {
+                if (window.top !== window) return;
+                if (window.__vscodiumExtSyncInstalled) return;
+                window.__vscodiumExtSyncInstalled = true;
+
+                var bridgeToken = $quotedToken;
+                var KEY = 'extensionsIdentifiers/disabled';
+                var DB_NAME = 'vscode-web-state-db-global';
+                var STORE = 'ItemTable';
+                var pendingOverrides = {};
+                try { pendingOverrides = JSON.parse($quotedPending || '{}') || {}; } catch (_) { pendingOverrides = {}; }
+                var hasPending = Object.keys(pendingOverrides).length > 0;
+                var pendingApplied = false;
+
+                function getBridge() {
+                    return window.$EXTENSION_JS_INTERFACE_NAME;
+                }
+
+                function parseDisabledArray(raw) {
+                    if (!raw) return [];
+                    try {
+                        var arr = (typeof raw === 'string') ? JSON.parse(raw) : raw;
+                        return Array.isArray(arr) ? arr : [];
+                    } catch (_) {
+                        return [];
+                    }
+                }
+
+                function applyPendingOverrides(currentArr) {
+                    var byLower = Object.create(null);
+                    for (var i = 0; i < currentArr.length; i++) {
+                        var item = currentArr[i];
+                        var rawId = (item && typeof item === 'object') ? item.id : (typeof item === 'string' ? item : '');
+                        if (!rawId) continue;
+                        var key = String(rawId).split('@')[0].toLowerCase();
+                        byLower[key] = (item && typeof item === 'object') ? item : { id: rawId };
+                    }
+                    var overrideKeys = Object.keys(pendingOverrides);
+                    for (var j = 0; j < overrideKeys.length; j++) {
+                        var extKey = overrideKeys[j];
+                        var enabled = !!pendingOverrides[extKey];
+                        if (enabled) {
+                            delete byLower[extKey];
+                        } else if (!byLower[extKey]) {
+                            byLower[extKey] = { id: extKey };
+                        }
+                    }
+                    var result = [];
+                    var keys = Object.keys(byLower);
+                    for (var k = 0; k < keys.length; k++) {
+                        result.push(byLower[keys[k]]);
+                    }
+                    return result;
+                }
+
+                function notifyDisabled(rawOrArray) {
+                    var b = getBridge();
+                    if (!b || typeof b.notifyDisabledExtensions !== 'function') return;
+                    try {
+                        var json = (typeof rawOrArray === 'string') ? rawOrArray : JSON.stringify(rawOrArray || []);
+                        b.notifyDisabledExtensions(bridgeToken, json);
+                    } catch (_) {}
+                }
+
+                // Patch IDBObjectStore.prototype.put and .delete for live UI toggle writes
+                if (typeof IDBObjectStore !== 'undefined' && !IDBObjectStore.prototype.__vscExtPatched) {
+                    IDBObjectStore.prototype.__vscExtPatched = true;
+                    var origPut = IDBObjectStore.prototype.put;
+                    IDBObjectStore.prototype.put = function(value, key) {
+                        try {
+                            if (this && this.name === STORE && key === KEY &&
+                                this.transaction && this.transaction.db && this.transaction.db.name === DB_NAME) {
+                                notifyDisabled(value);
+                            }
+                        } catch (_) {}
+                        return origPut.apply(this, arguments);
+                    };
+                    var origDelete = IDBObjectStore.prototype.delete;
+                    IDBObjectStore.prototype.delete = function(key) {
+                        try {
+                            if (this && this.name === STORE && key === KEY &&
+                                this.transaction && this.transaction.db && this.transaction.db.name === DB_NAME) {
+                                notifyDisabled('[]');
+                            }
+                        } catch (_) {}
+                        return origDelete.apply(this, arguments);
+                    };
+                }
+
+                // Patch indexedDB.open so capture-phase success listener queues our readwrite patch
+                // BEFORE VSCodium's BrowserStorageService readonly transaction runs (IndexedDB FIFO).
+                if (window.indexedDB && typeof window.indexedDB.open === 'function' && !window.indexedDB.__vscExtOpenPatched) {
+                    window.indexedDB.__vscExtOpenPatched = true;
+                    var origOpen = window.indexedDB.open.bind(window.indexedDB);
+                    window.indexedDB.open = function(name, version) {
+                        var req = (arguments.length > 1) ? origOpen(name, version) : origOpen(name);
+                        if (name === DB_NAME && req && typeof req.addEventListener === 'function') {
+                            req.addEventListener('success', function() {
+                                try {
+                                    var db = req.result;
+                                    if (!db || !db.objectStoreNames || !db.objectStoreNames.contains(STORE)) return;
+                                    if (hasPending && !pendingApplied) {
+                                        pendingApplied = true;
+                                        var tx = db.transaction(STORE, 'readwrite');
+                                        var store = tx.objectStore(STORE);
+                                        var getReq = store.get(KEY);
+                                        getReq.onsuccess = function() {
+                                            try {
+                                                var merged = applyPendingOverrides(parseDisabledArray(getReq.result));
+                                                var serialized = JSON.stringify(merged);
+                                                store.put(serialized, KEY);
+                                                notifyDisabled(serialized);
+                                                var b = getBridge();
+                                                if (b && typeof b.notifyPendingSynced === 'function') {
+                                                    b.notifyPendingSynced(bridgeToken);
+                                                }
+                                            } catch (_) {}
+                                        };
+                                    } else {
+                                        var rtx = db.transaction(STORE, 'readonly');
+                                        var rstore = rtx.objectStore(STORE);
+                                        var rget = rstore.get(KEY);
+                                        rget.onsuccess = function() {
+                                            notifyDisabled(parseDisabledArray(rget.result));
+                                        };
+                                    }
+                                } catch (_) {}
+                            }, true);
+                        }
+                        return req;
+                    };
+                }
+            })();
+        """.trimIndent()
+
+        val allowedOrigins = setOf(
+            "http://127.0.0.1:$port",
+            "http://localhost:$port"
+        )
+        try {
+            WebViewCompat.addDocumentStartJavaScript(webView, script, allowedOrigins)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to install extension enablement sync document-start script", e)
         }
     }
 

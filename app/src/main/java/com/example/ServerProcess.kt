@@ -29,7 +29,8 @@ class ServerProcess(
     private val onError: (message: String) -> Unit,
     private val onStatus: ((attempt: Int, maxAttempts: Int, message: String) -> Unit)? = null,
     private val instance: InstanceRecord? = null,
-    private val onPortAssigned: ((Int) -> Unit)? = null
+    private val onPortAssigned: ((Int) -> Unit)? = null,
+    private val includeCliExtensionInstalls: Boolean = true
 ) {
     companion object {
         const val TAG = "ServerProcess"
@@ -53,7 +54,8 @@ class ServerProcess(
             port: Int,
             tokenFile: File,
             instance: InstanceRecord?,
-            logWarning: ((String) -> Unit)? = null
+            logWarning: ((String) -> Unit)? = null,
+            includeCliExtensionInstalls: Boolean = true
         ): List<String> {
             val cmd = mutableListOf(
                 nodeExecutable.absolutePath,
@@ -82,14 +84,16 @@ class ServerProcess(
                 null -> Unit
             }
 
-            val extensions = instance?.preinstalledExtensions.orEmpty()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-            if (extensions.isNotEmpty()) {
-                // In out/server-main.js, passing --install-extension exits after CLI install unless --start-server is also set.
-                cmd.add("--start-server")
-                for (extId in extensions) {
-                    cmd.add("--install-extension=$extId")
+            if (includeCliExtensionInstalls) {
+                val extensions = instance?.preinstalledExtensions.orEmpty()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                if (extensions.isNotEmpty()) {
+                    // In out/server-main.js, passing --install-extension exits after CLI install unless --start-server is also set.
+                    cmd.add("--start-server")
+                    for (extId in extensions) {
+                        cmd.add("--install-extension=$extId")
+                    }
                 }
             }
 
@@ -591,7 +595,8 @@ class ServerProcess(
                     port = port,
                     tokenFile = tokenFile,
                     instance = instance,
-                    logWarning = { warn -> appendLog(warn) }
+                    logWarning = { warn -> appendLog(warn) },
+                    includeCliExtensionInstalls = includeCliExtensionInstalls
                 )
 
                 Log.i(TAG, "Spawning server on port $port (attempt $attemptNumber/${ServerRetryPolicy.MAX_RETRIES})")

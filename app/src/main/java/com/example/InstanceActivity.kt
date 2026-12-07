@@ -102,6 +102,8 @@ class InstanceActivity : ComponentActivity(),
     WebViewConfigurator.ThemeColorHandler,
     WebViewConfigurator.DrawerStateHandler,
     WebViewConfigurator.ImportActionHandler,
+    WebViewConfigurator.ExtensionEnablementHandler,
+    WebViewConfigurator.ReconcileActionHandler,
     WebViewConfigurator.PageFinishedHandler {
 
     companion object {
@@ -206,6 +208,7 @@ class InstanceActivity : ComponentActivity(),
     private var lastRemainingContentHeightPx: Int = 0
     @Volatile
     private var isSidebarDrawerOpen: Boolean = false
+    private var isShowingLoadingHtml: Boolean = false
 
     internal var showExitPrompt by mutableStateOf(false)
     internal var exitActionInFlight by mutableStateOf(false)
@@ -858,6 +861,7 @@ class InstanceActivity : ComponentActivity(),
         val themeBridge = WebViewConfigurator.ThemeColorBridge(sessionBridgeToken, this)
         val drawerBridge = WebViewConfigurator.DrawerStateBridge(sessionBridgeToken, this)
         val importBridge = WebViewConfigurator.ImportActionBridge(sessionBridgeToken, this)
+        val extensionBridge = WebViewConfigurator.ExtensionEnablementBridge(sessionBridgeToken, this)
         WebViewConfigurator.configure(
             webView = wv,
             fileChooserHandler = this,
@@ -872,7 +876,9 @@ class InstanceActivity : ComponentActivity(),
             pageFinishedHandler = this,
             isAppInitiatedNavigation = { appInitiatedNavigation },
             workbenchPortProvider = { activePort },
-            importActionBridge = importBridge
+            importActionBridge = importBridge,
+            extensionEnablementBridge = extensionBridge,
+            reconcileActionHandler = this
         )
 
         if (activePort > 0) {
@@ -886,9 +892,15 @@ class InstanceActivity : ComponentActivity(),
     private fun installPortDocumentScripts(wv: WebView, port: Int) {
         if (bridgesInstalledForPort == port || port <= 0) return
         val id = if (::instanceRecord.isInitialized) instanceRecord.id else ""
+        val pendingOverrides = if (::instanceRecord.isInitialized) {
+            instanceRecord.pendingEnablementOverrides
+        } else {
+            emptyMap()
+        }
         WebViewConfigurator.installResponsiveDocumentStartScript(wv, port, sessionBridgeToken, id)
         WebViewConfigurator.installClipboardPolyfill(wv, port, sessionBridgeToken)
         WebViewConfigurator.installThemeAndPreconnectScript(wv, port, sessionBridgeToken)
+        WebViewConfigurator.installExtensionEnablementSyncScript(wv, port, sessionBridgeToken, pendingOverrides)
         keyInjector.installDocumentStartScript(wv, port)
         bridgesInstalledForPort = port
     }
@@ -896,6 +908,7 @@ class InstanceActivity : ComponentActivity(),
     private fun loadWorkbenchIntoWebView(url: String?) {
         val target = url ?: return
         val wv = webView ?: return
+        isShowingLoadingHtml = false
         workbenchLoadStartedAtMs = System.currentTimeMillis()
         appInitiatedNavigation = true
         wv.loadUrl(target)
@@ -903,15 +916,32 @@ class InstanceActivity : ComponentActivity(),
         wv.post { appInitiatedNavigation = false }
     }
 
-    fun showLoadingPlaceholder(message: String) {
+    fun showLoadingPlaceholder(
+        message: String,
+        progressFraction: Float? = null,
+        detail: String = ""
+    ) {
+        val wv = webView ?: return
+        if (isShowingLoadingHtml && currentLoadedUrl == null) {
+            val pctArg = progressFraction?.let { (it * 100f).toInt().coerceIn(0, 100).toString() } ?: "null"
+            val stageJson = org.json.JSONObject.quote(message)
+            val detailJson = org.json.JSONObject.quote(detail)
+            wv.evaluateJavascript(
+                "window.__vscodiumUpdateLoadingProgress && window.__vscodiumUpdateLoadingProgress($stageJson, $pctArg, $detailJson);",
+                null
+            )
+            return
+        }
         val name = if (::instanceRecord.isInitialized) instanceRecord.name else getString(R.string.app_name)
-        val html = WorkbenchHtmlRenderer.buildLoadingHtml(this, name, message)
+        val html = WorkbenchHtmlRenderer.buildLoadingHtml(this, name, message, progressFraction, detail)
+        isShowingLoadingHtml = true
         appInitiatedNavigation = true
-        webView?.loadDataWithBaseURL("http://127.0.0.1/", html, "text/html", "UTF-8", null)
-        webView?.post { appInitiatedNavigation = false }
+        wv.loadDataWithBaseURL("http://127.0.0.1/", html, "text/html", "UTF-8", null)
+        wv.post { appInitiatedNavigation = false }
     }
 
     fun showErrorPage(title: String, message: String, logTail: String = "") {
+        isShowingLoadingHtml = false
         val html = WorkbenchHtmlRenderer.buildErrorHtml(
             title = title,
             message = message,
@@ -923,8 +953,54 @@ class InstanceActivity : ComponentActivity(),
         webView?.post { appInitiatedNavigation = false }
     }
 
+    fun showReconcileErrorPage(state: ServerService.ServerState.ReconcileError) {
+        isShowingLoadingHtml = false
+        val html = WorkbenchHtmlRenderer.buildReconcileErrorHtml(
+            extensionName = state.extensionName,
+            message = state.message,
+            isOffline = state.isOffline,
+            isRateLimited = state.isRateLimited,
+            isLightTheme = !ThemeColorHelper.isNightMode(this)
+        )
+        appInitiatedNavigation = true
+        webView?.loadDataWithBaseURL("http://127.0.0.1/", html, "text/html", "UTF-8", null)
+        webView?.post { appInitiatedNavigation = false }
+    }
+
+    override fun onReconcileRetry() {
+        runOnUiThread {
+            isShowingLoadingHtml = false
+            serverService?.respondToReconcileFailure(
+                instanceRecord.id,
+                ExtensionInstaller.ReconcileDecision.RETRY
+            )
+        }
+    }
+
+    override fun onReconcileSkip() {
+        runOnUiThread {
+            isShowingLoadingHtml = false
+            serverService?.respondToReconcileFailure(
+                instanceRecord.id,
+                ExtensionInstaller.ReconcileDecision.SKIP
+            )
+        }
+    }
+
+    override fun onReconcileCancel() {
+        runOnUiThread {
+            isShowingLoadingHtml = false
+            serverService?.respondToReconcileFailure(
+                instanceRecord.id,
+                ExtensionInstaller.ReconcileDecision.CANCEL
+            )
+            returnToHub()
+        }
+    }
+
     override fun onRetryServer() {
         crashGuard.reset()
+        isShowingLoadingHtml = false
         showLoadingPlaceholder("Restarting workbench server...")
         currentLoadedUrl = null
         serverService?.restartInstance(instanceRecord.id)
@@ -964,6 +1040,19 @@ class InstanceActivity : ComponentActivity(),
 
     override fun onSidebarDrawerStateChanged(isOpen: Boolean) {
         isSidebarDrawerOpen = isOpen
+    }
+
+    override fun onIdeDisabledExtensionsChanged(disabledBaseIdsLower: Set<String>) {
+        if (!::instanceRecord.isInitialized) return
+        InstanceStore.applyIdeDisabledExtensions(this, instanceRecord.id, disabledBaseIdsLower)?.let { updated ->
+            instanceRecord = updated
+        }
+    }
+
+    override fun onPendingEnablementSynced() {
+        if (!::instanceRecord.isInitialized) return
+        InstanceStore.markPendingEnablementSynced(this, instanceRecord.id)
+        InstanceStore.findById(this, instanceRecord.id)?.let { instanceRecord = it }
     }
 
     override fun onWorkbenchPageFinished(url: String) {
@@ -1027,7 +1116,14 @@ class InstanceActivity : ComponentActivity(),
                 if (currentLoadedUrl == null) showLoadingPlaceholder(state.message)
             }
             is ServerService.ServerState.Installing -> {
-                if (currentLoadedUrl == null) showLoadingPlaceholder(state.message)
+                if (currentLoadedUrl == null) {
+                    showLoadingPlaceholder(state.message, state.progressFraction, state.detail)
+                }
+            }
+            is ServerService.ServerState.ReconcileError -> {
+                if (currentLoadedUrl == null) {
+                    showReconcileErrorPage(state)
+                }
             }
             is ServerService.ServerState.Idle, ServerService.ServerState.Stopped -> Unit
         }

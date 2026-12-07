@@ -336,14 +336,16 @@ class InstanceHubTest {
             composeRule.onNodeWithTag("hub_new_fab").assertIsDisplayed().performClick()
             composeRule.waitForIdle()
 
-            // New instance editor has 3 labeled sections and does NOT show running-only helper
+            // New instance editor has 4 collapsible cards (General expanded, others collapsed) and does NOT show running-only helper
             composeRule.onNodeWithText("New instance").assertIsDisplayed()
             composeRule.onNodeWithText("General").assertIsDisplayed()
-            composeRule.onNodeWithText("Environment").performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithText("Extensions").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_section_header_environment").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_section_header_performance").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_section_header_extensions").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithTag("editor_running_helper").assertDoesNotExist()
+            composeRule.onNodeWithTag("editor_unsaved_dot").assertDoesNotExist()
 
-            // Browse still launches system OpenDocumentTree
+            // Browse still launches system OpenDocumentTree inside General
             composeRule.onNodeWithTag("editor_folder_input").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithTag("editor_folder_browse_button").performScrollTo().performClick()
             composeRule.waitForIdle()
@@ -365,7 +367,9 @@ class InstanceHubTest {
             composeRule.waitForIdle()
             composeRule.onNodeWithText("Name must be 1 to 40 characters.").performScrollTo().assertIsDisplayed()
 
-            // Verify placeholders
+            // Expand Environment & Performance cards, verify placeholders
+            composeRule.onNodeWithTag("editor_section_header_environment").performScrollTo().performClick()
+            composeRule.waitForIdle()
             composeRule.onNodeWithTag("editor_settings_input").performScrollTo().performClick()
             composeRule.waitForIdle()
             composeRule.onNodeWithText(context.getString(R.string.hub_editor_settings_placeholder), substring = true).assertExists()
@@ -373,12 +377,16 @@ class InstanceHubTest {
             composeRule.waitForIdle()
             composeRule.onNodeWithText(context.getString(R.string.hub_editor_env_placeholder), substring = true).assertExists()
 
-            // Edit fields + dirty Cancel triggers discard confirmation, Keep editing stays in editor
+            composeRule.onNodeWithTag("editor_section_header_performance").performScrollTo().performClick()
+            composeRule.waitForIdle()
+
+            // Edit fields + dirty Cancel triggers discard confirmation, unsaved dot appears, Keep editing stays in editor
             composeRule.onNodeWithTag("editor_name_input").performScrollTo().performTextReplacement("Dev")
             composeRule.onNodeWithTag("editor_env_input").performScrollTo().performTextInput("FOO=bar")
             composeRule.onNodeWithTag("editor_memory_input").performScrollTo().performTextReplacement("256abc")
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("editor_memory_input").assertTextContains("256")
+            composeRule.onNodeWithTag("editor_unsaved_dot").assertIsDisplayed()
 
             composeRule.onNodeWithTag("editor_cancel_button").performClick()
             composeRule.waitForIdle()
@@ -386,12 +394,13 @@ class InstanceHubTest {
             composeRule.onNodeWithTag("hub_discard_keep_button").performClick()
             composeRule.waitForIdle()
 
-            // Rotate / recreate preserves unsaved edits
+            // Rotate / recreate preserves unsaved edits and expanded sections
             scenario.recreate()
             composeRule.waitForIdle()
             composeRule.onNodeWithText("Dev").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithText("FOO=bar").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithTag("editor_memory_input").performScrollTo().assertTextContains("256")
+            composeRule.onNodeWithTag("editor_unsaved_dot").assertIsDisplayed()
 
             // Save valid instance
             composeRule.onNodeWithTag("editor_save_button").performClick()
@@ -754,13 +763,25 @@ class InstanceHubTest {
                 // 3. Configure opens editor pre-filled with saved instance values (same id & settings)
                 composeRule.onNodeWithText("Edit instance").assertIsDisplayed()
                 composeRule.onNodeWithTag("editor_name_input").assertTextContains("MenuAlpha", substring = true)
+
+                composeRule.onNodeWithTag("editor_section_header_environment").performScrollTo().performClick()
+                composeRule.waitForIdle()
                 composeRule.onNodeWithTag("editor_settings_input").performScrollTo().assertTextContains("editor.tabSize", substring = true)
                 composeRule.onNodeWithTag("editor_env_input").performScrollTo().assertTextContains("APP_ENV=dev", substring = true)
+
+                composeRule.onNodeWithTag("editor_section_header_performance").performScrollTo().performClick()
+                composeRule.waitForIdle()
                 composeRule.onNodeWithTag("editor_memory_input").performScrollTo().assertTextContains("384", substring = true)
-                composeRule.onNodeWithTag("editor_extensions_search_input").performScrollTo().assertIsDisplayed()
-                composeRule.onNodeWithTag("editor_ext_selected_esbenp.prettier-vscode").performScrollTo().assertIsDisplayed()
-                composeRule.onNodeWithTag("editor_extensions_total").performScrollTo().assertIsDisplayed()
+
+                composeRule.onNodeWithTag("editor_extensions_summary", useUnmergedTree = true).performScrollTo().assertTextContains("1 installed", substring = true)
+                composeRule.onNodeWithTag("editor_section_header_extensions").performScrollTo().performClick()
+                composeRule.waitForIdle()
                 composeRule.onNodeWithTag("editor_extensions_applies_helper").performScrollTo().assertIsDisplayed()
+                composeRule.onNodeWithTag("editor_manage_extensions_button").performScrollTo().performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("ext_mgr_installed_card_esbenp.prettier-vscode").assertIsDisplayed()
+                composeRule.onNodeWithTag("ext_mgr_back_button").performClick()
+                composeRule.waitForIdle()
 
                 // Cancel returns to list unchanged
                 composeRule.onNodeWithTag("editor_cancel_button").performClick()
@@ -900,7 +921,7 @@ class InstanceHubTest {
             val baselineSaveBottom = composeRule.onNodeWithTag("editor_save_button").getBoundsInRoot().bottom
             val imeDp = 320f
 
-            // Dispatch a realistic IME bottom inset (~320dp) once on decorView
+            // Dispatch a realistic IME bottom inset (~320dp) on decorView
             scenario.onActivity { activity ->
                 val imePx = (imeDp * activity.resources.displayMetrics.density).toInt()
                 val insets = WindowInsetsCompat.Builder()
@@ -911,31 +932,25 @@ class InstanceHubTest {
             }
             composeRule.waitForIdle()
 
+            // Sticky bottom bar MUST remain stationary (does NOT jump/shift with keyboard)
             val imeSaveBottom = composeRule.onNodeWithTag("editor_save_button").getBoundsInRoot().bottom
-            val saveShiftDp = (baselineSaveBottom - imeSaveBottom).value
-            // Must shift by ~1x IME height (~320dp), NEVER ~2x (~640dp)!
+            val saveShiftDp = kotlin.math.abs((baselineSaveBottom - imeSaveBottom).value)
             assertTrue(
-                "Save button shifted by $saveShiftDp dp; expected single IME height (~320dp), not doubled (~640dp)",
-                saveShiftDp in 280f..360f
+                "Sticky bottom bar Save button shifted by $saveShiftDp dp; expected ~0dp stationary",
+                saveShiftDp <= 2f
             )
 
-            // Primary editor fields remain comfortably visible above the action bar while typing
+            // Primary editor fields remain comfortably visible and scrollable above the keyboard
             composeRule.onNodeWithTag("editor_name_input").assertIsDisplayed()
-            composeRule.onNodeWithTag("editor_folder_input").assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_folder_input").performScrollTo().assertIsDisplayed()
 
-            // When remaining height above keyboard is tight (< 260dp, e.g. large IME / landscape),
-            // Cancel/Save unpins to the bottom of the scroll column so input fields keep full space.
-            scenario.onActivity { activity ->
-                val largeImePx = (680f * activity.resources.displayMetrics.density).toInt()
-                val tightInsets = WindowInsetsCompat.Builder()
-                    .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, largeImePx))
-                    .setVisible(WindowInsetsCompat.Type.ime(), true)
-                    .build()
-                activity.window.decorView.dispatchApplyWindowInsets(tightInsets.toWindowInsets())
-            }
-            composeRule.waitForIdle()
-            composeRule.onNodeWithTag("editor_name_input").assertIsDisplayed()
-            composeRule.onNodeWithTag("editor_save_button").performScrollTo().assertIsDisplayed()
+            // Scrolling sections leaves bottom bar in the exact same position
+            composeRule.onNodeWithTag("editor_section_header_extensions").performScrollTo().assertIsDisplayed()
+            val scrolledSaveBottom = composeRule.onNodeWithTag("editor_save_button").getBoundsInRoot().bottom
+            assertTrue(
+                "Sticky bottom bar Save button shifted on scroll",
+                kotlin.math.abs((baselineSaveBottom - scrolledSaveBottom).value) <= 2f
+            )
         }
     }
 
@@ -1302,7 +1317,8 @@ class InstanceHubTest {
             listOf("esbenp.prettier-vscode", "rust-lang.rust-analyzer@0.4.3142", "dbaeumer.vscode-eslint"),
             parsed.map { it.id }
         )
-        assertTrue(parsed.all { it.name == it.id && it.sizeBytes == null && it.inDesiredSet })
+        assertTrue(parsed.all { it.name == it.id.substringBefore('@') && it.sizeBytes == null && it.inDesiredSet })
+        assertEquals("0.4.3142", parsed[1].version)
 
         // Installed-but-not-in-form items are excluded from serialized startup string
         val withInstalledOnly = parsed + SelectedExtension(
@@ -1503,8 +1519,8 @@ class InstanceHubTest {
             vm.onExtensionSearchQueryChanged("prettier")
             awaitSearchSettled()
             assertEquals(listOf("prettier"), searchQueries)
-            // Already-selected esbenp.prettier-vscode is excluded from visible/returned search results
-            assertTrue(vm.editorState.value!!.extensionSearchResults.none { it.id == "esbenp.prettier-vscode" })
+            // Already-selected esbenp.prettier-vscode stays in search results so Browse shows "Installed" status badge
+            assertTrue(vm.editorState.value!!.extensionSearchResults.any { it.id == "esbenp.prettier-vscode" })
 
             // Offline fallback: bad manual ID shows inline error, valid manual ID adds, failed search never blocks Save
             failSearch = true
@@ -1525,7 +1541,14 @@ class InstanceHubTest {
             assertTrue("Failed search must never block saving", vm.saveEditor(context))
 
             val saved = InstanceStore.findById(context, rec.id)!!
-            assertEquals(listOf("esbenp.prettier-vscode", "rust-lang.rust-analyzer"), saved.preinstalledExtensions)
+            assertEquals(
+                listOf("esbenp.prettier-vscode", "dbaeumer.vscode-eslint", "rust-lang.rust-analyzer"),
+                saved.extensionsManifest.map { it.id }
+            )
+            assertEquals(
+                listOf("esbenp.prettier-vscode@12.4.0", "dbaeumer.vscode-eslint@3.0.10", "rust-lang.rust-analyzer"),
+                saved.preinstalledExtensions
+            )
 
             // Verify built-in tracker extension uses atomic IPC write for installed-extensions.json
             val trackerJs = context.assets.open("extensions/vscodium-folder-tracker/extension.js").bufferedReader().use { it.readText() }
@@ -1536,5 +1559,393 @@ class InstanceHubTest {
             InstanceStore.deleteInstance(context, rec.id)
         }
     }
+
+    @Test
+    fun testLegacyPreinstalledExtensionsMigrationAndManifestPersistence() {
+        val id = UUID.randomUUID().toString()
+        val legacyJson = JSONObject().apply {
+            put("id", id)
+            put("name", "LegacyExt")
+            put("preinstalledExtensions", org.json.JSONArray(listOf("esbenp.prettier-vscode", "rust-lang.rust-analyzer@0.4.0")))
+        }
+        val migrated = InstanceRecord.fromJson(legacyJson)!!
+        val manifest = migrated.effectiveManifest()
+        assertEquals(2, manifest.size)
+        assertEquals("esbenp.prettier-vscode", manifest[0].id)
+        assertTrue(manifest[0].enabled)
+        assertEquals("rust-lang.rust-analyzer", manifest[1].id)
+        assertEquals("0.4.0", manifest[1].version)
+
+        val updated = migrated.copy(
+            extensionsManifest = listOf(
+                ManagedExtension(
+                    id = "esbenp.prettier-vscode",
+                    version = "12.4.0",
+                    enabled = false,
+                    name = "Prettier",
+                    sizeBytes = 3_600_000L
+                )
+            ),
+            deletedExtensionIds = listOf("dbaeumer.vscode-eslint"),
+            pendingEnablementOverrides = mapOf("esbenp.prettier-vscode" to false)
+        )
+        val roundTripped = InstanceRecord.fromJson(updated.toJson())!!
+        assertEquals(1, roundTripped.extensionsManifest.size)
+        assertFalse(roundTripped.extensionsManifest.first().enabled)
+        assertEquals(3_600_000L, roundTripped.extensionsManifest.first().sizeBytes)
+        assertEquals(listOf("dbaeumer.vscode-eslint"), roundTripped.deletedExtensionIds)
+        assertEquals(mapOf("esbenp.prettier-vscode" to false), roundTripped.pendingEnablementOverrides)
+    }
+
+    @Test
+    fun testDirectExtensionsDirScannerAndRecursiveSizeWithoutExtensionsJson() {
+        val extRoot = File(context.cacheDir, "ext-scan-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            // 1. Active extension with package.nls.json localization + LICENSE + assets
+            val prettierDir = File(extRoot, "esbenp.prettier-vscode-12.4.0").apply { mkdirs() }
+            File(prettierDir, "package.nls.json").writeText("""{"displayName":"Prettier - Code formatter"}""")
+            File(prettierDir, "package.json").writeText(
+                """{"publisher":"esbenp","name":"prettier-vscode","displayName":"%displayName%","version":"12.4.0","license":"MIT","repository":{"url":"https://github.com/prettier/prettier-vscode"}}"""
+            )
+            File(prettierDir, "README.md").writeText("# Prettier\nFormats code.")
+            File(prettierDir, "bundle.js").writeBytes(ByteArray(2048))
+
+            // 2. Extension marked .obsolete -> must be excluded
+            val obsoleteDir = File(extRoot, "old.obsolete-1.0.0").apply { mkdirs() }
+            File(obsoleteDir, "package.json").writeText("""{"publisher":"old","name":"obsolete","version":"1.0.0"}""")
+            File(extRoot, ".obsolete").writeText("""{"old.obsolete-1.0.0":true}""")
+
+            // 3. Built-in tracker helper -> must be excluded (matches vscodium-folder-tracker/package.json publisher)
+            val helperDir = File(extRoot, "vscodium-folder-tracker").apply { mkdirs() }
+            File(helperDir, "package.json").writeText("""{"publisher":"vscodium","name":"vscodium-folder-tracker","version":"1.0.0"}""")
+
+            val scanned = ExtensionSyncManager.scanExtensionsFolder(extRoot)
+            assertEquals(1, scanned.size)
+            val ext = scanned.first()
+            assertEquals("esbenp.prettier-vscode", ext.id)
+            assertEquals("Prettier - Code formatter", ext.displayName)
+            assertEquals("12.4.0", ext.version)
+            assertEquals("MIT", ext.license)
+            assertEquals("https://github.com/prettier/prettier-vscode", ext.repositoryUrl)
+            assertNotNull(ext.localReadmeFile)
+            assertTrue("Recursive disk size must count bundle.js + manifests", ext.sizeBytes > 2048L)
+        } finally {
+            extRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testExtensionInstallerInstallRemoveAndReconcileFlow() = kotlinx.coroutines.test.runTest {
+        val root = File(context.cacheDir, "installer-test-${System.nanoTime()}").apply { mkdirs() }
+        val extDir = File(root, "extensions").apply { mkdirs() }
+        val tmpDir = File(root, "tmp").apply { mkdirs() }
+        try {
+            // Create a valid VSIX zip archive in memory/disk
+            val vsixFile = File(tmpDir, "demo.vsix")
+            java.util.zip.ZipOutputStream(vsixFile.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("extension/package.json"))
+                zos.write("""{"publisher":"demo","name":"hello","displayName":"Hello Ext","version":"1.2.3"}""".toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("extension/README.md"))
+                zos.write("# Hello Ext".toByteArray())
+                zos.closeEntry()
+            }
+
+            // Also place an IDE-installed extension directly in extensionsDir and a deleted one
+            val ideDir = File(extDir, "ide.installed-0.9.0").apply { mkdirs() }
+            File(ideDir, "package.json").writeText("""{"publisher":"ide","name":"installed","displayName":"IDE Plugin","version":"0.9.0"}""")
+            val toDeleteDir = File(extDir, "gone.ext-1.0.0").apply { mkdirs() }
+            File(toDeleteDir, "package.json").writeText("""{"publisher":"gone","name":"ext","version":"1.0.0"}""")
+
+            val vsixBytes = vsixFile.readBytes()
+            val fakeTransport = object : OpenVsxClient.HttpTransport {
+                override fun getText(url: String, timeoutMs: Int): String = """
+                    {
+                      "namespace": "demo",
+                      "name": "hello",
+                      "displayName": "Hello Ext",
+                      "version": "1.2.3",
+                      "files": { "download": "https://open-vsx.org/api/demo/hello/1.2.3/file/demo.hello-1.2.3.vsix" }
+                    }
+                """.trimIndent()
+                override fun headContentLength(url: String, timeoutMs: Int): Long = vsixBytes.size.toLong()
+                override fun getBytes(url: String, timeoutMs: Int): ByteArray = vsixBytes
+                override fun downloadFile(
+                    url: String,
+                    destFile: File,
+                    timeoutMs: Int,
+                    onProgress: ((Long, Long) -> Unit)?
+                ) {
+                    destFile.parentFile?.mkdirs()
+                    destFile.writeBytes(vsixBytes)
+                    onProgress?.invoke(vsixBytes.size.toLong(), vsixBytes.size.toLong())
+                }
+            }
+
+            val id = UUID.randomUUID().toString()
+            val rec = InstanceRecord(
+                id = id,
+                name = "ReconcileTest",
+                extensionsManifest = listOf(ManagedExtension(id = "demo.hello", version = "1.2.3", enabled = true)),
+                deletedExtensionIds = listOf("gone.ext")
+            )
+            InstanceStore.saveInstance(context, rec)
+
+            val stageMessages = mutableListOf<String>()
+            val result = ExtensionInstaller.reconcile(
+                context = context,
+                instance = rec,
+                extensionsDir = extDir,
+                tmpDir = tmpDir,
+                openVsxClient = OpenVsxClient(fakeTransport),
+                onStage = { stageLabel, _, _ -> stageMessages.add(stageLabel) },
+                onFailurePrompt = { _, _, _, _, _ -> ExtensionInstaller.ReconcileDecision.SKIP }
+            )
+
+            assertTrue(result is ExtensionInstaller.ReconcileResult.Success)
+            assertFalse("Deleted extension folder must be removed on reconcile", toDeleteDir.exists())
+            assertTrue("Missing extension folder must be extracted", File(extDir, "demo.hello-1.2.3/package.json").exists())
+            assertTrue("Progress messages must include Installing extensions", stageMessages.any { it.contains("Installing extensions") })
+
+            val updatedRec = InstanceStore.findById(context, id)!!
+            assertTrue(updatedRec.deletedExtensionIds.isEmpty())
+            assertTrue(updatedRec.extensionsManifest.any { it.id == "demo.hello" })
+            assertTrue("IDE extension on disk must auto-import into manifest", updatedRec.extensionsManifest.any { it.id == "ide.installed" })
+
+            // Verify CANCEL path returns Cancelled cleanly on download failure
+            val failingTransport = object : OpenVsxClient.HttpTransport {
+                override fun getText(url: String, timeoutMs: Int): String = throw java.io.IOException("offline")
+                override fun headContentLength(url: String, timeoutMs: Int): Long? = null
+                override fun getBytes(url: String, timeoutMs: Int): ByteArray? = null
+            }
+            val missingRec = InstanceRecord(
+                id = UUID.randomUUID().toString(),
+                name = "CancelTest",
+                extensionsManifest = listOf(ManagedExtension(id = "missing.ext", version = "1.0.0"))
+            )
+            val cancelRes = ExtensionInstaller.reconcile(
+                context = context,
+                instance = missingRec,
+                extensionsDir = File(root, "ext2").apply { mkdirs() },
+                tmpDir = tmpDir,
+                openVsxClient = OpenVsxClient(failingTransport),
+                persistToStore = false,
+                onFailurePrompt = { _, _, _, _, _ -> ExtensionInstaller.ReconcileDecision.CANCEL }
+            )
+            assertTrue(cancelRes is ExtensionInstaller.ReconcileResult.Cancelled)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testTwoWayIndexedDbEnablementHelpersAndStoreSync() {
+        val parsed = WebViewConfigurator.parseDisabledExtensionIds(
+            """[{"id":"esbenp.prettier-vscode"},{"id":"Rust-Lang.Rust-Analyzer"}]"""
+        )
+        assertEquals(setOf("esbenp.prettier-vscode", "rust-lang.rust-analyzer"), parsed)
+
+        val id = UUID.randomUUID().toString()
+        val rec = InstanceRecord(
+            id = id,
+            name = "TwoWay",
+            extensionsManifest = listOf(
+                ManagedExtension(id = "esbenp.prettier-vscode", enabled = true),
+                ManagedExtension(id = "dbaeumer.vscode-eslint", enabled = true)
+            ),
+            pendingEnablementOverrides = mapOf("dbaeumer.vscode-eslint" to false)
+        )
+        InstanceStore.saveInstance(context, rec)
+
+        // IDE disabled esbenp.prettier-vscode -> sync updates prettier to disabled, while keeping pending eslint=false override
+        InstanceStore.applyIdeDisabledExtensions(context, id, setOf("esbenp.prettier-vscode"))
+        val afterIdeSync = InstanceStore.findById(context, id)!!
+        assertFalse(afterIdeSync.extensionsManifest.first { it.id == "esbenp.prettier-vscode" }.enabled)
+        assertFalse(afterIdeSync.extensionsManifest.first { it.id == "dbaeumer.vscode-eslint" }.enabled)
+        assertEquals(mapOf("dbaeumer.vscode-eslint" to false), afterIdeSync.pendingEnablementOverrides)
+
+        val overridesJson = WebViewConfigurator.buildPendingOverridesJson(afterIdeSync.pendingEnablementOverrides)
+        assertEquals("""{"dbaeumer.vscode-eslint":false}""", overridesJson)
+
+        InstanceStore.markPendingEnablementSynced(context, id)
+        assertTrue(InstanceStore.findById(context, id)!!.pendingEnablementOverrides.isEmpty())
+    }
+
+    @Test
+    fun testPerformancePresetsSliderAndFullScreenExtensionsManagerFlow() {
+        val fakeTransport = object : OpenVsxClient.HttpTransport {
+            override fun getText(url: String, timeoutMs: Int): String {
+                if (url.contains("/-/search")) {
+                    return """
+                        {
+                          "offset": 0,
+                          "totalSize": 1,
+                          "extensions": [
+                            {
+                              "namespace": "esbenp",
+                              "name": "prettier-vscode",
+                              "displayName": "Prettier - Code formatter",
+                              "version": "12.4.0",
+                              "downloadCount": 1200000,
+                              "averageRating": 4.7,
+                              "files": {
+                                "download": "https://open-vsx.org/api/esbenp/prettier-vscode/12.4.0/file/p.vsix",
+                                "readme": "https://open-vsx.org/api/esbenp/prettier-vscode/12.4.0/file/README.md"
+                              }
+                            }
+                          ]
+                        }
+                    """.trimIndent()
+                }
+                if (url.endsWith("README.md")) {
+                    return "# Prettier README\n\n- Works **great** on Android"
+                }
+                return """
+                    {
+                      "namespace": "esbenp",
+                      "name": "prettier-vscode",
+                      "displayName": "Prettier - Code formatter",
+                      "version": "12.4.0",
+                      "license": "MIT",
+                      "repository": "https://github.com/prettier/prettier-vscode",
+                      "downloadSizes": { "universal": 2097152 },
+                      "files": {
+                        "download": "https://open-vsx.org/api/esbenp/prettier-vscode/12.4.0/file/p.vsix",
+                        "readme": "https://open-vsx.org/api/esbenp/prettier-vscode/12.4.0/file/README.md"
+                      }
+                    }
+                """.trimIndent()
+            }
+            override fun headContentLength(url: String, timeoutMs: Int): Long = 2097152L
+            override fun getBytes(url: String, timeoutMs: Int): ByteArray? = null
+        }
+
+        val vm = HubViewModel(openVsxClient = OpenVsxClient(fakeTransport), searchDebounceMs = 10L)
+        vm.openCreateEditor(context)
+
+        ActivityScenario.launch(HubActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    HubTheme(darkTheme = true) {
+                        HubRootScreen(
+                            viewModel = vm,
+                            onOpenInstance = {},
+                            onStopInstance = {},
+                            onCreateInstance = { vm.openCreateEditor(activity) },
+                            onConfigureInstance = { r -> vm.openEditEditor(activity, r) },
+                            onSaveEditor = { vm.saveEditor(activity) },
+                            onConfirmDelete = {}
+                        )
+                    }
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Expand Performance and click High preset
+            composeRule.onNodeWithTag("editor_section_header_performance").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_memory_slider").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_memory_preset_high").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            val expectedHigh = vm.editorState.value!!.computeMemoryPresets().highMb.toString()
+            composeRule.onNodeWithTag("editor_memory_input").performScrollTo().assertTextContains(expectedHigh)
+            composeRule.onNodeWithTag("editor_unsaved_dot").assertIsDisplayed()
+
+            // Open full-screen Extensions Manager -> Browse -> Search -> Install -> Detail README -> Check update
+            composeRule.onNodeWithTag("editor_section_header_extensions").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_manage_extensions_button").performScrollTo().performClick()
+            composeRule.waitForIdle()
+
+            composeRule.onNodeWithTag("ext_mgr_tab_browse").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_extensions_search_input").performTextReplacement("prettier")
+            val deadline = System.currentTimeMillis() + 1500L
+            while (vm.editorState.value?.extensionSearchResults.orEmpty().isEmpty() && System.currentTimeMillis() < deadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(30, java.util.concurrent.TimeUnit.MILLISECONDS)
+                Thread.sleep(10)
+            }
+            composeRule.waitForIdle()
+
+            // Verify opening soft keyboard applies 1x IME padding (never 2x double-padding black void)
+            val beforeBounds = composeRule.onNodeWithTag("editor_extensions_results_list").getBoundsInRoot()
+            val beforeHeightDp = (beforeBounds.bottom - beforeBounds.top).value
+            scenario.onActivity { activity ->
+                val imePx = (180f * activity.resources.displayMetrics.density).toInt()
+                val insets = WindowInsetsCompat.Builder()
+                    .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, imePx))
+                    .setVisible(WindowInsetsCompat.Type.ime(), true)
+                    .build()
+                activity.window.decorView.dispatchApplyWindowInsets(insets.toWindowInsets())
+            }
+            composeRule.waitForIdle()
+
+            val afterBounds = composeRule.onNodeWithTag("editor_extensions_results_list").getBoundsInRoot()
+            val afterHeightDp = (afterBounds.bottom - afterBounds.top).value
+            val shrinkDp = beforeHeightDp - afterHeightDp
+            assertTrue(
+                "Browse results list shrank by ${shrinkDp}dp for 180dp IME (expected ~180dp, before=$beforeHeightDp, after=$afterHeightDp)",
+                kotlin.math.abs(shrinkDp - 180f) <= 2f && afterHeightDp > 40f
+            )
+
+            // Dismiss IME before continuing UI clicks on 470dp default test viewport
+            scenario.onActivity { activity ->
+                val clearInsets = WindowInsetsCompat.Builder()
+                    .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, 0))
+                    .setVisible(WindowInsetsCompat.Type.ime(), false)
+                    .build()
+                activity.window.decorView.dispatchApplyWindowInsets(clearInsets.toWindowInsets())
+            }
+            composeRule.waitForIdle()
+
+            composeRule.onNodeWithTag("ext_mgr_install_esbenp.prettier-vscode").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("ext_mgr_status_esbenp.prettier-vscode").assertIsDisplayed()
+
+            // Open Detail screen -> verify Markdown README & Check for update
+            composeRule.onNodeWithTag("editor_ext_result_esbenp.prettier-vscode").performClick()
+            val detailDeadline = System.currentTimeMillis() + 1500L
+            while (vm.editorState.value?.isDetailLoading == true && System.currentTimeMillis() < detailDeadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(30, java.util.concurrent.TimeUnit.MILLISECONDS)
+                Thread.sleep(10)
+            }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("ext_detail_readme_content").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("ext_detail_check_update_button").performClick()
+            val updDeadline = System.currentTimeMillis() + 1500L
+            while (vm.editorState.value?.isCheckingUpdate == true && System.currentTimeMillis() < updDeadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(30, java.util.concurrent.TimeUnit.MILLISECONDS)
+                Thread.sleep(10)
+            }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("Up to date (v12.4.0)").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun testLoadingProgressAndReconcileErrorHtml() {
+        val loadingHtml = WorkbenchHtmlRenderer.buildLoadingHtml(
+            context = context,
+            instanceName = "My Workspace",
+            message = "Installing extensions 1/2 (Prettier)",
+            progressFraction = 0.5f,
+            detail = "1.5 MB / 3.0 MB"
+        )
+        assertTrue(loadingHtml.contains("Installing extensions 1/2 (Prettier)"))
+        assertTrue(loadingHtml.contains("width: 50%"))
+        assertTrue(loadingHtml.contains("__vscodiumUpdateLoadingProgress"))
+
+        val errorHtml = WorkbenchHtmlRenderer.buildReconcileErrorHtml(
+            extensionName = "Prettier",
+            message = "Network unreachable",
+            isOffline = true
+        )
+        assertTrue(errorHtml.contains("Prettier"))
+        assertTrue(errorHtml.contains("Network unreachable"))
+        assertTrue(errorHtml.contains("vscodium://reconcile_retry"))
+        assertTrue(errorHtml.contains("vscodium://reconcile_skip"))
+        assertTrue(errorHtml.contains("vscodium://reconcile_cancel"))
+    }
 }
+
 
