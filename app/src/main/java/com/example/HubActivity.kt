@@ -107,7 +107,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -116,12 +115,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /**
@@ -181,13 +178,6 @@ class HubActivity : ComponentActivity() {
                 val darkTheme = isSystemInDarkTheme()
                 LaunchedEffect(Unit) {
                     Log.d(TAG, "[StartupTiming] first_compose_ms=${SystemClock.elapsedRealtime() - createStartMs}")
-                    val needsAllFilesPrompt = withContext(Dispatchers.IO) {
-                        !AllFilesAccessHelper.hasRequestedAllFilesAccessThisProcess &&
-                            !AllFilesAccessHelper.hasAllFilesAccess()
-                    }
-                    if (needsAllFilesPrompt) {
-                        AllFilesAccessHelper.requestOnColdStartIfNeeded(this@HubActivity)
-                    }
                 }
                 LaunchedEffect(darkTheme) {
                     enableEdgeToEdge(
@@ -211,11 +201,8 @@ class HubActivity : ComponentActivity() {
                         onSaveEditor = {
                             val editId = viewModel.editorState.value?.editingId
                             val isRunning = editId != null && viewModel.instanceStates.value[editId]?.isActive() == true
-                            if (viewModel.saveEditor(this, isTargetRunning = isRunning) &&
-                                isRunning &&
-                                editId != null
-                            ) {
-                                serverService?.onInstanceConfigUpdated(editId)
+                            if (viewModel.saveEditor(this, isTargetRunning = isRunning) && isRunning) {
+                                serverService?.onInstanceConfigUpdated(editId!!)
                             }
                         },
                         onConfirmDelete = {
@@ -224,6 +211,14 @@ class HubActivity : ComponentActivity() {
                     )
                 }
             }
+            val allFilesStartMs = SystemClock.elapsedRealtime()
+            Trace.beginSection("HubActivity.allFilesCheck")
+            try {
+                AllFilesAccessHelper.requestOnColdStartIfNeeded(this)
+            } finally {
+                Trace.endSection()
+            }
+            Log.d(TAG, "[StartupTiming] all_files_check_ms=${SystemClock.elapsedRealtime() - allFilesStartMs}")
         } finally {
             Trace.endSection()
         }
@@ -1552,8 +1547,6 @@ private fun TerminalUnsavedSpinner(
         color = color,
         maxLines = 1,
         softWrap = false,
-        modifier = modifier
-            .clearAndSetSemantics {}
-            .testTag("editor_unsaved_spinner")
+        modifier = modifier.testTag("editor_unsaved_spinner")
     )
 }

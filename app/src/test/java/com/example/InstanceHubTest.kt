@@ -2138,21 +2138,25 @@ class InstanceHubTest {
             }
 
             // Generated IndexedDB script syncs both global DB and workspace DB keys via dynamic bridge
-            var injectedJs = ""
-            val fakeWebView = object : android.webkit.WebView(context) {
-                override fun evaluateJavascript(script: String, resultCallback: android.webkit.ValueCallback<String>?) {
-                    injectedJs = script
-                }
-            }
-            WebViewConfigurator.installExtensionEnablementSyncScript(
-                webView = fakeWebView,
+            val injectedJs = WebViewConfigurator.buildExtensionEnablementSyncScript(
                 bridgeToken = "tok123",
-                pendingOverridesJson = "{}"
+                pendingOverrides = saved.pendingEnablementOverrides
             )
             assertTrue(injectedJs.contains("getPendingOverridesJson"))
             assertTrue(injectedJs.contains("extensionsIdentifiers/enabled"))
             assertTrue(injectedJs.contains("extensionsIdentifiers/disabled"))
             assertTrue(injectedJs.contains("vscode-web-state-db-global"))
+
+            val bridge = WebViewConfigurator.ExtensionEnablementBridge(
+                bridgeToken = "tok123",
+                handler = object : WebViewConfigurator.ExtensionEnablementHandler {
+                    override fun onIdeDisabledExtensionsChanged(disabledBaseIdsLower: Set<String>) {}
+                    override fun onPendingEnablementSynced() {}
+                    override fun getPendingEnablementOverridesJson(): String = """{"fresh.ext":true}"""
+                }
+            )
+            assertEquals("{}", bridge.getPendingOverridesJson("wrong"))
+            assertEquals("""{"fresh.ext":true}""", bridge.getPendingOverridesJson("tok123"))
         } finally {
             InstanceStore.deleteInstance(context, saved.id)
         }

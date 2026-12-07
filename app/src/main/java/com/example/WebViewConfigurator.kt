@@ -702,10 +702,26 @@ object WebViewConfigurator {
         if (port <= 0 || bridgeToken.isBlank()) return
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
 
+        val script = buildExtensionEnablementSyncScript(bridgeToken, pendingOverrides)
+        val allowedOrigins = setOf(
+            "http://127.0.0.1:$port",
+            "http://localhost:$port"
+        )
+        try {
+            WebViewCompat.addDocumentStartJavaScript(webView, script, allowedOrigins)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to install extension enablement sync document-start script", e)
+        }
+    }
+
+    internal fun buildExtensionEnablementSyncScript(
+        bridgeToken: String,
+        pendingOverrides: Map<String, Boolean>
+    ): String {
         val quotedToken = JSONObject.quote(bridgeToken)
         val pendingJson = buildPendingOverridesJson(pendingOverrides)
         val quotedPending = JSONObject.quote(pendingJson)
-        val script = """
+        return """
             (function() {
                 if (window.top !== window) return;
                 if (window.__vscodiumExtSyncInstalled) return;
@@ -975,16 +991,6 @@ object WebViewConfigurator {
                 }
             })();
         """.trimIndent()
-
-        val allowedOrigins = setOf(
-            "http://127.0.0.1:$port",
-            "http://localhost:$port"
-        )
-        try {
-            WebViewCompat.addDocumentStartJavaScript(webView, script, allowedOrigins)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to install extension enablement sync document-start script", e)
-        }
     }
 
     private fun installPlainTextThemeScript(webView: WebView) {
