@@ -14,6 +14,9 @@
   var pendingSidebarReason = null;
 
   var SIDEBAR_STATE_KEY_PREFIX = 'vscodium_sidebar_v2_';
+  var SIDEBAR_MIN_PCT = 51;
+  var SIDEBAR_MAX_PCT = 85;
+  var SIDEBAR_MID_PCT = 68;
   var INPUT_TRACE_MAX = 100;
 
   function traceInput(eventName, reason, detail) {
@@ -71,65 +74,82 @@
     return 'default';
   }
 
-  function minOpenSidebarWidthPx(vw) {
-    var w = typeof vw === 'number' && vw > 0 ? vw : Math.max(240, window.innerWidth || 390);
-    return Math.max(176, Math.min(200, w - 48));
+  function getViewportWidthPx() {
+    return Math.max(240, window.innerWidth || 390);
   }
 
-  function getWideSidebarWidthPx(vw) {
-    var w = typeof vw === 'number' && vw > 0 ? vw : Math.max(240, window.innerWidth || 390);
-    return Math.max(minOpenSidebarWidthPx(w), Math.round(w * 0.85));
+  function clampSidebarPct(pct) {
+    var n = typeof pct === 'number' ? pct : parseFloat(pct);
+    if (!isFinite(n)) return SIDEBAR_MIN_PCT;
+    return Math.max(SIDEBAR_MIN_PCT, Math.min(SIDEBAR_MAX_PCT, n));
   }
 
-  function getHalfSidebarWidthPx(vw, orient) {
-    var w = typeof vw === 'number' && vw > 0 ? vw : Math.max(240, window.innerWidth || 390);
-    var o = orient || getOrientationKey();
-    if (o === 'landscape') {
-      var minLand = Math.min(w - 48, 200);
-      var maxLand = Math.max(minLand, 380);
-      return Math.max(minLand, Math.min(maxLand, Math.round(w * 0.38)));
-    }
-    var minPort = Math.min(w - 48, Math.max(160, Math.round(w * 0.45)));
-    var maxPort = Math.max(minPort, Math.round(w * 0.56));
-    return Math.max(minPort, Math.min(maxPort, Math.round(w * 0.50)));
+  function pctToSidebarWidthPx(pct, vw) {
+    var w = typeof vw === 'number' && vw > 0 ? vw : getViewportWidthPx();
+    return Math.round((clampSidebarPct(pct) / 100) * w);
   }
 
-  function minSidebarWidth() {
-    return minOpenSidebarWidthPx(window.innerWidth);
+  function pxToSidebarPct(px, vw) {
+    var w = typeof vw === 'number' && vw > 0 ? vw : getViewportWidthPx();
+    var rawPct = (px / w) * 100;
+    return Number(clampSidebarPct(rawPct).toFixed(2));
   }
 
-  function maxSidebarWidth() {
-    return getWideSidebarWidthPx(window.innerWidth);
+  function computeSidebarPctFromWidthPx(widthPx, vw) {
+    var w = typeof vw === 'number' && vw > 0 ? vw : getViewportWidthPx();
+    return Math.max(SIDEBAR_MIN_PCT, Math.min(SIDEBAR_MAX_PCT, Math.round((widthPx / w) * 100)));
   }
 
-  function clampSidebarWidth(px) {
-    return Math.max(minSidebarWidth(), Math.min(maxSidebarWidth(), Math.round(px)));
+  function minSidebarWidth(vw) {
+    return pctToSidebarWidthPx(SIDEBAR_MIN_PCT, vw);
+  }
+
+  function maxSidebarWidth(vw) {
+    return pctToSidebarWidthPx(SIDEBAR_MAX_PCT, vw);
+  }
+
+  function clampSidebarWidth(px, vw) {
+    var w = typeof vw === 'number' && vw > 0 ? vw : getViewportWidthPx();
+    return Math.max(minSidebarWidth(w), Math.min(maxSidebarWidth(w), Math.round(px)));
   }
 
   function getSidebarStorageKey(orient) {
     return SIDEBAR_STATE_KEY_PREFIX + getInstanceStorageScope() + '_' + (orient || getOrientationKey());
   }
 
-  function getSavedSidebarPreset(orient) {
+  function saveSidebarPct(orient, pct) {
+    var normalized = clampSidebarPct(pct);
+    var stored = String(Number(normalized.toFixed(2)));
     try {
-      var raw = window.localStorage.getItem(getSidebarStorageKey(orient));
-      if (raw === 'wide' || raw === 'half') return raw;
+      window.localStorage.setItem(getSidebarStorageKey(orient), stored);
     } catch (_) {}
-    return 'half';
+    return normalized;
   }
 
-  function saveSidebarPreset(orient, preset) {
-    var normalized = preset === 'wide' ? 'wide' : 'half';
+  function getSavedSidebarPct(orient) {
+    var key = getSidebarStorageKey(orient);
     try {
-      window.localStorage.setItem(getSidebarStorageKey(orient), normalized);
+      var raw = window.localStorage.getItem(key);
+      if (raw === 'wide') {
+        return saveSidebarPct(orient, SIDEBAR_MAX_PCT);
+      }
+      if (raw === 'half') {
+        return saveSidebarPct(orient, SIDEBAR_MIN_PCT);
+      }
+      if (raw !== null && raw !== '') {
+        var parsed = parseFloat(raw);
+        if (isFinite(parsed)) {
+          return clampSidebarPct(parsed);
+        }
+      }
     } catch (_) {}
+    return SIDEBAR_MIN_PCT;
   }
 
-  function resolveSidebarWidthPx(orient) {
+  function resolveSidebarWidthPx(orient, vw) {
     var o = orient || getOrientationKey();
-    var vw = Math.max(240, window.innerWidth || 390);
-    var preset = getSavedSidebarPreset(o);
-    return preset === 'wide' ? getWideSidebarWidthPx(vw) : getHalfSidebarWidthPx(vw, o);
+    var w = typeof vw === 'number' && vw > 0 ? vw : getViewportWidthPx();
+    return pctToSidebarWidthPx(getSavedSidebarPct(o), w);
   }
 
   function applySidebarWidthPx(px) {
@@ -251,8 +271,11 @@
   window.__vscodiumCloseSidebarDrawer = closeSidebarDrawer;
   window.__vscodiumOpenSidebarDrawer = openSidebarDrawer;
   window.__vscodiumForceLayout = forceLayoutRecompute;
-  window.__vscodiumComputeSidebarWidth = function(vw, orient, preset) {
-    return preset === 'wide' ? getWideSidebarWidthPx(vw) : getHalfSidebarWidthPx(vw, orient);
+  window.__vscodiumComputeSidebarWidth = function(vw, orient, pctOrPreset) {
+    var pct = pctOrPreset === 'wide'
+      ? SIDEBAR_MAX_PCT
+      : (pctOrPreset === 'half' ? SIDEBAR_MIN_PCT : clampSidebarPct(pctOrPreset));
+    return pctToSidebarWidthPx(pct, vw);
   };
 
   function triggerCommandAction(action) {
@@ -2203,19 +2226,25 @@
       var widthBtn = document.createElement('button');
       widthBtn.type = 'button';
       widthBtn.setAttribute('data-vsc-role', 'sidebar-width-toggle');
-      widthBtn.setAttribute('aria-label', 'Toggle sidebar half or wide width');
-      widthBtn.textContent = '50%';
+      widthBtn.setAttribute('aria-label', 'Toggle sidebar width between 51% and 85%');
+      widthBtn.textContent = Math.round(getSavedSidebarPct(getOrientationKey())) + '%';
       wireActionButtonDirectTap(widthBtn, function() {
         closeSidebarViewsOverflowMenu();
         closePaneHeaderOverflowMenu();
         closePaneHeaderImportMenu();
         var orient = getOrientationKey();
-        var nextPreset = getSavedSidebarPreset(orient) === 'wide' ? 'half' : 'wide';
-        saveSidebarPreset(orient, nextPreset);
-        var nextW = resolveSidebarWidthPx(orient);
+        var vw = getViewportWidthPx();
+        var sidebarEl = document.querySelector('.monaco-workbench .part.sidebar');
+        var measuredW = sidebarEl ? sidebarEl.getBoundingClientRect().width : 0;
+        var currentPct = measuredW > 20
+          ? pxToSidebarPct(measuredW, vw)
+          : getSavedSidebarPct(orient);
+        var nextPct = currentPct < SIDEBAR_MID_PCT ? SIDEBAR_MAX_PCT : SIDEBAR_MIN_PCT;
+        saveSidebarPct(orient, nextPct);
+        var nextW = pctToSidebarWidthPx(nextPct, vw);
         applySidebarWidthPx(nextW);
         forceLayoutRecompute();
-        traceInput('sidebar-snap', 'custom-bar-toggle', { preset: nextPreset, width: nextW, orient: orient });
+        traceInput('sidebar-toggle', 'custom-bar-toggle', { pct: nextPct, width: nextW, orient: orient });
       });
 
       var closeBtn = document.createElement('button');
@@ -2424,6 +2453,44 @@
     }
   }
 
+  var badgeRafId = 0;
+  var pendingBadgePct = null;
+
+  function cancelScheduledBadgeUpdate() {
+    if (badgeRafId && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(badgeRafId);
+    }
+    badgeRafId = 0;
+    pendingBadgePct = null;
+  }
+
+  function setSidebarWidthBadgeText(pct) {
+    var widthBtn = document.querySelector('[data-vsc-role="sidebar-width-toggle"]');
+    if (!widthBtn) return;
+    var clampedInt = Math.max(SIDEBAR_MIN_PCT, Math.min(SIDEBAR_MAX_PCT, Math.round(pct)));
+    var label = clampedInt + '%';
+    if (widthBtn.textContent !== label) {
+      widthBtn.textContent = label;
+    }
+  }
+
+  function scheduleBadgeUpdate(pct) {
+    pendingBadgePct = Math.max(SIDEBAR_MIN_PCT, Math.min(SIDEBAR_MAX_PCT, Math.round(pct)));
+    if (typeof requestAnimationFrame !== 'function') {
+      setSidebarWidthBadgeText(pendingBadgePct);
+      return;
+    }
+    if (badgeRafId) return;
+    badgeRafId = requestAnimationFrame(function() {
+      badgeRafId = 0;
+      if (pendingBadgePct !== null) {
+        var nextPct = pendingBadgePct;
+        pendingBadgePct = null;
+        setSidebarWidthBadgeText(nextPct);
+      }
+    });
+  }
+
   function updateHandlePosition(overrideWidth) {
     var handle = document.querySelector('[data-vsc-role="sidebar-handle"]');
     var edgeTab = document.querySelector('[data-vsc-role="sidebar-edge-tab"]');
@@ -2441,11 +2508,18 @@
       ? overrideWidth
       : ((sRect && sRect.width > 20) ? sRect.width : resolveSidebarWidthPx(getOrientationKey()));
 
-    var widthBtn = document.querySelector('[data-vsc-role="sidebar-width-toggle"]');
-    if (widthBtn) {
-      var vwNow = Math.max(240, window.innerWidth || 390);
-      var pct = Math.max(20, Math.min(90, Math.round((measuredWidth / vwNow) * 100)));
-      widthBtn.textContent = pct + '%';
+    var vwNow = getViewportWidthPx();
+    var isDraggingSidebar = !!(dragSession && dragSession.dragging);
+    var pctSourceWidth = (isDraggingSidebar && dragSession.type === 'edge')
+      ? dragSession.startW
+      : measuredWidth;
+    var effectiveWidthForPct = Math.max(minSidebarWidth(vwNow), Math.min(maxSidebarWidth(vwNow), pctSourceWidth));
+    var pct = computeSidebarPctFromWidthPx(effectiveWidthForPct, vwNow);
+    if (isDraggingSidebar) {
+      scheduleBadgeUpdate(pct);
+    } else {
+      cancelScheduledBadgeUpdate();
+      setSidebarWidthBadgeText(pct);
     }
 
     if (handle) {
@@ -2528,7 +2602,6 @@
       edgeTab.addEventListener('click', function(e) {
         if (Date.now() - lastTouchHandledEdgeTs < 400) return;
         if (e && e.cancelable) e.preventDefault();
-        saveSidebarPreset(getOrientationKey(), 'half');
         openSidebarDrawer('edge-tab-tap');
       });
     }
@@ -4005,9 +4078,9 @@
     }
 
     if (!dragSession.dragging) return;
-    var vw = Math.max(240, window.innerWidth);
-    var minW = minOpenSidebarWidthPx(vw);
-    var maxW = getWideSidebarWidthPx(vw);
+    var vw = getViewportWidthPx();
+    var minW = minSidebarWidth(vw);
+    var maxW = maxSidebarWidth(vw);
 
     if (dragSession.type === 'edge') {
       var offset = Math.max(0, Math.min(dragSession.startW, dx));
@@ -4067,12 +4140,11 @@
       var dx = endX - s.startX;
       var dt = Math.max(1, Date.now() - s.startTime);
       var vx = dx / dt;
-      var vw = Math.max(240, window.innerWidth);
+      var vw = getViewportWidthPx();
       var orient = getOrientationKey();
-      var halfW = getHalfSidebarWidthPx(vw, orient);
-      var wideW = getWideSidebarWidthPx(vw);
-      var closeThreshold = Math.min(140, Math.round(halfW * 0.62));
-      var wideThreshold = Math.round((halfW + wideW) * 0.55);
+      var minW = minSidebarWidth(vw);
+      var maxW = maxSidebarWidth(vw);
+      var closeThreshold = Math.min(140, Math.round(minW * 0.62));
       var sidebar = document.querySelector('.monaco-workbench .part.sidebar');
 
       if (sidebar) {
@@ -4096,19 +4168,18 @@
         } else {
           lastRailTapTs = 0;
           lastTouchHandledRailTs = Date.now();
+          cancelScheduledBadgeUpdate();
           var finalW = s.curW;
-          if (finalW < closeThreshold || (vx < -0.45 && dx < -32)) {
+          if (finalW < closeThreshold || (finalW < minW && vx < -0.45 && dx < -32)) {
             closeSidebarDrawer('rail-drag');
-          } else if (finalW >= wideThreshold || (vx > 0.35 && finalW > halfW + 24)) {
-            saveSidebarPreset(orient, 'wide');
-            applySidebarWidthPx(wideW);
-            forceLayoutRecompute();
-            traceInput('sidebar-snap', 'rail-drag-wide', { width: wideW, orient: orient });
           } else {
-            saveSidebarPreset(orient, 'half');
-            applySidebarWidthPx(halfW);
+            var clampedW = Math.max(minW, Math.min(maxW, Math.round(finalW)));
+            var finalPct = pxToSidebarPct(clampedW, vw);
+            var savedPct = saveSidebarPct(orient, finalPct);
+            var resolvedW = pctToSidebarWidthPx(savedPct, vw);
+            applySidebarWidthPx(resolvedW);
             forceLayoutRecompute();
-            traceInput('sidebar-snap', 'rail-drag-half', { width: halfW, orient: orient });
+            traceInput('sidebar-resize', 'rail-drag', { pct: savedPct, width: resolvedW, orient: orient });
           }
         }
       } else if (s.type === 'edge') {
@@ -4122,7 +4193,6 @@
           }
         } else if (s.fromTab && !isCancel) {
           lastTouchHandledEdgeTs = Date.now();
-          saveSidebarPreset(orient, 'half');
           openSidebarDrawer('edge-tab-tap');
         }
       }

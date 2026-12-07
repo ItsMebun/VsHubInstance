@@ -1229,11 +1229,13 @@ class VSCodiumImprovementsTest {
         assertTrue(mobileCss.contains(".part.sidebar .extension-list-item > .details > .description"))
         assertTrue(mobileCss.contains("-webkit-line-clamp: 2"))
 
-        // JS sizing math, versioned per-instance storage key (no legacy 100% toggle), double-tap close
+        // JS continuous 51%-85% sizing math, versioned per-instance storage key (no legacy 100% toggle), double-tap close
         assertTrue(mobileJs.contains("vscodium_sidebar_v2_"))
         assertTrue(mobileJs.contains("getInstanceStorageScope"))
-        assertTrue(mobileJs.contains("getHalfSidebarWidthPx"))
-        assertTrue(mobileJs.contains("getWideSidebarWidthPx"))
+        assertTrue(mobileJs.contains("pctToSidebarWidthPx"))
+        assertTrue(mobileJs.contains("pxToSidebarPct"))
+        assertTrue(mobileJs.contains("getSavedSidebarPct"))
+        assertTrue(mobileJs.contains("saveSidebarPct"))
         assertTrue(mobileJs.contains("rail-double-tap"))
         assertTrue(mobileJs.contains("edge-tab-tap"))
         assertFalse("Old 60/100 single-tap fullscreen toggle must be removed", mobileJs.contains("SIDEBAR_PCT_KEY_PREFIX"))
@@ -1634,12 +1636,12 @@ class VSCodiumImprovementsTest {
             assertTrue(shimJs.contains("libt_uv.so"))
             assertTrue(shimJs.contains("detectVenvRootFromExecutable"))
 
-            // 5. Custom half-width sidebar, synced webview host bounds, and rail wiring
+            // 5. Continuous percentage-width sidebar (51%-85%), synced webview host bounds, and rail wiring
             val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
             val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
             assertTrue(mobileJs.contains("syncOverlayWebviews"))
             assertTrue(mobileJs.contains("ensureCustomSidebarChrome"))
-            assertTrue(mobileJs.contains("getHalfSidebarWidthPx"))
+            assertTrue(mobileJs.contains("pctToSidebarWidthPx"))
             assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-custom-bar"]"""))
             assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-views"]"""))
             assertTrue(mobileCss.contains("""[data-vsc-role="sidebar-width-toggle"]"""))
@@ -2088,6 +2090,46 @@ class VSCodiumImprovementsTest {
         assertTrue(mobileCss.contains("z-index: 2591 !important;"))
         assertTrue(mobileCss.contains(".menubar-menu-items-holder .monaco-submenu"))
         assertTrue(mobileCss.contains("visibility: visible !important;"))
+    }
+
+    @Test
+    fun testContinuousSidebarResizePersistenceMigrationAndBadge() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+        val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+
+        // 1. Continuous 51%-85% constants and shared viewport-width percentage math
+        assertTrue(mobileJs.contains("SIDEBAR_MIN_PCT = 51"))
+        assertTrue(mobileJs.contains("SIDEBAR_MAX_PCT = 85"))
+        assertTrue(mobileJs.contains("SIDEBAR_MID_PCT = 68"))
+        assertTrue(mobileJs.contains("getViewportWidthPx"))
+        assertTrue(mobileJs.contains("clampSidebarPct"))
+        assertTrue(mobileJs.contains("pctToSidebarWidthPx"))
+        assertTrue(mobileJs.contains("pxToSidebarPct"))
+        assertTrue(mobileJs.contains("computeSidebarPctFromWidthPx"))
+
+        // 2. Legacy preset migration ('half' -> 51, 'wide' -> 85) and removal of preset snapping
+        assertTrue(mobileJs.contains("if (raw === 'wide')"))
+        assertTrue(mobileJs.contains("return saveSidebarPct(orient, SIDEBAR_MAX_PCT);"))
+        assertTrue(mobileJs.contains("if (raw === 'half')"))
+        assertTrue(mobileJs.contains("return saveSidebarPct(orient, SIDEBAR_MIN_PCT);"))
+        assertFalse("Preset snapping helpers must be removed", mobileJs.contains("getSavedSidebarPreset"))
+        assertFalse("Preset snapping helpers must be removed", mobileJs.contains("saveSidebarPreset"))
+        assertFalse("Snap threshold logic must be removed", mobileJs.contains("wideThreshold"))
+        assertFalse("Snap trace events must be removed", mobileJs.contains("sidebar-snap"))
+
+        // 3. rAF-throttled live badge update during drag, midpoint (<68%) toggle shortcut, and non-resetting edge reopen
+        assertTrue(mobileJs.contains("scheduleBadgeUpdate"))
+        assertTrue(mobileJs.contains("requestAnimationFrame"))
+        assertTrue(mobileJs.contains("cancelScheduledBadgeUpdate"))
+        assertTrue(mobileJs.contains("currentPct < SIDEBAR_MID_PCT ? SIDEBAR_MAX_PCT : SIDEBAR_MIN_PCT"))
+        assertTrue(mobileJs.contains("if (finalW < closeThreshold || (finalW < minW && vx < -0.45 && dx < -32))"))
+        assertTrue(mobileJs.contains("traceInput('sidebar-resize', 'rail-drag'"))
+
+        // 4. CSS does not clip or fight --vsc-sidebar-w across 51%-85%
+        assertTrue(mobileCss.contains("width: var(--vsc-sidebar-w, 51vw) !important;"))
+        assertTrue(mobileCss.contains("max-width: 100vw !important;"))
+        assertFalse("Fixed 176px min-width must not override 51% width", mobileCss.contains("min(176px, calc(100vw - 48px))"))
     }
 }
 
