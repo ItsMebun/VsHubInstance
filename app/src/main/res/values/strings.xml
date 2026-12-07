@@ -59,6 +59,10 @@
     <string name="hub_editor_settings_label">Settings JSON (optional)</string>
     <string name="hub_editor_settings_placeholder">{\n  \"editor.fontSize\": 14,\n  \"editor.tabSize\": 2\n}</string>
     <string name="hub_editor_settings_helper">JSON object, e.g. {\"editor.fontSize\": 14}</string>
+    <string name="hub_editor_trust_workspace_label">Trust this workspace automatically</string>
+    <string name="hub_editor_trust_workspace_helper">Sets security.workspace.trust.enabled to false for this instance. Enabled extensions stay trusted either way.</string>
+    <string name="hub_editor_reload_required_banner">Reload required — save and return to the running editor to reload its window and apply changes.</string>
+    <string name="ext_mgr_reload_required_banner">Reload required — save and return to the running editor to apply extension changes.</string>
     <string name="hub_editor_env_label">Environment variables</string>
     <string name="hub_editor_env_placeholder">NODE_ENV=development\nLOG_LEVEL=debug</string>
     <string name="hub_editor_env_helper">KEY=VALUE, one per line</string>

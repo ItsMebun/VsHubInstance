@@ -169,7 +169,8 @@ object InstanceStore {
         val preinstalledExtensions: List<String>,
         val extensionsManifest: List<ManagedExtension>? = null,
         val deletedExtensionIds: List<String> = emptyList(),
-        val pendingEnablementOverrides: Map<String, Boolean>? = null
+        val pendingEnablementOverrides: Map<String, Boolean>? = null,
+        val trustWorkspaceAutomatically: Boolean = InstanceRecord.DEFAULT_TRUST_WORKSPACE_AUTOMATICALLY
     )
 
     /**
@@ -228,7 +229,8 @@ object InstanceStore {
                     preinstalledExtensions = nextLegacyExts,
                     extensionsManifest = nextManifest,
                     deletedExtensionIds = nextDeleted,
-                    pendingEnablementOverrides = nextPendingEnable
+                    pendingEnablementOverrides = nextPendingEnable,
+                    trustWorkspaceAutomatically = patch.trustWorkspaceAutomatically
                 )
                 current[idx] = next
                 if (startFolderChanged) {
@@ -262,7 +264,8 @@ object InstanceStore {
                         .filter { it.isNotEmpty() && it !in manifestLowerSet }
                         .distinct(),
                     pendingEnablementOverrides = (patch.pendingEnablementOverrides ?: emptyMap())
-                        .filterKeys { it in manifestLowerSet }
+                        .filterKeys { it in manifestLowerSet },
+                    trustWorkspaceAutomatically = patch.trustWorkspaceAutomatically
                 )
                 current.add(created)
                 created

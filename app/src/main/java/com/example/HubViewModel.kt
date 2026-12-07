@@ -49,6 +49,7 @@ class HubViewModel @JvmOverloads constructor(
         val settingsJson: String = "",
         val envVarsText: String = "",
         val nodeMemoryMb: String = InstanceRecord.DEFAULT_NODE_MEMORY_MB.toString(),
+        val trustWorkspaceAutomatically: Boolean = InstanceRecord.DEFAULT_TRUST_WORKSPACE_AUTOMATICALLY,
         val selectedExtensions: List<SelectedExtension> = emptyList(),
         val diskExtensions: List<ExtensionSyncManager.DiskInstalledExtension> = emptyList(),
         val deletedExtensionIds: List<String> = emptyList(),
@@ -64,6 +65,7 @@ class HubViewModel @JvmOverloads constructor(
         val initialSettingsJson: String = "",
         val initialEnvVarsText: String = "",
         val initialNodeMemoryMb: String = InstanceRecord.DEFAULT_NODE_MEMORY_MB.toString(),
+        val initialTrustWorkspaceAutomatically: Boolean = InstanceRecord.DEFAULT_TRUST_WORKSPACE_AUTOMATICALLY,
         val initialManifestSignature: List<Triple<String, String, Boolean>> = emptyList(),
         val initialDeletedExtensionIds: List<String> = emptyList(),
         val nameError: String? = null,
@@ -122,6 +124,13 @@ class HubViewModel @JvmOverloads constructor(
                 settingsJson != initialSettingsJson ||
                 envVarsText != initialEnvVarsText ||
                 nodeMemoryMb != initialNodeMemoryMb ||
+                trustWorkspaceAutomatically != initialTrustWorkspaceAutomatically ||
+                deletedExtensionIds != initialDeletedExtensionIds ||
+                currentManifestSignature() != initialManifestSignature
+
+        fun hasTrustOrExtensionChanges(): Boolean =
+            trustWorkspaceAutomatically != initialTrustWorkspaceAutomatically ||
+                settingsJson != initialSettingsJson ||
                 deletedExtensionIds != initialDeletedExtensionIds ||
                 currentManifestSignature() != initialManifestSignature
 
@@ -242,6 +251,7 @@ class HubViewModel @JvmOverloads constructor(
             settingsJson = initialJson,
             envVarsText = initialEnv,
             nodeMemoryMb = initialMem,
+            trustWorkspaceAutomatically = record.trustWorkspaceAutomatically,
             selectedExtensions = initialSelected,
             deletedExtensionIds = record.deletedExtensionIds,
             pendingEnablementOverrides = record.pendingEnablementOverrides,
@@ -256,6 +266,7 @@ class HubViewModel @JvmOverloads constructor(
             initialSettingsJson = initialJson,
             initialEnvVarsText = initialEnv,
             initialNodeMemoryMb = initialMem,
+            initialTrustWorkspaceAutomatically = record.trustWorkspaceAutomatically,
             initialManifestSignature = signature,
             initialDeletedExtensionIds = record.deletedExtensionIds
         )
@@ -457,6 +468,10 @@ class HubViewModel @JvmOverloads constructor(
 
     fun onEnvVarsChanged(value: String) {
         _editorState.value = _editorState.value?.copy(envVarsText = value, envVarsError = null)
+    }
+
+    fun onTrustWorkspaceAutomaticallyChanged(enabled: Boolean) {
+        _editorState.value = _editorState.value?.copy(trustWorkspaceAutomatically = enabled)
     }
 
     fun onNodeMemoryChanged(value: String) {
@@ -1181,7 +1196,7 @@ class HubViewModel @JvmOverloads constructor(
             }
         }
 
-        _instances.value = InstanceStore.updateUserFields(
+        val updatedList = InstanceStore.updateUserFields(
             context = context,
             id = targetId,
             patch = InstanceStore.UserFieldsPatch(
@@ -1193,9 +1208,16 @@ class HubViewModel @JvmOverloads constructor(
                 preinstalledExtensions = legacySpecs,
                 extensionsManifest = manifestToSave,
                 deletedExtensionIds = current.deletedExtensionIds,
-                pendingEnablementOverrides = current.pendingEnablementOverrides
+                pendingEnablementOverrides = current.pendingEnablementOverrides,
+                trustWorkspaceAutomatically = current.trustWorkspaceAutomatically
             )
         )
+        _instances.value = updatedList
+        if (!isTargetRunning) {
+            updatedList.firstOrNull { it.id == targetId }?.let { savedRecord ->
+                ServerInstaller.syncInstanceSettings(context, savedRecord)
+            }
+        }
         stopExtensionBackgroundTasks()
         _showDiscardDialog.value = false
         _editorState.value = null

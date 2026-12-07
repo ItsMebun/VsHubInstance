@@ -128,7 +128,8 @@ data class InstanceRecord(
     val lastActiveAt: Long = 0L,
     val extensionsManifest: List<ManagedExtension> = preinstalledExtensions.mapNotNull { ManagedExtension.fromLegacySpec(it) },
     val deletedExtensionIds: List<String> = emptyList(),
-    val pendingEnablementOverrides: Map<String, Boolean> = emptyMap()
+    val pendingEnablementOverrides: Map<String, Boolean> = emptyMap(),
+    val trustWorkspaceAutomatically: Boolean = DEFAULT_TRUST_WORKSPACE_AUTOMATICALLY
 ) {
     data class OpenTarget(
         val path: String,
@@ -184,6 +185,7 @@ data class InstanceRecord(
         const val MAX_NAME_LENGTH = 40
         const val MIN_NODE_MEMORY_MB = 128
         const val DEFAULT_NODE_MEMORY_MB = 512
+        const val DEFAULT_TRUST_WORKSPACE_AUTOMATICALLY = true
 
         val PROTECTED_ENV_KEYS: Set<String> = setOf(
             "HOME",
@@ -486,7 +488,11 @@ data class InstanceRecord(
                 lastActiveAt = obj.optLong("lastActiveAt", 0L).coerceAtLeast(0L),
                 extensionsManifest = manifestList,
                 deletedExtensionIds = deletedList,
-                pendingEnablementOverrides = pendingEnableMap
+                pendingEnablementOverrides = pendingEnableMap,
+                trustWorkspaceAutomatically = obj.optBoolean(
+                    "trustWorkspaceAutomatically",
+                    DEFAULT_TRUST_WORKSPACE_AUTOMATICALLY
+                )
             )
         }
     }
@@ -530,6 +536,7 @@ data class InstanceRecord(
             put("stablePort", persistedPort)
             if (lastActiveAt > 0L) put("lastActiveAt", lastActiveAt)
             put("usesLegacyPaths", usesLegacyPaths)
+            put("trustWorkspaceAutomatically", trustWorkspaceAutomatically)
         }
     }
 }

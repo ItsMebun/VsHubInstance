@@ -86,6 +86,7 @@ object WebViewConfigurator {
         fun onIdeDisabledExtensionsChanged(disabledBaseIdsLower: Set<String>)
         fun onPendingEnablementSynced()
         fun getPendingEnablementOverridesJson(): String = "{}"
+        fun getTrustSettingsJson(): String = "{}"
     }
 
     interface ReconcileActionHandler {
@@ -180,6 +181,12 @@ object WebViewConfigurator {
         fun getPendingOverridesJson(authToken: String?): String {
             if (!isAuthorized(authToken)) return "{}"
             return handler.getPendingEnablementOverridesJson()
+        }
+
+        @JavascriptInterface
+        fun getTrustSettingsJson(authToken: String?): String {
+            if (!isAuthorized(authToken)) return "{}"
+            return handler.getTrustSettingsJson()
         }
 
         internal fun isAuthorized(authToken: String?): Boolean {
@@ -697,12 +704,17 @@ object WebViewConfigurator {
         webView: WebView,
         port: Int,
         bridgeToken: String,
-        pendingOverrides: Map<String, Boolean>
+        pendingOverrides: Map<String, Boolean>,
+        initialTrustSettingsJson: String = "{}"
     ) {
         if (port <= 0 || bridgeToken.isBlank()) return
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
 
-        val script = buildExtensionEnablementSyncScript(bridgeToken, pendingOverrides)
+        val script = buildExtensionEnablementSyncScript(
+            bridgeToken = bridgeToken,
+            pendingOverrides = pendingOverrides,
+            initialTrustSettingsJson = initialTrustSettingsJson
+        )
         val allowedOrigins = setOf(
             "http://127.0.0.1:$port",
             "http://localhost:$port"
@@ -716,11 +728,13 @@ object WebViewConfigurator {
 
     internal fun buildExtensionEnablementSyncScript(
         bridgeToken: String,
-        pendingOverrides: Map<String, Boolean>
+        pendingOverrides: Map<String, Boolean>,
+        initialTrustSettingsJson: String = "{}"
     ): String {
         val quotedToken = JSONObject.quote(bridgeToken)
         val pendingJson = buildPendingOverridesJson(pendingOverrides)
         val quotedPending = JSONObject.quote(pendingJson)
+        val quotedTrust = JSONObject.quote(initialTrustSettingsJson.ifBlank { "{}" })
         return """
             (function() {
                 if (window.top !== window) return;
@@ -733,7 +747,11 @@ object WebViewConfigurator {
                 var GLOBAL_DB = 'vscode-web-state-db-global';
                 var DB_PREFIX = 'vscode-web-state-db-';
                 var STORE = 'ItemTable';
+                var USERDATA_DB = 'vscode-web-db';
+                var USERDATA_STORE = 'vscode-userdata-store';
+                var USER_SETTINGS_KEY = '/User/settings.json';
                 var fallbackPendingJson = $quotedPending || '{}';
+                var fallbackTrustJson = $quotedTrust || '{}';
 
                 function getBridge() {
                     return window.$EXTENSION_JS_INTERFACE_NAME;
@@ -758,8 +776,29 @@ object WebViewConfigurator {
                     }
                 }
 
+                function readLiveTrustSettings() {
+                    var raw = fallbackTrustJson;
+                    try {
+                        var b = getBridge();
+                        if (b && typeof b.getTrustSettingsJson === 'function') {
+                            var live = b.getTrustSettingsJson(bridgeToken);
+                            if (live && typeof live === 'string') {
+                                raw = live;
+                            }
+                        }
+                    } catch (_) {}
+                    try {
+                        var parsed = JSON.parse(raw || '{}');
+                        return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+                    } catch (_) {
+                        return {};
+                    }
+                }
+
                 var sessionPending = readLivePendingOverrides();
+                var sessionTrustSettings = readLiveTrustSettings();
                 var appliedDbNames = Object.create(null);
+                var appliedUserDataDb = false;
                 var globalCommitNotified = false;
                 var suppressPutNotify = false;
 
@@ -920,12 +959,189 @@ object WebViewConfigurator {
                     };
                 }
 
+                function decodeUserdataValue(raw) {
+                    if (!raw) return '';
+                    if (typeof raw === 'string') return raw;
+                    try {
+                        if (raw instanceof ArrayBuffer) {
+                            raw = new Uint8Array(raw);
+                        } else if (ArrayBuffer.isView(raw) && !(raw instanceof Uint8Array)) {
+                            raw = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+                        }
+                        if (raw && typeof raw.length === 'number') {
+                            if (typeof TextDecoder === 'function') {
+                                return new TextDecoder('utf-8').decode(raw);
+                            }
+                            var str = '';
+                            for (var i = 0; i < raw.length; i++) {
+                                str += String.fromCharCode(raw[i]);
+                            }
+                            return str;
+                        }
+                    } catch (_) {}
+                    return '';
+                }
+
+                function encodeUserdataText(text) {
+                    if (typeof TextEncoder === 'function') {
+                        return new TextEncoder().encode(text);
+                    }
+                    var arr = new Uint8Array(text.length);
+                    for (var i = 0; i < text.length; i++) {
+                        arr[i] = text.charCodeAt(i) & 0xff;
+                    }
+                    return arr;
+                }
+
+                function stripJsonc(text) {
+                    if (!text || typeof text !== 'string') return '{}';
+                    var out = '';
+                    var inStr = false;
+                    var esc = false;
+                    var i = 0;
+                    var n = text.length;
+                    while (i < n) {
+                        var ch = text[i];
+                        if (inStr) {
+                            out += ch;
+                            if (esc) {
+                                esc = false;
+                            } else if (ch === '\\') {
+                                esc = true;
+                            } else if (ch === '"') {
+                                inStr = false;
+                            }
+                            i++;
+                            continue;
+                        }
+                        if (ch === '"') {
+                            inStr = true;
+                            out += ch;
+                            i++;
+                        } else if (ch === '/' && i + 1 < n && text[i + 1] === '/') {
+                            i += 2;
+                            while (i < n && text[i] !== '\n' && text[i] !== '\r') i++;
+                        } else if (ch === '/' && i + 1 < n && text[i + 1] === '*') {
+                            i += 2;
+                            while (i + 1 < n && !(text[i] === '*' && text[i + 1] === '/')) i++;
+                            i += 2;
+                        } else {
+                            out += ch;
+                            i++;
+                        }
+                    }
+                    var cleaned = '';
+                    inStr = false;
+                    esc = false;
+                    for (var j = 0; j < out.length; j++) {
+                        var c = out[j];
+                        if (inStr) {
+                            cleaned += c;
+                            if (esc) { esc = false; }
+                            else if (c === '\\') { esc = true; }
+                            else if (c === '"') { inStr = false; }
+                            continue;
+                        }
+                        if (c === '"') {
+                            inStr = true;
+                            cleaned += c;
+                        } else if (c === ',') {
+                            var k = j + 1;
+                            while (k < out.length && /\s/.test(out[k])) k++;
+                            if (k < out.length && (out[k] === '}' || out[k] === ']')) {
+                                continue;
+                            }
+                            cleaned += c;
+                        } else {
+                            cleaned += c;
+                        }
+                    }
+                    var trimmed = cleaned.trim();
+                    return trimmed || '{}';
+                }
+
+                function mergeTrustOverlayIntoSettingsText(rawText, overlay) {
+                    var obj = {};
+                    if (rawText && rawText.trim()) {
+                        try {
+                            var parsed = JSON.parse(stripJsonc(rawText));
+                            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                                obj = parsed;
+                            }
+                        } catch (_) {
+                            obj = {};
+                        }
+                    }
+                    if (typeof overlay['security.workspace.trust.enabled'] === 'boolean') {
+                        obj['security.workspace.trust.enabled'] = overlay['security.workspace.trust.enabled'];
+                    }
+                    var support = overlay['extensions.supportUntrustedWorkspaces'];
+                    if (support && typeof support === 'object' && !Array.isArray(support) && Object.keys(support).length > 0) {
+                        obj['extensions.supportUntrustedWorkspaces'] = support;
+                    } else {
+                        delete obj['extensions.supportUntrustedWorkspaces'];
+                    }
+                    return JSON.stringify(obj, null, 2);
+                }
+
+                function syncUserDataDb(db, overlay) {
+                    if (!overlay || typeof overlay !== 'object' || Object.keys(overlay).length === 0) return;
+                    var tx = db.transaction(USERDATA_STORE, 'readwrite');
+                    var store = tx.objectStore(USERDATA_STORE);
+                    var targetKeys = {};
+                    targetKeys[USER_SETTINGS_KEY] = true;
+
+                    function updateSettingsKey(keyPath) {
+                        var getReq = store.get(keyPath);
+                        getReq.onsuccess = function() {
+                            try {
+                                var rawText = decodeUserdataValue(getReq.result);
+                                var updatedText = mergeTrustOverlayIntoSettingsText(rawText, overlay);
+                                store.put(encodeUserdataText(updatedText), keyPath);
+                            } catch (_) {}
+                        };
+                    }
+
+                    if (typeof store.getAllKeys === 'function') {
+                        var keysReq = store.getAllKeys();
+                        keysReq.onsuccess = function() {
+                            try {
+                                var keys = keysReq.result || [];
+                                for (var i = 0; i < keys.length; i++) {
+                                    var k = keys[i];
+                                    if (typeof k === 'string' &&
+                                        (k === USER_SETTINGS_KEY ||
+                                         (k.indexOf('/User/profiles/') === 0 && k.slice(-14) === '/settings.json'))) {
+                                        targetKeys[k] = true;
+                                    }
+                                }
+                            } catch (_) {}
+                            var allTargets = Object.keys(targetKeys);
+                            for (var j = 0; j < allTargets.length; j++) {
+                                updateSettingsKey(allTargets[j]);
+                            }
+                        };
+                        keysReq.onerror = function() {
+                            updateSettingsKey(USER_SETTINGS_KEY);
+                        };
+                    } else {
+                        updateSettingsKey(USER_SETTINGS_KEY);
+                    }
+                }
+
                 window.__vscodiumApplyPendingEnablement = function() {
                     var fresh = readLivePendingOverrides();
                     if (Object.keys(fresh).length === 0) return;
                     sessionPending = fresh;
                     appliedDbNames = Object.create(null);
                     globalCommitNotified = false;
+                };
+
+                window.__vscodiumApplyPendingSettings = function() {
+                    var fresh = readLiveTrustSettings();
+                    if (!fresh || typeof fresh !== 'object') return;
+                    sessionTrustSettings = fresh;
+                    appliedUserDataDb = false;
                 };
 
                 // Patch IDBObjectStore.prototype.put and .delete for live UI toggle writes
@@ -960,12 +1176,28 @@ object WebViewConfigurator {
                     var origOpen = window.indexedDB.open.bind(window.indexedDB);
                     window.indexedDB.open = function(name, version) {
                         var req = (arguments.length > 1) ? origOpen(name, version) : origOpen(name);
-                        if ((isGlobalDbName(name) || isWorkspaceStateDbName(name)) &&
+                        var isUserData = (name === USERDATA_DB);
+                        if ((isGlobalDbName(name) || isWorkspaceStateDbName(name) || isUserData) &&
                             req && typeof req.addEventListener === 'function') {
                             req.addEventListener('success', function() {
                                 try {
                                     var db = req.result;
-                                    if (!db || !db.objectStoreNames || !db.objectStoreNames.contains(STORE)) return;
+                                    if (!db || !db.objectStoreNames) return;
+                                    if (isUserData) {
+                                        if (!db.objectStoreNames.contains(USERDATA_STORE)) return;
+                                        if (!sessionTrustSettings || Object.keys(sessionTrustSettings).length === 0) {
+                                            var latestTrust = readLiveTrustSettings();
+                                            if (latestTrust && Object.keys(latestTrust).length > 0) {
+                                                sessionTrustSettings = latestTrust;
+                                            }
+                                        }
+                                        if (!appliedUserDataDb) {
+                                            appliedUserDataDb = true;
+                                            syncUserDataDb(db, sessionTrustSettings);
+                                        }
+                                        return;
+                                    }
+                                    if (!db.objectStoreNames.contains(STORE)) return;
                                     if (Object.keys(sessionPending).length === 0) {
                                         var latest = readLivePendingOverrides();
                                         if (Object.keys(latest).length > 0) {

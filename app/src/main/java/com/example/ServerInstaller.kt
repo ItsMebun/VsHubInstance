@@ -155,7 +155,8 @@ object ServerInstaller {
                     nativeLibDir = nativeLibDir,
                     toolsBinDir = toolsDirs.toolsBinDir,
                     symlinksExecutable = toolsDirs.symlinksExecutable,
-                    context = context
+                    context = context,
+                    instance = instance
                 )
 
                 // Extract platform shim, network DNS preload, and CA cert bundle from assets
@@ -994,7 +995,8 @@ object ServerInstaller {
         nativeLibDir: String? = null,
         toolsBinDir: File? = null,
         symlinksExecutable: Boolean = false,
-        context: Context? = null
+        context: Context? = null,
+        instance: InstanceRecord? = null
     ) {
         try {
             val mobileDefaults = loadMobileDefaultsJson(context)
@@ -1007,7 +1009,8 @@ object ServerInstaller {
                 nativeLibDir = nativeLibDir,
                 toolsBinDir = toolsBinDir,
                 symlinksExecutable = symlinksExecutable,
-                mobileDefaults = mobileDefaults
+                mobileDefaults = mobileDefaults,
+                instance = instance
             )
 
             val machineSettingsFile = File(File(userDataDir, "Machine").apply { mkdirs() }, "settings.json")
@@ -1049,7 +1052,8 @@ object ServerInstaller {
         nativeLibDir: String? = null,
         toolsBinDir: File? = null,
         symlinksExecutable: Boolean = false,
-        mobileDefaults: JSONObject? = null
+        mobileDefaults: JSONObject? = null,
+        instance: InstanceRecord? = null
     ) {
         val json = if (settingsFile.exists()) {
             try {
@@ -1195,8 +1199,116 @@ object ServerInstaller {
             }
         }
 
+        if (instance != null && applyManagedTrustSettings(json, instance)) {
+            modified = true
+        }
+
         if (modified) {
-            settingsFile.writeText(json.toString(2))
+            writeSettingsJsonAtomically(settingsFile, json)
+        }
+    }
+
+    internal fun buildSupportUntrustedWorkspacesJson(instance: InstanceRecord): JSONObject {
+        val deletedLower = instance.deletedExtensionIds
+            .map { ExtensionSyncManager.baseIdLower(it) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val supportObj = JSONObject()
+        for (ext in instance.effectiveManifest()) {
+            val baseLower = ext.baseIdLower()
+            if (baseLower.isEmpty() || baseLower in deletedLower) continue
+            if (ext.enabled) {
+                supportObj.put(baseLower, JSONObject().put("supported", true))
+            }
+        }
+        return supportObj
+    }
+
+    internal fun buildTrustSettingsOverlay(instance: InstanceRecord): JSONObject {
+        return JSONObject().apply {
+            put("security.workspace.trust.enabled", !instance.trustWorkspaceAutomatically)
+            put("extensions.supportUntrustedWorkspaces", buildSupportUntrustedWorkspacesJson(instance))
+        }
+    }
+
+    internal fun applyManagedTrustSettings(json: JSONObject, instance: InstanceRecord): Boolean {
+        var changed = false
+        val desiredTrustEnabled = !instance.trustWorkspaceAutomatically
+        if (!json.has("security.workspace.trust.enabled") ||
+            json.opt("security.workspace.trust.enabled") != desiredTrustEnabled
+        ) {
+            json.put("security.workspace.trust.enabled", desiredTrustEnabled)
+            changed = true
+        }
+
+        val desiredSupport = buildSupportUntrustedWorkspacesJson(instance)
+        val existingSupport = json.optJSONObject("extensions.supportUntrustedWorkspaces")
+        if (desiredSupport.length() == 0) {
+            if (json.has("extensions.supportUntrustedWorkspaces")) {
+                json.remove("extensions.supportUntrustedWorkspaces")
+                changed = true
+            }
+        } else if (existingSupport == null || existingSupport.toString() != desiredSupport.toString()) {
+            json.put("extensions.supportUntrustedWorkspaces", desiredSupport)
+            changed = true
+        }
+        return changed
+    }
+
+    internal fun syncInstanceSettings(
+        context: Context,
+        instance: InstanceRecord,
+        userDataDir: File? = null
+    ) {
+        try {
+            val targetUserDataDir = userDataDir ?: InstanceStore.resolvePaths(context, instance).userDataDir
+            val userSettingsFile = File(File(targetUserDataDir, "User").apply { mkdirs() }, "settings.json")
+            val json = if (userSettingsFile.exists()) {
+                try {
+                    JSONObject(userSettingsFile.readText(Charsets.UTF_8))
+                } catch (_: Exception) {
+                    JSONObject()
+                }
+            } else {
+                JSONObject()
+            }
+            var modified = !userSettingsFile.exists()
+            if (!instance.settingsJson.isNullOrBlank()) {
+                try {
+                    val customObj = JSONObject(instance.settingsJson)
+                    if (customObj.length() > 0) {
+                        InstanceRecord.mergeJsonInto(json, customObj)
+                        modified = true
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Ignoring invalid instance custom settings JSON during sync", e)
+                }
+            }
+            if (applyManagedTrustSettings(json, instance)) {
+                modified = true
+            }
+            if (modified) {
+                writeSettingsJsonAtomically(userSettingsFile, json)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to sync trust settings for instance ${instance.id}", e)
+        }
+    }
+
+    private fun writeSettingsJsonAtomically(settingsFile: File, json: JSONObject) {
+        settingsFile.parentFile?.mkdirs()
+        val tmp = File(settingsFile.parentFile, "${settingsFile.name}.tmp")
+        val content = json.toString(2)
+        FileOutputStream(tmp).use { out ->
+            out.write(content.toByteArray(Charsets.UTF_8))
+            out.fd.sync()
+        }
+        if (!tmp.renameTo(settingsFile)) {
+            if (settingsFile.exists()) settingsFile.delete()
+            if (!tmp.renameTo(settingsFile)) {
+                settingsFile.writeText(content, Charsets.UTF_8)
+                tmp.delete()
+            }
         }
     }
 

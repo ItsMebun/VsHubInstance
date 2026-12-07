@@ -79,6 +79,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -315,9 +317,12 @@ fun HubRootScreen(
 
     val context = LocalContext.current
     if (activeEditor != null) {
+        val isEditingRunning = activeEditor.editingId != null &&
+            instanceStates[activeEditor.editingId]?.isActive() == true
         if (activeEditor.isExtensionsManagerOpen) {
             ExtensionsManagerScreen(
                 state = activeEditor,
+                isTargetRunning = isEditingRunning,
                 onBack = viewModel::closeExtensionsManager,
                 onSelectTab = viewModel::selectExtensionsManagerTab,
                 onSearchQueryChanged = viewModel::onExtensionSearchQueryChanged,
@@ -340,8 +345,6 @@ fun HubRootScreen(
                 unshrunkRootHeightByWidth = unshrunkRootHeightByWidth
             )
         } else {
-            val isEditingRunning = activeEditor.editingId != null &&
-                instanceStates[activeEditor.editingId]?.isActive() == true
             BackHandler { viewModel.requestCloseEditor() }
             InstanceEditorScreen(
                 state = activeEditor,
@@ -352,6 +355,7 @@ fun HubRootScreen(
                 onStartFolderChanged = viewModel::onStartFolderChanged,
                 onSettingsJsonChanged = viewModel::onSettingsJsonChanged,
                 onEnvVarsChanged = viewModel::onEnvVarsChanged,
+                onTrustWorkspaceAutomaticallyChanged = viewModel::onTrustWorkspaceAutomaticallyChanged,
                 onNodeMemoryChanged = viewModel::onNodeMemoryChanged,
                 onNodeMemorySliderChanged = viewModel::onNodeMemorySliderChanged,
                 onOpenExtensionsManager = { viewModel.openExtensionsManager(context) },
@@ -844,6 +848,7 @@ internal fun InstanceEditorScreen(
     onEnvVarsChanged: (String) -> Unit,
     onNodeMemoryChanged: (String) -> Unit,
     onToggleSection: (HubViewModel.EditorSection) -> Unit = {},
+    onTrustWorkspaceAutomaticallyChanged: (Boolean) -> Unit = {},
     onNodeMemorySliderChanged: (Int) -> Unit = {},
     onOpenExtensionsManager: () -> Unit = {},
     onExtensionSearchQueryChanged: (String) -> Unit = {},
@@ -976,6 +981,26 @@ internal fun InstanceEditorScreen(
                     .navigationBarsPadding()
             ) {
                 HorizontalDivider(thickness = 1.dp, color = colors.outline)
+                if (state.editingId != null && isEditingRunning && state.hasTrustOrExtensionChanges()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(colors.tonalContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = stringResource(R.string.hub_editor_reload_required_banner),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.accent,
+                            modifier = Modifier
+                                .widthIn(max = 640.dp)
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                                .testTag("editor_reload_required_banner")
+                        )
+                    }
+                    HorizontalDivider(thickness = 1.dp, color = colors.outline)
+                }
                 Box(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center
@@ -1195,11 +1220,18 @@ internal fun InstanceEditorScreen(
                 val envSummary = if (!envExpanded) {
                     val hasJson = state.settingsJson.isNotBlank()
                     val envCount = state.envVarsText.lines().count { it.isNotBlank() }
-                    when {
+                    val base = when {
                         !hasJson && envCount == 0 -> "Default"
                         hasJson && envCount == 0 -> "Custom JSON"
                         !hasJson -> "$envCount env vars"
                         else -> "Custom JSON \u00B7 $envCount env vars"
+                    }
+                    if (state.trustWorkspaceAutomatically) {
+                        base
+                    } else if (base == "Default") {
+                        "Trust prompt"
+                    } else {
+                        "$base \u00B7 Trust prompt"
                     }
                 } else null
 
@@ -1212,6 +1244,50 @@ internal fun InstanceEditorScreen(
                     hasError = envHasError,
                     onToggle = { onToggleSection(HubViewModel.EditorSection.ENVIRONMENT) }
                 ) {
+                    Surface(
+                        shape = fieldShape,
+                        color = colors.field,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("editor_trust_workspace_row")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.hub_editor_trust_workspace_label),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.text
+                                )
+                                Text(
+                                    text = stringResource(R.string.hub_editor_trust_workspace_helper),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.secondaryText
+                                )
+                            }
+                            Switch(
+                                checked = state.trustWorkspaceAutomatically,
+                                onCheckedChange = onTrustWorkspaceAutomaticallyChanged,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = colors.onAccent,
+                                    checkedTrackColor = colors.accent,
+                                    uncheckedThumbColor = colors.secondaryText,
+                                    uncheckedTrackColor = colors.surface
+                                ),
+                                modifier = Modifier.testTag("editor_trust_workspace_switch")
+                            )
+                        }
+                    }
+
                     TextField(
                         value = state.settingsJson,
                         onValueChange = onSettingsJsonChanged,

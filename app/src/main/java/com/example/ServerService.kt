@@ -387,6 +387,14 @@ class ServerService : Service() {
                         }
                     }
 
+                    withContext(Dispatchers.IO) {
+                        ServerInstaller.syncInstanceSettings(
+                            context = applicationContext,
+                            instance = updatedRecord,
+                            userDataDir = dirs.userDataDir
+                        )
+                    }
+
                     updateInstanceState(instanceId, gen, ServerState.Installing("Starting VSCodium"))
 
                     val proc = ServerProcess(
@@ -570,13 +578,22 @@ class ServerService : Service() {
                 managedInstances[instanceId]?.generation?.get() == gen
             }
             if (!stillCurrent) return@launch
-            ExtensionInstaller.reconcile(
+            val reconcileResult = ExtensionInstaller.reconcile(
                 context = appCtx,
                 instance = record,
                 extensionsDir = dirs.extensionsDir,
                 tmpDir = dirs.tmpDir,
                 openVsxClient = openVsxClient,
                 persistToStore = true
+            )
+            val syncedRecord = when (reconcileResult) {
+                is ExtensionInstaller.ReconcileResult.Success -> reconcileResult.updatedRecord
+                ExtensionInstaller.ReconcileResult.Cancelled -> record
+            }
+            ServerInstaller.syncInstanceSettings(
+                context = appCtx,
+                instance = syncedRecord,
+                userDataDir = dirs.userDataDir
             )
         }
         synchronized(stateLock) {

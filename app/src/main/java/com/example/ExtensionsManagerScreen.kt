@@ -122,6 +122,7 @@ internal fun ExtensionsManagerScreen(
     onCheckForUpdate: (String) -> Unit,
     onApplyUpdate: (OpenVsxSearchResult) -> Unit,
     onLoadIcon: (String?, (ByteArray?) -> Unit) -> Unit,
+    isTargetRunning: Boolean = false,
     rootWidthPx: Int = 0,
     rootHeightPx: Int = 0,
     unshrunkRootHeightByWidth: Map<Int, Int> = emptyMap()
@@ -130,6 +131,7 @@ internal fun ExtensionsManagerScreen(
         BackHandler { onCloseDetail() }
         ExtensionDetailScreen(
             state = state,
+            isTargetRunning = isTargetRunning,
             onBack = onCloseDetail,
             onRetry = onRetryDetail,
             onCheckForUpdate = { onCheckForUpdate(state.detailExtensionId) },
@@ -260,6 +262,31 @@ internal fun ExtensionsManagerScreen(
                             )
                         }
                     )
+                }
+                if (isTargetRunning && state.hasTrustOrExtensionChanges()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = colors.tonalContainer,
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .widthIn(max = 640.dp)
+                                .fillMaxWidth()
+                                .testTag("ext_mgr_reload_required_banner")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.ext_mgr_reload_required_banner),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.accent,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -863,6 +890,7 @@ private fun BrowseResultCard(
 @Composable
 private fun ExtensionDetailScreen(
     state: HubViewModel.EditorUiState,
+    isTargetRunning: Boolean = false,
     onBack: () -> Unit,
     onRetry: () -> Unit,
     onCheckForUpdate: () -> Unit,
@@ -944,6 +972,23 @@ private fun ExtensionDetailScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (isTargetRunning && state.hasTrustOrExtensionChanges()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.tonalContainer,
+                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ext_mgr_reload_required_banner")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.ext_mgr_reload_required_banner),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.accent,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
+                    }
+                }
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = colors.surface,

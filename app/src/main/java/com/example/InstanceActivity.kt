@@ -211,7 +211,11 @@ class InstanceActivity : ComponentActivity(),
     private var isShowingLoadingHtml: Boolean = false
     @Volatile
     private var cachedPendingOverridesJson: String = "{}"
+    @Volatile
+    private var cachedTrustSettingsJson: String = "{}"
     private var lastAppliedExtensionsSignature: List<Triple<String, String, Boolean>> = emptyList()
+    private var lastAppliedTrustSignature: Pair<Boolean, String?> =
+        InstanceRecord.DEFAULT_TRUST_WORKSPACE_AUTOMATICALLY to null
 
     internal var showExitPrompt by mutableStateOf(false)
     internal var exitActionInFlight by mutableStateOf(false)
@@ -325,9 +329,11 @@ class InstanceActivity : ComponentActivity(),
         }
         instanceRecord = loaded
         cachedPendingOverridesJson = WebViewConfigurator.buildPendingOverridesJson(loaded.pendingEnablementOverrides)
+        cachedTrustSettingsJson = ServerInstaller.buildTrustSettingsOverlay(loaded).toString()
         lastAppliedExtensionsSignature = loaded.effectiveManifest().map {
             Triple(ExtensionSyncManager.baseIdLower(it.id), it.version.trim(), it.enabled)
         }
+        lastAppliedTrustSignature = loaded.trustWorkspaceAutomatically to loaded.settingsJson
         showExitPrompt = savedInstanceState?.getBoolean(KEY_EXIT_PROMPT_VISIBLE, false) == true
 
         keyInjector = WebKeyInjector(
@@ -725,17 +731,22 @@ class InstanceActivity : ComponentActivity(),
                     cachedPendingOverridesJson = WebViewConfigurator.buildPendingOverridesJson(
                         latest.pendingEnablementOverrides
                     )
+                    cachedTrustSettingsJson = ServerInstaller.buildTrustSettingsOverlay(latest).toString()
                     val latestSig = latest.effectiveManifest().map {
                         Triple(ExtensionSyncManager.baseIdLower(it.id), it.version.trim(), it.enabled)
                     }
+                    val latestTrustSig = latest.trustWorkspaceAutomatically to latest.settingsJson
                     val needsWorkbenchRefresh = latest.pendingEnablementOverrides.isNotEmpty() ||
-                        latestSig != lastAppliedExtensionsSignature
+                        latestSig != lastAppliedExtensionsSignature ||
+                        latestTrustSig != lastAppliedTrustSignature
                     if (needsWorkbenchRefresh) {
                         lastAppliedExtensionsSignature = latestSig
+                        lastAppliedTrustSignature = latestTrustSig
                         withContext(Dispatchers.Main) {
                             if (!isFinishing && !isDestroyed && webView != null) {
                                 webView?.evaluateJavascript(
-                                    "window.__vscodiumApplyPendingEnablement && window.__vscodiumApplyPendingEnablement();",
+                                    "window.__vscodiumApplyPendingEnablement && window.__vscodiumApplyPendingEnablement();" +
+                                        "window.__vscodiumApplyPendingSettings && window.__vscodiumApplyPendingSettings();",
                                     null
                                 )
                                 webView?.reload()
@@ -934,7 +945,13 @@ class InstanceActivity : ComponentActivity(),
         WebViewConfigurator.installResponsiveDocumentStartScript(wv, port, sessionBridgeToken, id)
         WebViewConfigurator.installClipboardPolyfill(wv, port, sessionBridgeToken)
         WebViewConfigurator.installThemeAndPreconnectScript(wv, port, sessionBridgeToken)
-        WebViewConfigurator.installExtensionEnablementSyncScript(wv, port, sessionBridgeToken, pendingOverrides)
+        WebViewConfigurator.installExtensionEnablementSyncScript(
+            webView = wv,
+            port = port,
+            bridgeToken = sessionBridgeToken,
+            pendingOverrides = pendingOverrides,
+            initialTrustSettingsJson = cachedTrustSettingsJson
+        )
         keyInjector.installDocumentStartScript(wv, port)
         bridgesInstalledForPort = port
     }
@@ -1081,8 +1098,13 @@ class InstanceActivity : ComponentActivity(),
         InstanceStore.applyIdeDisabledExtensions(this, instanceRecord.id, disabledBaseIdsLower)?.let { updated ->
             instanceRecord = updated
             cachedPendingOverridesJson = WebViewConfigurator.buildPendingOverridesJson(updated.pendingEnablementOverrides)
+            cachedTrustSettingsJson = ServerInstaller.buildTrustSettingsOverlay(updated).toString()
             lastAppliedExtensionsSignature = updated.effectiveManifest().map {
                 Triple(ExtensionSyncManager.baseIdLower(it.id), it.version.trim(), it.enabled)
+            }
+            lastAppliedTrustSignature = updated.trustWorkspaceAutomatically to updated.settingsJson
+            lifecycleScope.launch(Dispatchers.IO) {
+                ServerInstaller.syncInstanceSettings(applicationContext, updated)
             }
         }
     }
@@ -1097,6 +1119,8 @@ class InstanceActivity : ComponentActivity(),
     }
 
     override fun getPendingEnablementOverridesJson(): String = cachedPendingOverridesJson
+
+    override fun getTrustSettingsJson(): String = cachedTrustSettingsJson
 
     override fun onWorkbenchPageFinished(url: String) {
         crashGuard.reset()
@@ -1126,18 +1150,23 @@ class InstanceActivity : ComponentActivity(),
         )
     }
 
-    private fun handleServerState(state: ServerService.ServerState) {
+    private suspend fun handleServerState(state: ServerService.ServerState) {
         when (state) {
             is ServerService.ServerState.Ready -> {
                 activePort = state.port
                 activeToken = state.token
+                withContext(Dispatchers.IO) {
+                    serverService?.awaitPendingReconcile(instanceRecord.id)
+                }
                 val latestRecord = InstanceStore.findById(this, instanceRecord.id)
                     ?.also {
                         instanceRecord = it
                         cachedPendingOverridesJson = WebViewConfigurator.buildPendingOverridesJson(it.pendingEnablementOverrides)
+                        cachedTrustSettingsJson = ServerInstaller.buildTrustSettingsOverlay(it).toString()
                         lastAppliedExtensionsSignature = it.effectiveManifest().map { ext ->
                             Triple(ExtensionSyncManager.baseIdLower(ext.id), ext.version.trim(), ext.enabled)
                         }
+                        lastAppliedTrustSignature = it.trustWorkspaceAutomatically to it.settingsJson
                     }
                     ?: instanceRecord
                 val ipcDir = InstanceStore.resolvePaths(this, latestRecord).ipcDir

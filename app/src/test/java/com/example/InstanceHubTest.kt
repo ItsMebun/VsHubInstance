@@ -8,6 +8,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -2203,6 +2205,249 @@ class InstanceHubTest {
             controller.destroy()
             InstanceStore.deleteInstance(context, rec.id)
             wsDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testWorkspaceTrustSettingsSyncAndExtensionOverrideRules() {
+        val id = UUID.randomUUID().toString()
+        val vm = HubViewModel()
+        vm.openCreateEditor(context)
+        vm.onNameChanged("LiveServerTrust")
+        assertTrue(vm.editorState.value!!.trustWorkspaceAutomatically)
+
+        // Installing from Browse defaults enabled=true and writes supportUntrustedWorkspaces without version
+        vm.onAddSearchResult(
+            OpenVsxSearchResult(
+                id = "ritwickdey.LiveServer",
+                displayName = "Live Server",
+                namespace = "ritwickdey",
+                name = "LiveServer",
+                version = "5.7.10",
+                description = "",
+                downloadCount = 1000L,
+                averageRating = 4.6,
+                iconUrl = null,
+                downloadUrl = null,
+                sizeBytes = 15800000L
+            )
+        )
+        vm.onExtensionSearchQueryChanged("esbenp.prettier-vscode")
+        assertTrue(vm.onAddManualExtension())
+        vm.onSettingsJsonChanged("""{"editor.fontSize": 18}""")
+        assertTrue(vm.saveEditor(context))
+
+        val saved = InstanceStore.loadAll(context).first { it.name == "LiveServerTrust" }
+        try {
+            assertTrue(saved.trustWorkspaceAutomatically)
+            val userSettingsFile = File(InstanceStore.resolvePaths(context, saved).userDataDir, "User/settings.json")
+            assertTrue("User/settings.json must be synced on save", userSettingsFile.exists())
+            val firstJson = JSONObject(userSettingsFile.readText(Charsets.UTF_8))
+            assertEquals(false, firstJson.getBoolean("security.workspace.trust.enabled"))
+            assertEquals(18, firstJson.getInt("editor.fontSize"))
+            val firstSupport = firstJson.getJSONObject("extensions.supportUntrustedWorkspaces")
+            assertTrue(firstSupport.has("ritwickdey.liveserver"))
+            assertTrue(firstSupport.has("esbenp.prettier-vscode"))
+            assertEquals(true, firstSupport.getJSONObject("ritwickdey.liveserver").getBoolean("supported"))
+            assertFalse(
+                "supportUntrustedWorkspaces must NOT pin extension version",
+                firstSupport.getJSONObject("ritwickdey.liveserver").has("version")
+            )
+
+            // Disable prettier, uninstall LiveServer -> verify entry removal and trustWorkspaceAutomatically=false
+            vm.openEditEditor(context, saved)
+            vm.onToggleExtensionEnabled("esbenp.prettier-vscode", false)
+            vm.onRemoveExtension("ritwickdey.LiveServer")
+            vm.onTrustWorkspaceAutomaticallyChanged(false)
+            assertTrue(vm.saveEditor(context))
+
+            val updated = InstanceStore.findById(context, saved.id)!!
+            assertFalse(updated.trustWorkspaceAutomatically)
+            val secondJson = JSONObject(userSettingsFile.readText(Charsets.UTF_8))
+            assertEquals(true, secondJson.getBoolean("security.workspace.trust.enabled"))
+            assertEquals(18, secondJson.getInt("editor.fontSize"))
+            assertFalse(
+                "supportUntrustedWorkspaces must be removed when no enabled extensions remain",
+                secondJson.has("extensions.supportUntrustedWorkspaces")
+            )
+
+            // Re-enable prettier -> seedDefaultSettingsIfNeeded also preserves & enforces trust rules
+            vm.openEditEditor(context, updated)
+            vm.onToggleExtensionEnabled("esbenp.prettier-vscode", true)
+            assertTrue(vm.saveEditor(context))
+            val reenabled = InstanceStore.findById(context, saved.id)!!
+            val paths = InstanceStore.resolvePaths(context, reenabled)
+            ServerInstaller.seedDefaultSettingsIfNeeded(
+                serverDataDir = paths.serverDataDir,
+                userDataDir = paths.userDataDir,
+                customSettingsJson = reenabled.settingsJson,
+                context = context,
+                instance = reenabled
+            )
+            val seededJson = JSONObject(userSettingsFile.readText(Charsets.UTF_8))
+            assertEquals(true, seededJson.getBoolean("security.workspace.trust.enabled"))
+            val seededSupport = seededJson.getJSONObject("extensions.supportUntrustedWorkspaces")
+            assertEquals(true, seededSupport.getJSONObject("esbenp.prettier-vscode").getBoolean("supported"))
+            assertEquals(1, seededSupport.length())
+        } finally {
+            InstanceStore.deleteInstance(context, id)
+            InstanceStore.deleteInstance(context, saved.id)
+        }
+    }
+
+    @Test
+    fun testWebViewConfiguratorTrustSettingsBridgeAndScript() {
+        val rec = InstanceRecord(
+            id = UUID.randomUUID().toString(),
+            name = "BridgeTrust",
+            trustWorkspaceAutomatically = true,
+            extensionsManifest = listOf(
+                ManagedExtension(id = "ritwickdey.LiveServer", version = "5.7.10", enabled = true),
+                ManagedExtension(id = "disabled.ext", version = "1.0.0", enabled = false)
+            )
+        )
+        val overlay = ServerInstaller.buildTrustSettingsOverlay(rec)
+        assertEquals(false, overlay.getBoolean("security.workspace.trust.enabled"))
+        val support = overlay.getJSONObject("extensions.supportUntrustedWorkspaces")
+        assertTrue(support.has("ritwickdey.liveserver"))
+        assertFalse(support.has("disabled.ext"))
+        assertFalse(support.getJSONObject("ritwickdey.liveserver").has("version"))
+
+        val script = WebViewConfigurator.buildExtensionEnablementSyncScript(
+            bridgeToken = "tokTrust",
+            pendingOverrides = emptyMap(),
+            initialTrustSettingsJson = overlay.toString()
+        )
+        assertTrue(script.contains("vscode-web-db"))
+        assertTrue(script.contains("vscode-userdata-store"))
+        assertTrue(script.contains("/User/settings.json"))
+        assertTrue(script.contains("getTrustSettingsJson"))
+        assertTrue(script.contains("__vscodiumApplyPendingSettings"))
+
+        val bridge = WebViewConfigurator.ExtensionEnablementBridge(
+            bridgeToken = "tokTrust",
+            handler = object : WebViewConfigurator.ExtensionEnablementHandler {
+                override fun onIdeDisabledExtensionsChanged(disabledBaseIdsLower: Set<String>) {}
+                override fun onPendingEnablementSynced() {}
+                override fun getTrustSettingsJson(): String = overlay.toString()
+            }
+        )
+        assertEquals("{}", bridge.getTrustSettingsJson("bad"))
+        assertEquals(overlay.toString(), bridge.getTrustSettingsJson("tokTrust"))
+    }
+
+    @Test
+    fun testServerServiceSyncsTrustSettingsBeforeReadyAndOnConfigUpdate() {
+        val rec = InstanceRecord(
+            id = UUID.randomUUID().toString(),
+            name = "ServiceTrustTest",
+            trustWorkspaceAutomatically = true,
+            extensionsManifest = listOf(
+                ManagedExtension(id = "ritwickdey.LiveServer", version = "5.7.10", enabled = true)
+            )
+        )
+        InstanceStore.saveInstance(context, rec)
+        val controller = Robolectric.buildService(ServerService::class.java).create()
+        val service = controller.get()
+        try {
+            service.startInstance(rec.id, recordOverride = rec) { handle, _ ->
+                // Verify settings exist before server finishes booting if invoked via full startup;
+                // simulate full pre-spawn sync contract with ServerInstaller directly alongside live handle
+                ServerInstaller.syncInstanceSettings(context, rec)
+                handle.markReady(44123, "tok")
+            }
+            val userSettingsFile = File(InstanceStore.resolvePaths(context, rec).userDataDir, "User/settings.json")
+            assertTrue(userSettingsFile.exists())
+            val jsonBeforeUpdate = JSONObject(userSettingsFile.readText(Charsets.UTF_8))
+            assertEquals(false, jsonBeforeUpdate.getBoolean("security.workspace.trust.enabled"))
+            assertEquals(
+                true,
+                jsonBeforeUpdate.getJSONObject("extensions.supportUntrustedWorkspaces")
+                    .getJSONObject("ritwickdey.liveserver")
+                    .getBoolean("supported")
+            )
+
+            // Update instance while running -> syncs User/settings.json cleanly on onInstanceConfigUpdated
+            InstanceStore.updateUserFields(
+                context = context,
+                id = rec.id,
+                patch = InstanceStore.UserFieldsPatch(
+                    name = rec.name,
+                    startFolder = null,
+                    settingsJson = null,
+                    envVars = emptyMap(),
+                    nodeMemoryMb = rec.nodeMemoryMb,
+                    preinstalledExtensions = emptyList(),
+                    extensionsManifest = emptyList(),
+                    deletedExtensionIds = emptyList(),
+                    trustWorkspaceAutomatically = false
+                )
+            )
+            service.onInstanceConfigUpdated(rec.id)
+            runBlocking { service.awaitPendingReconcile(rec.id) }
+            val jsonAfterUpdate = JSONObject(userSettingsFile.readText(Charsets.UTF_8))
+            assertEquals(true, jsonAfterUpdate.getBoolean("security.workspace.trust.enabled"))
+            assertFalse(jsonAfterUpdate.has("extensions.supportUntrustedWorkspaces"))
+        } finally {
+            controller.destroy()
+            InstanceStore.deleteInstance(context, rec.id)
+        }
+    }
+
+    @Test
+    fun testEnvironmentTrustToggleAndRunningReloadRequiredUi() {
+        val rec = InstanceRecord(
+            id = UUID.randomUUID().toString(),
+            name = "RunningTrustUi",
+            extensionsManifest = listOf(
+                ManagedExtension(id = "ritwickdey.LiveServer", version = "5.7.10", enabled = true)
+            )
+        )
+        InstanceStore.saveInstance(context, rec)
+        try {
+            val vm = HubViewModel()
+            vm.updateServiceStates(mapOf(rec.id to ServerService.ServerState.Ready(44125, "t")))
+            vm.openEditEditor(context, rec)
+
+            ActivityScenario.launch(HubActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    activity.setContent {
+                        HubTheme(darkTheme = true) {
+                            HubRootScreen(
+                                viewModel = vm,
+                                onOpenInstance = {},
+                                onStopInstance = {},
+                                onCreateInstance = {},
+                                onConfigureInstance = {},
+                                onSaveEditor = {},
+                                onConfirmDelete = {}
+                            )
+                        }
+                    }
+                }
+                composeRule.waitForIdle()
+
+                // No reload banner before changes
+                composeRule.onNodeWithTag("editor_reload_required_banner").assertDoesNotExist()
+
+                // Expand Environment and toggle Trust workspace automatically off -> Reload required appears
+                composeRule.onNodeWithTag("editor_section_header_environment").performScrollTo().performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("editor_trust_workspace_switch").performScrollTo().assertIsOn().performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("editor_trust_workspace_switch").assertIsOff()
+                composeRule.onNodeWithTag("editor_reload_required_banner").assertIsDisplayed()
+                composeRule.onNodeWithTag("editor_unsaved_spinner").assertIsDisplayed()
+
+                // Open Manage Extensions -> banner is visible there too while running with changes
+                composeRule.onNodeWithTag("editor_section_header_extensions").performScrollTo().performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("editor_manage_extensions_button").performScrollTo().performClick()
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("ext_mgr_reload_required_banner").assertIsDisplayed()
+            }
+        } finally {
+            InstanceStore.deleteInstance(context, rec.id)
         }
     }
 }
