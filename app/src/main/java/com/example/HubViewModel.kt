@@ -16,7 +16,7 @@ import java.util.UUID
 
 /**
  * ViewModel holding Instance Hub list state, live server status snapshots, dialogs,
- * collapsible New/Edit instance form state, and full-screen Open VSX Extensions Manager + Detail state.
+ * tabbed New/Edit instance form state, and full-screen Open VSX Extensions Manager + Detail state.
  */
 class HubViewModel @JvmOverloads constructor(
     private val openVsxClient: OpenVsxClient = OpenVsxClient(),
@@ -59,7 +59,7 @@ class HubViewModel @JvmOverloads constructor(
         val existingPort: Int = 0,
         val existingLastActiveAt: Long = 0L,
         val usesLegacyPaths: Boolean = false,
-        val expandedSections: Set<EditorSection> = setOf(EditorSection.GENERAL),
+        val selectedSection: EditorSection = EditorSection.GENERAL,
         val initialName: String = "",
         val initialStartFolder: String = "",
         val initialSettingsJson: String = "",
@@ -215,7 +215,7 @@ class HubViewModel @JvmOverloads constructor(
             defaultMemoryMb = defaultMb,
             maxAllowedMemoryMb = maxMb,
             initialNodeMemoryMb = defaultText,
-            expandedSections = setOf(EditorSection.GENERAL)
+            selectedSection = EditorSection.GENERAL
         )
     }
 
@@ -260,7 +260,7 @@ class HubViewModel @JvmOverloads constructor(
             existingPort = record.effectiveStablePort(),
             existingLastActiveAt = record.lastActiveAt,
             usesLegacyPaths = record.usesLegacyPaths,
-            expandedSections = setOf(EditorSection.GENERAL),
+            selectedSection = EditorSection.GENERAL,
             initialName = record.name,
             initialStartFolder = initialFolder,
             initialSettingsJson = initialJson,
@@ -443,15 +443,10 @@ class HubViewModel @JvmOverloads constructor(
         hydrateMetadataForExtensions(merged.filter { it.sizeBytes == null })
     }
 
-    fun toggleSection(section: EditorSection) {
+    fun selectSection(section: EditorSection) {
         val current = _editorState.value ?: return
-        val next = current.expandedSections.toMutableSet()
-        if (section in next) {
-            next.remove(section)
-        } else {
-            next.add(section)
-        }
-        _editorState.value = current.copy(expandedSections = next)
+        if (current.selectedSection == section) return
+        _editorState.value = current.copy(selectedSection = section)
     }
 
     fun onNameChanged(value: String) {
@@ -1149,17 +1144,18 @@ class HubViewModel @JvmOverloads constructor(
             memoryError != null ||
             parsedMemory == null
         ) {
-            val nextExpanded = current.expandedSections.toMutableSet()
-            if (nameError != null || folderError != null) nextExpanded.add(EditorSection.GENERAL)
-            if (jsonError != null || envError != null) nextExpanded.add(EditorSection.ENVIRONMENT)
-            if (memoryError != null) nextExpanded.add(EditorSection.PERFORMANCE)
+            val firstErrorSection = when {
+                nameError != null || folderError != null -> EditorSection.GENERAL
+                jsonError != null || envError != null -> EditorSection.ENVIRONMENT
+                else -> EditorSection.PERFORMANCE
+            }
             _editorState.value = current.copy(
                 nameError = nameError,
                 startFolderError = folderError,
                 settingsJsonError = jsonError,
                 envVarsError = envError,
                 nodeMemoryError = memoryError,
-                expandedSections = nextExpanded
+                selectedSection = firstErrorSection
             )
             return false
         }

@@ -18,13 +18,15 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -48,7 +50,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -56,8 +64,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -100,6 +106,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -108,7 +115,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -350,7 +359,7 @@ fun HubRootScreen(
                 state = activeEditor,
                 isEditingRunning = isEditingRunning,
                 onBack = { viewModel.requestCloseEditor() },
-                onToggleSection = viewModel::toggleSection,
+                onSelectSection = viewModel::selectSection,
                 onNameChanged = viewModel::onNameChanged,
                 onStartFolderChanged = viewModel::onStartFolderChanged,
                 onSettingsJsonChanged = viewModel::onSettingsJsonChanged,
@@ -836,7 +845,7 @@ internal fun middleTruncatePath(raw: String, maxChars: Int = 52): String {
     return raw.take(headLen) + "\u2026" + raw.takeLast(tailLen)
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun InstanceEditorScreen(
     state: HubViewModel.EditorUiState,
@@ -847,7 +856,7 @@ internal fun InstanceEditorScreen(
     onSettingsJsonChanged: (String) -> Unit,
     onEnvVarsChanged: (String) -> Unit,
     onNodeMemoryChanged: (String) -> Unit,
-    onToggleSection: (HubViewModel.EditorSection) -> Unit = {},
+    onSelectSection: (HubViewModel.EditorSection) -> Unit = {},
     onTrustWorkspaceAutomaticallyChanged: (Boolean) -> Unit = {},
     onNodeMemorySliderChanged: (Int) -> Unit = {},
     onOpenExtensionsManager: () -> Unit = {},
@@ -924,8 +933,40 @@ internal fun InstanceEditorScreen(
         0
     }
     val neededImeDp = with(density) { neededBottomPx.toDp() }
-    val editorScrollState = rememberScrollState()
     val hasUnsavedChanges = state.hasUnsavedChanges()
+
+    val sections = HubViewModel.EditorSection.entries
+    val pagerState = rememberPagerState(
+        initialPage = state.selectedSection.ordinal,
+        pageCount = { sections.size }
+    )
+    var localSelectedSection by remember(state.editingId) { mutableStateOf(state.selectedSection) }
+    LaunchedEffect(state.selectedSection) {
+        localSelectedSection = state.selectedSection
+    }
+    LaunchedEffect(localSelectedSection) {
+        val target = localSelectedSection.ordinal
+        if (pagerState.currentPage != target) {
+            pagerState.animateScrollToPage(target)
+        }
+    }
+    val latestOnSelectSection by rememberUpdatedState(onSelectSection)
+    LaunchedEffect(pagerState) {
+        snapshotFlow { Triple(pagerState.settledPage, pagerState.targetPage, pagerState.isScrollInProgress) }
+            .collect { (settled, target, scrolling) ->
+                if (!scrolling && settled == target) {
+                    val section = sections.getOrNull(settled)
+                    if (section != null && section != localSelectedSection) {
+                        localSelectedSection = section
+                        latestOnSelectSection(section)
+                    }
+                }
+            }
+    }
+
+    val generalHasError = state.nameError != null || state.startFolderError != null
+    val envHasError = state.settingsJsonError != null || state.envVarsError != null
+    val perfHasError = state.nodeMemoryError != null
 
     Scaffold(
         containerColor = colors.background,
@@ -933,7 +974,11 @@ internal fun InstanceEditorScreen(
             .exclude(WindowInsets.ime)
             .exclude(WindowInsets.navigationBars),
         topBar = {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.background)
+            ) {
                 TopAppBar(
                     title = {
                         Text(
@@ -967,9 +1012,17 @@ internal fun InstanceEditorScreen(
                         titleContentColor = colors.text
                     )
                 )
-                if (editorScrollState.value > 0) {
-                    HorizontalDivider(thickness = 1.dp, color = colors.outline)
-                }
+                EditorTabBar(
+                    selectedSection = localSelectedSection,
+                    generalHasError = generalHasError,
+                    envHasError = envHasError,
+                    perfHasError = perfHasError,
+                    onSelectSection = { section ->
+                        localSelectedSection = section
+                        onSelectSection(section)
+                    }
+                )
+                HorizontalDivider(thickness = 1.dp, color = colors.outline)
             }
         },
         bottomBar = {
@@ -1075,420 +1128,391 @@ internal fun InstanceEditorScreen(
     ) { innerPadding ->
         val scrollExtraBottomDp = (neededImeDp - innerPadding.calculateBottomPadding()).coerceAtLeast(0.dp)
 
-        Box(
+        HorizontalPager(
+            state = pagerState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .consumeWindowInsets(innerPadding),
-            contentAlignment = Alignment.TopCenter
-        ) {
-            Column(
+                .consumeWindowInsets(innerPadding)
+                .testTag("editor_pager")
+        ) { page ->
+            val section = sections[page]
+            val pageScrollState = rememberScrollState()
+            Box(
                 modifier = Modifier
-                    .widthIn(max = 640.dp)
                     .fillMaxSize()
-                    .verticalScroll(editorScrollState)
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .verticalScroll(pageScrollState)
+                    .padding(horizontal = 16.dp, vertical = 16.dp)
                     .padding(bottom = scrollExtraBottomDp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                contentAlignment = Alignment.TopCenter
             ) {
-                if (state.editingId != null && isEditingRunning) {
-                    Text(
-                        text = stringResource(R.string.hub_editor_helper_restart),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.secondaryText,
-                        modifier = Modifier.testTag("editor_running_helper")
-                    )
-                }
-
-                // 1. General section (expanded by default)
-                val generalExpanded = HubViewModel.EditorSection.GENERAL in state.expandedSections
-                val generalHasError = state.nameError != null || state.startFolderError != null
-                val generalSummary = if (!generalExpanded) {
-                    val folderLabel = state.startFolder.ifBlank { state.activeFolder?.path.orEmpty() }
-                    buildString {
-                        append(state.name.trim().ifBlank { "Unnamed" })
-                        if (folderLabel.isNotBlank()) {
-                            append(" \u00B7 ")
-                            append(middleTruncatePath(folderLabel, 28))
-                        }
-                    }
-                } else null
-
-                CollapsibleSectionCard(
-                    section = HubViewModel.EditorSection.GENERAL,
-                    title = stringResource(R.string.hub_editor_section_general),
-                    description = stringResource(R.string.hub_editor_section_general_desc),
-                    summary = generalSummary,
-                    expanded = generalExpanded,
-                    hasError = generalHasError,
-                    onToggle = { onToggleSection(HubViewModel.EditorSection.GENERAL) }
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 640.dp)
+                        .fillMaxWidth()
+                        .testTag("editor_tab_content_${section.name.lowercase()}"),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    TextField(
-                        value = state.name,
-                        onValueChange = onNameChanged,
-                        label = { Text(stringResource(R.string.hub_editor_name_label)) },
-                        singleLine = true,
-                        shape = fieldShape,
-                        colors = fieldColors,
-                        isError = state.nameError != null,
-                        supportingText = {
-                            Text(state.nameError ?: stringResource(R.string.hub_editor_name_helper))
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("editor_name_input")
-                    )
+                    when (section) {
+                        HubViewModel.EditorSection.GENERAL -> {
+                            if (state.editingId != null && isEditingRunning) {
+                                Text(
+                                    text = stringResource(R.string.hub_editor_helper_restart),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.secondaryText,
+                                    modifier = Modifier.testTag("editor_running_helper")
+                                )
+                            }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        TextField(
-                            value = state.startFolder,
-                            onValueChange = {},
-                            readOnly = true,
-                            label = { Text(stringResource(R.string.hub_editor_folder_label)) },
-                            trailingIcon = if (state.startFolder.isNotEmpty()) {
-                                {
-                                    IconButton(
-                                        onClick = { onStartFolderChanged("") },
-                                        modifier = Modifier
-                                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                            .testTag("editor_folder_clear_button")
+                            TextField(
+                                value = state.name,
+                                onValueChange = onNameChanged,
+                                label = { Text(stringResource(R.string.hub_editor_name_label)) },
+                                singleLine = true,
+                                shape = fieldShape,
+                                colors = fieldColors,
+                                isError = state.nameError != null,
+                                supportingText = {
+                                    Text(state.nameError ?: stringResource(R.string.hub_editor_name_helper))
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("editor_name_input")
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                TextField(
+                                    value = state.startFolder,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text(stringResource(R.string.hub_editor_folder_label)) },
+                                    trailingIcon = if (state.startFolder.isNotEmpty()) {
+                                        {
+                                            IconButton(
+                                                onClick = { onStartFolderChanged("") },
+                                                modifier = Modifier
+                                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                                    .testTag("editor_folder_clear_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Close,
+                                                    contentDescription = stringResource(R.string.hub_editor_folder_clear_cd),
+                                                    tint = colors.secondaryText
+                                                )
+                                            }
+                                        }
+                                    } else null,
+                                    singleLine = true,
+                                    shape = fieldShape,
+                                    colors = fieldColors,
+                                    isError = state.startFolderError != null,
+                                    supportingText = {
+                                        Text(state.startFolderError ?: stringResource(R.string.hub_editor_folder_helper))
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("editor_folder_input")
+                                )
+                                FilledTonalButton(
+                                    onClick = { folderPickerLauncher.launch(null) },
+                                    shape = RoundedCornerShape(20.dp),
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = colors.tonalContainer,
+                                        contentColor = colors.text
+                                    ),
+                                    modifier = Modifier
+                                        .padding(top = 4.dp)
+                                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("editor_folder_browse_button")
+                                ) {
+                                    Text(stringResource(R.string.hub_editor_folder_browse))
+                                }
+                            }
+
+                            if (state.editingId != null) {
+                                val activePathDisplay = state.activeFolder?.path
+                                    ?.let { middleTruncatePath(it) }
+                                    ?: stringResource(R.string.hub_editor_current_folder_none)
+                                TextField(
+                                    value = activePathDisplay,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text(stringResource(R.string.hub_editor_current_folder_label)) },
+                                    singleLine = true,
+                                    shape = fieldShape,
+                                    colors = fieldColors,
+                                    supportingText = {
+                                        Text(stringResource(R.string.hub_editor_current_folder_helper))
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("editor_current_folder_input")
+                                )
+                            }
+                        }
+
+                        HubViewModel.EditorSection.ENVIRONMENT -> {
+                            Surface(
+                                shape = fieldShape,
+                                color = colors.field,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("editor_trust_workspace_row")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Close,
-                                            contentDescription = stringResource(R.string.hub_editor_folder_clear_cd),
-                                            tint = colors.secondaryText
+                                        Text(
+                                            text = stringResource(R.string.hub_editor_trust_workspace_label),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = colors.text
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.hub_editor_trust_workspace_helper),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.secondaryText
+                                        )
+                                    }
+                                    Switch(
+                                        checked = state.trustWorkspaceAutomatically,
+                                        onCheckedChange = onTrustWorkspaceAutomaticallyChanged,
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = colors.onAccent,
+                                            checkedTrackColor = colors.accent,
+                                            uncheckedThumbColor = colors.secondaryText,
+                                            uncheckedTrackColor = colors.surface
+                                        ),
+                                        modifier = Modifier.testTag("editor_trust_workspace_switch")
+                                    )
+                                }
+                            }
+
+                            TextField(
+                                value = state.settingsJson,
+                                onValueChange = onSettingsJsonChanged,
+                                label = { Text(stringResource(R.string.hub_editor_settings_label)) },
+                                placeholder = {
+                                    Text(
+                                        text = stringResource(R.string.hub_editor_settings_placeholder),
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                },
+                                textStyle = monospaceStyle,
+                                shape = fieldShape,
+                                colors = fieldColors,
+                                minLines = 2,
+                                maxLines = 8,
+                                isError = state.settingsJsonError != null,
+                                supportingText = {
+                                    Text(state.settingsJsonError ?: stringResource(R.string.hub_editor_settings_helper))
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("editor_settings_input")
+                            )
+
+                            TextField(
+                                value = state.envVarsText,
+                                onValueChange = onEnvVarsChanged,
+                                label = { Text(stringResource(R.string.hub_editor_env_label)) },
+                                placeholder = {
+                                    Text(
+                                        text = stringResource(R.string.hub_editor_env_placeholder),
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                },
+                                textStyle = monospaceStyle,
+                                shape = fieldShape,
+                                colors = fieldColors,
+                                minLines = 2,
+                                maxLines = 6,
+                                isError = state.envVarsError != null,
+                                supportingText = {
+                                    Text(state.envVarsError ?: stringResource(R.string.hub_editor_env_helper))
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("editor_env_input")
+                            )
+                        }
+
+                        HubViewModel.EditorSection.PERFORMANCE -> {
+                            val parsedCurrentMb = state.nodeMemoryMb.toIntOrNull()
+                            val minMem = InstanceRecord.MIN_NODE_MEMORY_MB
+                            val maxMem = state.maxAllowedMemoryMb.coerceAtLeast(minMem)
+                            val sliderRangeMax = maxOf(maxMem, minMem + 64)
+                            val sliderCurrentMb = (parsedCurrentMb ?: state.defaultMemoryMb).coerceIn(minMem, sliderRangeMax)
+                            val presets = state.computeMemoryPresets()
+
+                            Text(
+                                text = stringResource(R.string.hub_editor_section_performance_desc),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.secondaryText
+                            )
+
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val chipColors = FilterChipDefaults.filterChipColors(
+                                    containerColor = colors.field,
+                                    labelColor = colors.text,
+                                    selectedContainerColor = colors.tonalContainer,
+                                    selectedLabelColor = colors.accent
+                                )
+                                val chipBorder = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = false,
+                                    borderColor = colors.outline,
+                                    selectedBorderColor = colors.accent
+                                )
+
+                                FilterChip(
+                                    selected = parsedCurrentMb == presets.lowMb,
+                                    onClick = { onNodeMemorySliderChanged(presets.lowMb) },
+                                    label = { Text(stringResource(R.string.hub_editor_memory_preset_low, presets.lowMb)) },
+                                    colors = chipColors,
+                                    border = chipBorder,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("editor_memory_preset_low")
+                                )
+                                FilterChip(
+                                    selected = parsedCurrentMb == presets.defaultMb,
+                                    onClick = { onNodeMemorySliderChanged(presets.defaultMb) },
+                                    label = { Text(stringResource(R.string.hub_editor_memory_preset_default, presets.defaultMb)) },
+                                    colors = chipColors,
+                                    border = chipBorder,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("editor_memory_preset_default")
+                                )
+                                FilterChip(
+                                    selected = parsedCurrentMb == presets.highMb,
+                                    onClick = { onNodeMemorySliderChanged(presets.highMb) },
+                                    label = { Text(stringResource(R.string.hub_editor_memory_preset_high, presets.highMb)) },
+                                    colors = chipColors,
+                                    border = chipBorder,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("editor_memory_preset_high")
+                                )
+                            }
+
+                            Slider(
+                                value = sliderCurrentMb.toFloat(),
+                                onValueChange = { raw ->
+                                    val snapped = (((raw / 32f).roundToInt()) * 32).coerceIn(minMem, maxMem)
+                                    onNodeMemorySliderChanged(snapped)
+                                },
+                                valueRange = minMem.toFloat()..sliderRangeMax.toFloat(),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = colors.accent,
+                                    activeTrackColor = colors.accent,
+                                    inactiveTrackColor = colors.outline
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("editor_memory_slider")
+                            )
+
+                            TextField(
+                                value = state.nodeMemoryMb,
+                                onValueChange = onNodeMemoryChanged,
+                                label = { Text(stringResource(R.string.hub_editor_memory_label)) },
+                                placeholder = { Text(stringResource(R.string.hub_editor_memory_placeholder)) },
+                                suffix = { Text(stringResource(R.string.hub_editor_memory_suffix)) },
+                                singleLine = true,
+                                shape = fieldShape,
+                                colors = fieldColors,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                isError = state.nodeMemoryError != null,
+                                supportingText = {
+                                    Text(
+                                        state.nodeMemoryError ?: stringResource(
+                                            R.string.hub_editor_memory_helper,
+                                            state.defaultMemoryMb,
+                                            state.maxAllowedMemoryMb
+                                        )
+                                    )
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("editor_memory_input")
+                            )
+                        }
+
+                        HubViewModel.EditorSection.EXTENSIONS -> {
+                            val extSummary = state.extensionsCountAndSizeSummary()
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = colors.surface,
+                                border = BorderStroke(1.dp, colors.outline),
+                                tonalElevation = 0.dp,
+                                shadowElevation = 0.dp,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = stringResource(R.string.hub_editor_section_extensions_desc),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = colors.text
+                                        )
+                                        Text(
+                                            text = extSummary,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = colors.accent,
+                                            modifier = Modifier.testTag("editor_extensions_summary")
+                                        )
+                                    }
+
+                                    Text(
+                                        text = stringResource(R.string.hub_editor_extensions_applies_next_start),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.secondaryText,
+                                        modifier = Modifier.testTag("editor_extensions_applies_helper")
+                                    )
+
+                                    FilledTonalButton(
+                                        onClick = onOpenExtensionsManager,
+                                        shape = RoundedCornerShape(20.dp),
+                                        colors = ButtonDefaults.filledTonalButtonColors(
+                                            containerColor = colors.tonalContainer,
+                                            contentColor = colors.accent
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                            .testTag("editor_manage_extensions_button")
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.hub_editor_manage_extensions),
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium)
                                         )
                                     }
                                 }
-                            } else null,
-                            singleLine = true,
-                            shape = fieldShape,
-                            colors = fieldColors,
-                            isError = state.startFolderError != null,
-                            supportingText = {
-                                Text(state.startFolderError ?: stringResource(R.string.hub_editor_folder_helper))
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("editor_folder_input")
-                        )
-                        FilledTonalButton(
-                            onClick = { folderPickerLauncher.launch(null) },
-                            shape = RoundedCornerShape(20.dp),
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = colors.tonalContainer,
-                                contentColor = colors.text
-                            ),
-                            modifier = Modifier
-                                .padding(top = 4.dp)
-                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                .testTag("editor_folder_browse_button")
-                        ) {
-                            Text(stringResource(R.string.hub_editor_folder_browse))
-                        }
-                    }
-
-                    if (state.editingId != null) {
-                        val activePathDisplay = state.activeFolder?.path
-                            ?.let { middleTruncatePath(it) }
-                            ?: stringResource(R.string.hub_editor_current_folder_none)
-                        TextField(
-                            value = activePathDisplay,
-                            onValueChange = {},
-                            readOnly = true,
-                            label = { Text(stringResource(R.string.hub_editor_current_folder_label)) },
-                            singleLine = true,
-                            shape = fieldShape,
-                            colors = fieldColors,
-                            supportingText = {
-                                Text(stringResource(R.string.hub_editor_current_folder_helper))
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("editor_current_folder_input")
-                        )
-                    }
-                }
-
-                // 2. Environment section
-                val envExpanded = HubViewModel.EditorSection.ENVIRONMENT in state.expandedSections
-                val envHasError = state.settingsJsonError != null || state.envVarsError != null
-                val envSummary = if (!envExpanded) {
-                    val hasJson = state.settingsJson.isNotBlank()
-                    val envCount = state.envVarsText.lines().count { it.isNotBlank() }
-                    val base = when {
-                        !hasJson && envCount == 0 -> "Default"
-                        hasJson && envCount == 0 -> "Custom JSON"
-                        !hasJson -> "$envCount env vars"
-                        else -> "Custom JSON \u00B7 $envCount env vars"
-                    }
-                    if (state.trustWorkspaceAutomatically) {
-                        base
-                    } else if (base == "Default") {
-                        "Trust prompt"
-                    } else {
-                        "$base \u00B7 Trust prompt"
-                    }
-                } else null
-
-                CollapsibleSectionCard(
-                    section = HubViewModel.EditorSection.ENVIRONMENT,
-                    title = stringResource(R.string.hub_editor_section_environment),
-                    description = stringResource(R.string.hub_editor_section_environment_desc),
-                    summary = envSummary,
-                    expanded = envExpanded,
-                    hasError = envHasError,
-                    onToggle = { onToggleSection(HubViewModel.EditorSection.ENVIRONMENT) }
-                ) {
-                    Surface(
-                        shape = fieldShape,
-                        color = colors.field,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("editor_trust_workspace_row")
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .defaultMinSize(minHeight = 48.dp)
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.hub_editor_trust_workspace_label),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.text
-                                )
-                                Text(
-                                    text = stringResource(R.string.hub_editor_trust_workspace_helper),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.secondaryText
-                                )
                             }
-                            Switch(
-                                checked = state.trustWorkspaceAutomatically,
-                                onCheckedChange = onTrustWorkspaceAutomaticallyChanged,
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = colors.onAccent,
-                                    checkedTrackColor = colors.accent,
-                                    uncheckedThumbColor = colors.secondaryText,
-                                    uncheckedTrackColor = colors.surface
-                                ),
-                                modifier = Modifier.testTag("editor_trust_workspace_switch")
-                            )
                         }
-                    }
-
-                    TextField(
-                        value = state.settingsJson,
-                        onValueChange = onSettingsJsonChanged,
-                        label = { Text(stringResource(R.string.hub_editor_settings_label)) },
-                        placeholder = {
-                            Text(
-                                text = stringResource(R.string.hub_editor_settings_placeholder),
-                                fontFamily = FontFamily.Monospace
-                            )
-                        },
-                        textStyle = monospaceStyle,
-                        shape = fieldShape,
-                        colors = fieldColors,
-                        minLines = 2,
-                        maxLines = 8,
-                        isError = state.settingsJsonError != null,
-                        supportingText = {
-                            Text(state.settingsJsonError ?: stringResource(R.string.hub_editor_settings_helper))
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("editor_settings_input")
-                    )
-
-                    TextField(
-                        value = state.envVarsText,
-                        onValueChange = onEnvVarsChanged,
-                        label = { Text(stringResource(R.string.hub_editor_env_label)) },
-                        placeholder = {
-                            Text(
-                                text = stringResource(R.string.hub_editor_env_placeholder),
-                                fontFamily = FontFamily.Monospace
-                            )
-                        },
-                        textStyle = monospaceStyle,
-                        shape = fieldShape,
-                        colors = fieldColors,
-                        minLines = 2,
-                        maxLines = 6,
-                        isError = state.envVarsError != null,
-                        supportingText = {
-                            Text(state.envVarsError ?: stringResource(R.string.hub_editor_env_helper))
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("editor_env_input")
-                    )
-                }
-
-                // 3. Performance section (Slider + numeric TextField + Low/Default/High presets)
-                val perfExpanded = HubViewModel.EditorSection.PERFORMANCE in state.expandedSections
-                val perfHasError = state.nodeMemoryError != null
-                val parsedCurrentMb = state.nodeMemoryMb.toIntOrNull()
-                val minMem = InstanceRecord.MIN_NODE_MEMORY_MB
-                val maxMem = state.maxAllowedMemoryMb.coerceAtLeast(minMem)
-                val sliderRangeMax = maxOf(maxMem, minMem + 64)
-                val sliderCurrentMb = (parsedCurrentMb ?: state.defaultMemoryMb).coerceIn(minMem, sliderRangeMax)
-                val presets = state.computeMemoryPresets()
-                val perfSummary = if (!perfExpanded) {
-                    "${state.nodeMemoryMb.ifBlank { state.defaultMemoryMb.toString() }} MB"
-                } else null
-
-                CollapsibleSectionCard(
-                    section = HubViewModel.EditorSection.PERFORMANCE,
-                    title = stringResource(R.string.hub_editor_section_performance),
-                    description = stringResource(R.string.hub_editor_section_performance_desc),
-                    summary = perfSummary,
-                    expanded = perfExpanded,
-                    hasError = perfHasError,
-                    onToggle = { onToggleSection(HubViewModel.EditorSection.PERFORMANCE) }
-                ) {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val chipColors = FilterChipDefaults.filterChipColors(
-                            containerColor = colors.field,
-                            labelColor = colors.text,
-                            selectedContainerColor = colors.tonalContainer,
-                            selectedLabelColor = colors.accent
-                        )
-                        val chipBorder = FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = false,
-                            borderColor = colors.outline,
-                            selectedBorderColor = colors.accent
-                        )
-
-                        FilterChip(
-                            selected = parsedCurrentMb == presets.lowMb,
-                            onClick = { onNodeMemorySliderChanged(presets.lowMb) },
-                            label = { Text(stringResource(R.string.hub_editor_memory_preset_low, presets.lowMb)) },
-                            colors = chipColors,
-                            border = chipBorder,
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 48.dp)
-                                .testTag("editor_memory_preset_low")
-                        )
-                        FilterChip(
-                            selected = parsedCurrentMb == presets.defaultMb,
-                            onClick = { onNodeMemorySliderChanged(presets.defaultMb) },
-                            label = { Text(stringResource(R.string.hub_editor_memory_preset_default, presets.defaultMb)) },
-                            colors = chipColors,
-                            border = chipBorder,
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 48.dp)
-                                .testTag("editor_memory_preset_default")
-                        )
-                        FilterChip(
-                            selected = parsedCurrentMb == presets.highMb,
-                            onClick = { onNodeMemorySliderChanged(presets.highMb) },
-                            label = { Text(stringResource(R.string.hub_editor_memory_preset_high, presets.highMb)) },
-                            colors = chipColors,
-                            border = chipBorder,
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 48.dp)
-                                .testTag("editor_memory_preset_high")
-                        )
-                    }
-
-                    Slider(
-                        value = sliderCurrentMb.toFloat(),
-                        onValueChange = { raw ->
-                            val snapped = (((raw / 32f).roundToInt()) * 32).coerceIn(minMem, maxMem)
-                            onNodeMemorySliderChanged(snapped)
-                        },
-                        valueRange = minMem.toFloat()..sliderRangeMax.toFloat(),
-                        colors = SliderDefaults.colors(
-                            thumbColor = colors.accent,
-                            activeTrackColor = colors.accent,
-                            inactiveTrackColor = colors.outline
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("editor_memory_slider")
-                    )
-
-                    TextField(
-                        value = state.nodeMemoryMb,
-                        onValueChange = onNodeMemoryChanged,
-                        label = { Text(stringResource(R.string.hub_editor_memory_label)) },
-                        placeholder = { Text(stringResource(R.string.hub_editor_memory_placeholder)) },
-                        suffix = { Text(stringResource(R.string.hub_editor_memory_suffix)) },
-                        singleLine = true,
-                        shape = fieldShape,
-                        colors = fieldColors,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        isError = state.nodeMemoryError != null,
-                        supportingText = {
-                            Text(
-                                state.nodeMemoryError ?: stringResource(
-                                    R.string.hub_editor_memory_helper,
-                                    state.defaultMemoryMb,
-                                    state.maxAllowedMemoryMb
-                                )
-                            )
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("editor_memory_input")
-                    )
-                }
-
-                // 4. Extensions section (summary + button opening full-screen ExtensionsManagerScreen)
-                val extExpanded = HubViewModel.EditorSection.EXTENSIONS in state.expandedSections
-                val extSummary = state.extensionsCountAndSizeSummary()
-
-                CollapsibleSectionCard(
-                    section = HubViewModel.EditorSection.EXTENSIONS,
-                    title = stringResource(R.string.hub_editor_section_extensions),
-                    description = stringResource(R.string.hub_editor_section_extensions_desc),
-                    summary = extSummary,
-                    summaryTag = "editor_extensions_summary",
-                    expanded = extExpanded,
-                    hasError = false,
-                    onToggle = { onToggleSection(HubViewModel.EditorSection.EXTENSIONS) }
-                ) {
-                    Text(
-                        text = stringResource(R.string.hub_editor_extensions_applies_next_start),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.secondaryText,
-                        modifier = Modifier.testTag("editor_extensions_applies_helper")
-                    )
-
-                    FilledTonalButton(
-                        onClick = onOpenExtensionsManager,
-                        shape = RoundedCornerShape(20.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = colors.tonalContainer,
-                            contentColor = colors.accent
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .testTag("editor_manage_extensions_button")
-                    ) {
-                        Text(
-                            text = stringResource(R.string.hub_editor_manage_extensions),
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium)
-                        )
                     }
                 }
             }
@@ -1496,87 +1520,132 @@ internal fun InstanceEditorScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun CollapsibleSectionCard(
-    section: HubViewModel.EditorSection,
-    title: String,
-    description: String,
-    summary: String?,
-    expanded: Boolean,
-    hasError: Boolean,
-    onToggle: () -> Unit,
-    summaryTag: String? = null,
-    content: @Composable () -> Unit
+private fun EditorTabBar(
+    selectedSection: HubViewModel.EditorSection,
+    generalHasError: Boolean,
+    envHasError: Boolean,
+    perfHasError: Boolean,
+    onSelectSection: (HubViewModel.EditorSection) -> Unit
 ) {
     val colors = HubTokens.colors
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = colors.surface,
-        border = BorderStroke(1.dp, if (hasError) colors.danger else colors.outline),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("editor_section_card_${section.name.lowercase()}")
+    val tabScrollState = rememberScrollState()
+    val tabs = listOf(
+        Triple(HubViewModel.EditorSection.GENERAL, R.string.hub_editor_section_general, R.drawable.ic_tab_general),
+        Triple(HubViewModel.EditorSection.ENVIRONMENT, R.string.hub_editor_section_environment, R.drawable.ic_tab_environment),
+        Triple(HubViewModel.EditorSection.PERFORMANCE, R.string.hub_editor_section_performance, R.drawable.ic_tab_performance),
+        Triple(HubViewModel.EditorSection.EXTENSIONS, R.string.hub_editor_section_extensions, R.drawable.ic_tab_extensions)
+    )
+
+    Box(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .widthIn(max = 640.dp)
+                .fillMaxWidth()
+        ) {
+            val minSlotWidth = (maxWidth / tabs.size).coerceAtLeast(88.dp)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .defaultMinSize(minHeight = 56.dp)
-                    .clickable(onClick = onToggle)
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
-                    .testTag("editor_section_header_${section.name.lowercase()}"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    .horizontalScroll(tabScrollState)
+                    .selectableGroup()
+                    .testTag("editor_tab_bar")
             ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = if (hasError) colors.danger else colors.text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = description,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.secondaryText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (!summary.isNullOrBlank()) {
-                        Text(
-                            text = summary,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = colors.accent,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = if (summaryTag != null) Modifier.testTag(summaryTag) else Modifier
-                        )
+                tabs.forEach { (section, labelRes, iconRes) ->
+                    val selected = section == selectedSection
+                    val hasError = when (section) {
+                        HubViewModel.EditorSection.GENERAL -> generalHasError
+                        HubViewModel.EditorSection.ENVIRONMENT -> envHasError
+                        HubViewModel.EditorSection.PERFORMANCE -> perfHasError
+                        HubViewModel.EditorSection.EXTENSIONS -> false
                     }
-                }
+                    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+                    LaunchedEffect(selected) {
+                        if (selected) {
+                            bringIntoViewRequester.bringIntoView()
+                        }
+                    }
 
-                Icon(
-                    imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                    contentDescription = if (expanded) "Collapse $title" else "Expand $title",
-                    tint = colors.secondaryText
-                )
-            }
+                    val pillColor = if (selected) {
+                        if (hasError) colors.danger.copy(alpha = 0.22f) else colors.accent.copy(alpha = 0.22f)
+                    } else {
+                        Color.Transparent
+                    }
+                    val iconTint = when {
+                        hasError -> colors.danger
+                        selected -> colors.accent
+                        else -> colors.secondaryText
+                    }
+                    val labelColor = when {
+                        hasError -> colors.danger
+                        selected -> colors.text
+                        else -> colors.secondaryText
+                    }
+                    val indicatorColor = when {
+                        !selected -> Color.Transparent
+                        hasError -> colors.danger
+                        else -> colors.accent
+                    }
 
-            AnimatedVisibility(visible = expanded) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    HorizontalDivider(thickness = 1.dp, color = colors.outline)
                     Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                            .widthIn(min = minSlotWidth)
+                            .defaultMinSize(minHeight = 64.dp)
+                            .bringIntoViewRequester(bringIntoViewRequester)
+                            .selectable(
+                                selected = selected,
+                                onClick = { onSelectSection(section) },
+                                role = Role.Tab
+                            )
+                            .padding(top = 6.dp)
+                            .testTag("editor_tab_${section.name.lowercase()}"),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.SpaceBetween
                     ) {
-                        content()
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(56.dp)
+                                    .height(30.dp)
+                                    .clip(RoundedCornerShape(15.dp))
+                                    .background(pillColor)
+                                    .testTag("editor_tab_pill_${section.name.lowercase()}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    painter = painterResource(id = iconRes),
+                                    contentDescription = null,
+                                    tint = iconTint,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Text(
+                                text = stringResource(labelRes),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                ),
+                                color = labelColor,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .width(64.dp)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp))
+                                .background(indicatorColor)
+                        )
                     }
                 }
             }

@@ -8,8 +8,10 @@ import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -19,6 +21,9 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.Insets
@@ -338,12 +343,13 @@ class InstanceHubTest {
             composeRule.onNodeWithTag("hub_new_fab").assertIsDisplayed().performClick()
             composeRule.waitForIdle()
 
-            // New instance editor has 4 collapsible cards (General expanded, others collapsed) and does NOT show running-only helper
+            // New instance editor has 4 tabs (General selected by default, no collapsible cards, no running-only helper)
             composeRule.onNodeWithText("New instance").assertIsDisplayed()
-            composeRule.onNodeWithText("General").assertIsDisplayed()
-            composeRule.onNodeWithTag("editor_section_header_environment").performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithTag("editor_section_header_performance").performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithTag("editor_section_header_extensions").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_tab_general").assertIsDisplayed().assertIsSelected()
+            composeRule.onNodeWithTag("editor_tab_environment").assertIsDisplayed().assertIsNotSelected()
+            composeRule.onNodeWithTag("editor_tab_performance").assertIsDisplayed().assertIsNotSelected()
+            composeRule.onNodeWithTag("editor_tab_extensions").assertIsDisplayed().assertIsNotSelected()
+            composeRule.onNodeWithTag("editor_section_header_general").assertDoesNotExist()
             composeRule.onNodeWithTag("editor_running_helper").assertDoesNotExist()
             composeRule.onNodeWithTag("editor_unsaved_spinner").assertDoesNotExist()
 
@@ -369,9 +375,10 @@ class InstanceHubTest {
             composeRule.waitForIdle()
             composeRule.onNodeWithText("Name must be 1 to 40 characters.").performScrollTo().assertIsDisplayed()
 
-            // Expand Environment & Performance cards, verify placeholders
-            composeRule.onNodeWithTag("editor_section_header_environment").performScrollTo().performClick()
+            // Switch to Environment tab & verify placeholders
+            composeRule.onNodeWithTag("editor_tab_environment").performClick()
             composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_tab_environment").assertIsSelected()
             composeRule.onNodeWithTag("editor_settings_input").performScrollTo().performClick()
             composeRule.waitForIdle()
             composeRule.onNodeWithText(context.getString(R.string.hub_editor_settings_placeholder), substring = true).assertExists()
@@ -379,12 +386,13 @@ class InstanceHubTest {
             composeRule.waitForIdle()
             composeRule.onNodeWithText(context.getString(R.string.hub_editor_env_placeholder), substring = true).assertExists()
 
-            composeRule.onNodeWithTag("editor_section_header_performance").performScrollTo().performClick()
-            composeRule.waitForIdle()
-
-            // Edit fields + dirty Cancel triggers discard confirmation, unsaved dot appears, Keep editing stays in editor
-            composeRule.onNodeWithTag("editor_name_input").performScrollTo().performTextReplacement("Dev")
+            // Edit fields across tabs -> unsaved spinner appears, dirty Cancel triggers discard confirmation, Keep editing stays in editor
             composeRule.onNodeWithTag("editor_env_input").performScrollTo().performTextInput("FOO=bar")
+            composeRule.onNodeWithTag("editor_tab_general").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_name_input").performScrollTo().performTextReplacement("Dev")
+            composeRule.onNodeWithTag("editor_tab_performance").performClick()
+            composeRule.waitForIdle()
             composeRule.onNodeWithTag("editor_memory_input").performScrollTo().performTextReplacement("256abc")
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("editor_memory_input").assertTextContains("256")
@@ -396,15 +404,20 @@ class InstanceHubTest {
             composeRule.onNodeWithTag("hub_discard_keep_button").performClick()
             composeRule.waitForIdle()
 
-            // Rotate / recreate preserves unsaved edits and expanded sections
+            // Rotate / recreate preserves selected tab & unsaved edits across all tabs
             scenario.recreate()
             composeRule.waitForIdle()
-            composeRule.onNodeWithText("Dev").performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithText("FOO=bar").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_tab_performance").assertIsSelected()
             composeRule.onNodeWithTag("editor_memory_input").performScrollTo().assertTextContains("256")
             composeRule.onNodeWithTag("editor_unsaved_spinner").assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_tab_general").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("Dev").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_tab_environment").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("FOO=bar").performScrollTo().assertIsDisplayed()
 
-            // Save valid instance
+            // Save valid instance from another tab
             composeRule.onNodeWithTag("editor_save_button").performClick()
             composeRule.waitForIdle()
 
@@ -766,18 +779,18 @@ class InstanceHubTest {
                 composeRule.onNodeWithText("Edit instance").assertIsDisplayed()
                 composeRule.onNodeWithTag("editor_name_input").assertTextContains("MenuAlpha", substring = true)
 
-                composeRule.onNodeWithTag("editor_section_header_environment").performScrollTo().performClick()
+                composeRule.onNodeWithTag("editor_tab_environment").performClick()
                 composeRule.waitForIdle()
                 composeRule.onNodeWithTag("editor_settings_input").performScrollTo().assertTextContains("editor.tabSize", substring = true)
                 composeRule.onNodeWithTag("editor_env_input").performScrollTo().assertTextContains("APP_ENV=dev", substring = true)
 
-                composeRule.onNodeWithTag("editor_section_header_performance").performScrollTo().performClick()
+                composeRule.onNodeWithTag("editor_tab_performance").performClick()
                 composeRule.waitForIdle()
                 composeRule.onNodeWithTag("editor_memory_input").performScrollTo().assertTextContains("384", substring = true)
 
-                composeRule.onNodeWithTag("editor_extensions_summary", useUnmergedTree = true).performScrollTo().assertTextContains("1 installed", substring = true)
-                composeRule.onNodeWithTag("editor_section_header_extensions").performScrollTo().performClick()
+                composeRule.onNodeWithTag("editor_tab_extensions").performClick()
                 composeRule.waitForIdle()
+                composeRule.onNodeWithTag("editor_extensions_summary", useUnmergedTree = true).performScrollTo().assertTextContains("1 installed", substring = true)
                 composeRule.onNodeWithTag("editor_extensions_applies_helper").performScrollTo().assertIsDisplayed()
                 composeRule.onNodeWithTag("editor_manage_extensions_button").performScrollTo().performClick()
                 composeRule.waitForIdle()
@@ -946,11 +959,13 @@ class InstanceHubTest {
             composeRule.onNodeWithTag("editor_name_input").assertIsDisplayed()
             composeRule.onNodeWithTag("editor_folder_input").performScrollTo().assertIsDisplayed()
 
-            // Scrolling sections leaves bottom bar in the exact same position
-            composeRule.onNodeWithTag("editor_section_header_extensions").performScrollTo().assertIsDisplayed()
+            // Switching tabs leaves bottom bar in the exact same position
+            composeRule.onNodeWithTag("editor_tab_extensions").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_manage_extensions_button").assertIsDisplayed()
             val scrolledSaveBottom = composeRule.onNodeWithTag("editor_save_button").getBoundsInRoot().bottom
             assertTrue(
-                "Sticky bottom bar Save button shifted on scroll",
+                "Sticky bottom bar Save button shifted on tab switch",
                 kotlin.math.abs((baselineSaveBottom - scrolledSaveBottom).value) <= 2f
             )
         }
@@ -1848,8 +1863,8 @@ class InstanceHubTest {
             }
             composeRule.waitForIdle()
 
-            // Expand Performance and click High preset
-            composeRule.onNodeWithTag("editor_section_header_performance").performScrollTo().performClick()
+            // Switch to Performance tab and click High preset
+            composeRule.onNodeWithTag("editor_tab_performance").performClick()
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("editor_memory_slider").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithTag("editor_memory_preset_high").performScrollTo().performClick()
@@ -1858,8 +1873,8 @@ class InstanceHubTest {
             composeRule.onNodeWithTag("editor_memory_input").performScrollTo().assertTextContains(expectedHigh)
             composeRule.onNodeWithTag("editor_unsaved_spinner").assertIsDisplayed()
 
-            // Open full-screen Extensions Manager -> Browse -> Search -> Install -> Detail README -> Check update
-            composeRule.onNodeWithTag("editor_section_header_extensions").performScrollTo().performClick()
+            // Switch to Extensions tab -> Manage Extensions -> Browse -> Search -> Install -> Detail README -> Check update
+            composeRule.onNodeWithTag("editor_tab_extensions").performClick()
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("editor_manage_extensions_button").performScrollTo().performClick()
             composeRule.waitForIdle()
@@ -2430,8 +2445,8 @@ class InstanceHubTest {
                 // No reload banner before changes
                 composeRule.onNodeWithTag("editor_reload_required_banner").assertDoesNotExist()
 
-                // Expand Environment and toggle Trust workspace automatically off -> Reload required appears
-                composeRule.onNodeWithTag("editor_section_header_environment").performScrollTo().performClick()
+                // Switch to Environment tab and toggle Trust workspace automatically off -> Reload required appears
+                composeRule.onNodeWithTag("editor_tab_environment").performClick()
                 composeRule.waitForIdle()
                 composeRule.onNodeWithTag("editor_trust_workspace_switch").performScrollTo().assertIsOn().performClick()
                 composeRule.waitForIdle()
@@ -2440,7 +2455,7 @@ class InstanceHubTest {
                 composeRule.onNodeWithTag("editor_unsaved_spinner").assertIsDisplayed()
 
                 // Open Manage Extensions -> banner is visible there too while running with changes
-                composeRule.onNodeWithTag("editor_section_header_extensions").performScrollTo().performClick()
+                composeRule.onNodeWithTag("editor_tab_extensions").performClick()
                 composeRule.waitForIdle()
                 composeRule.onNodeWithTag("editor_manage_extensions_button").performScrollTo().performClick()
                 composeRule.waitForIdle()
@@ -2448,6 +2463,73 @@ class InstanceHubTest {
             }
         } finally {
             InstanceStore.deleteInstance(context, rec.id)
+        }
+    }
+
+    @Test
+    fun testTabbedEditorSwipeNavigationAndErrorAutoJumpForNewAndEditInstance() {
+        ActivityScenario.launch(HubActivity::class.java).use { scenario ->
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("hub_new_fab").performClick()
+            composeRule.waitForIdle()
+
+            // Verify initial General tab active and swiping switches tabs cleanly
+            composeRule.onNodeWithTag("editor_tab_general").assertIsSelected()
+            composeRule.onNodeWithTag("editor_pager").performTouchInput { swipeLeft() }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_tab_environment").assertIsSelected()
+            composeRule.onNodeWithTag("editor_settings_input").assertIsDisplayed()
+
+            // Swipe left to Performance, then back right to Environment
+            composeRule.onNodeWithTag("editor_pager").performTouchInput { swipeLeft() }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_tab_performance").assertIsSelected()
+            composeRule.onNodeWithTag("editor_memory_slider").assertIsDisplayed()
+
+            composeRule.onNodeWithTag("editor_pager").performTouchInput { swipeRight() }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_tab_environment").assertIsSelected()
+
+            // Enter invalid JSON in Environment, switch to Extensions tab, click Save -> jumps to Environment error tab
+            composeRule.onNodeWithTag("editor_settings_input").performScrollTo().performTextReplacement("{bad json")
+            composeRule.onNodeWithTag("editor_tab_general").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_name_input").performScrollTo().performTextReplacement("TabbedOne")
+            composeRule.onNodeWithTag("editor_tab_extensions").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_tab_extensions").assertIsSelected()
+
+            composeRule.onNodeWithTag("editor_save_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_tab_environment").assertIsSelected()
+            composeRule.onNodeWithTag("editor_settings_input").performScrollTo().assertIsDisplayed()
+
+            // Fix JSON, switch to Performance tab and Save from there
+            composeRule.onNodeWithTag("editor_settings_input").performScrollTo().performTextReplacement("{\"editor.tabSize\":4}")
+            composeRule.onNodeWithTag("editor_tab_performance").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_memory_preset_low").performScrollTo().performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_save_button").performClick()
+            composeRule.waitForIdle()
+
+            val created = InstanceStore.loadAll(context).first()
+            assertEquals("TabbedOne", created.name)
+            assertEquals(4, JSONObject(created.settingsJson).getInt("editor.tabSize"))
+
+            // Now open Edit instance -> verify same tabbed layout and swipe/save behavior
+            composeRule.onNodeWithTag("hub_overflow_${created.id}").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("hub_configure_${created.id}").performClick()
+            composeRule.waitForIdle()
+
+            composeRule.onNodeWithText("Edit instance").assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_tab_general").assertIsSelected()
+            composeRule.onNodeWithTag("editor_current_folder_input").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("editor_pager").performTouchInput { swipeLeft() }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("editor_tab_environment").assertIsSelected()
+            composeRule.onNodeWithTag("editor_settings_input").assertTextContains("editor.tabSize", substring = true)
         }
     }
 }

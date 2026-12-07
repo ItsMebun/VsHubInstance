@@ -88,3 +88,7 @@ This application incorporates or adapts components from the following open sourc
 24. ldns 1.9.2, libedit, libandroid-glob, libresolv-wrapper (BSD-3-Clause)
     & MIT Kerberos krb5 1.22.3 (MIT) & libandroid-selinux / libandroid-support (Apache-2.0)
 
+25. Lucide Icons (ISC License / Feather portions MIT License)
+    Source: https://lucide.dev / https://github.com/lucide-icons/lucide
+    Copyright (c) Lucide Contributors (ISC License).
+    Bundled vector icons: folder-cog, sliders-horizontal, gauge, puzzle.
