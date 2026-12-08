@@ -2453,14 +2453,22 @@
     }
   }
 
-  var badgeRafId = 0;
+  var badgeThrottleTimer = 0;
   var pendingBadgePct = null;
+  var lastBadgeUpdateAt = 0;
+  var BADGE_FRAME_INTERVAL_MS = 16;
+
+  function badgeNowMs() {
+    return (typeof performance !== 'undefined' && typeof performance.now === 'function')
+      ? performance.now()
+      : Date.now();
+  }
 
   function cancelScheduledBadgeUpdate() {
-    if (badgeRafId && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(badgeRafId);
+    if (badgeThrottleTimer) {
+      clearTimeout(badgeThrottleTimer);
+      badgeThrottleTimer = 0;
     }
-    badgeRafId = 0;
     pendingBadgePct = null;
   }
 
@@ -2472,23 +2480,32 @@
     if (widthBtn.textContent !== label) {
       widthBtn.textContent = label;
     }
+    lastBadgeUpdateAt = badgeNowMs();
   }
 
   function scheduleBadgeUpdate(pct) {
     pendingBadgePct = Math.max(SIDEBAR_MIN_PCT, Math.min(SIDEBAR_MAX_PCT, Math.round(pct)));
-    if (typeof requestAnimationFrame !== 'function') {
-      setSidebarWidthBadgeText(pendingBadgePct);
+    var elapsed = badgeNowMs() - lastBadgeUpdateAt;
+    if (elapsed >= BADGE_FRAME_INTERVAL_MS) {
+      if (badgeThrottleTimer) {
+        clearTimeout(badgeThrottleTimer);
+        badgeThrottleTimer = 0;
+      }
+      var immediatePct = pendingBadgePct;
+      pendingBadgePct = null;
+      setSidebarWidthBadgeText(immediatePct);
       return;
     }
-    if (badgeRafId) return;
-    badgeRafId = requestAnimationFrame(function() {
-      badgeRafId = 0;
+    if (badgeThrottleTimer) return;
+    var waitMs = Math.max(1, Math.ceil(BADGE_FRAME_INTERVAL_MS - elapsed));
+    badgeThrottleTimer = setTimeout(function() {
+      badgeThrottleTimer = 0;
       if (pendingBadgePct !== null) {
         var nextPct = pendingBadgePct;
         pendingBadgePct = null;
         setSidebarWidthBadgeText(nextPct);
       }
-    });
+    }, waitMs);
   }
 
   function updateHandlePosition(overrideWidth) {

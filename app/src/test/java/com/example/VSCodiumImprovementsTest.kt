@@ -2118,10 +2118,12 @@ class VSCodiumImprovementsTest {
         assertFalse("Snap threshold logic must be removed", mobileJs.contains("wideThreshold"))
         assertFalse("Snap trace events must be removed", mobileJs.contains("sidebar-snap"))
 
-        // 3. rAF-throttled live badge update during drag, midpoint (<68%) toggle shortcut, and non-resetting edge reopen
+        // 3. Frame-paced (~16ms) throttled live badge update during drag (without rAF per CI guards), midpoint (<68%) toggle shortcut, and non-resetting edge reopen
         assertTrue(mobileJs.contains("scheduleBadgeUpdate"))
-        assertTrue(mobileJs.contains("requestAnimationFrame"))
+        assertTrue(mobileJs.contains("BADGE_FRAME_INTERVAL_MS"))
+        assertTrue(mobileJs.contains("badgeThrottleTimer"))
         assertTrue(mobileJs.contains("cancelScheduledBadgeUpdate"))
+        assertFalse("workbench-mobile.js must stay free of requestAnimationFrame per verify-ci-guards", mobileJs.contains("requestAnimationFrame"))
         assertTrue(mobileJs.contains("currentPct < SIDEBAR_MID_PCT ? SIDEBAR_MAX_PCT : SIDEBAR_MIN_PCT"))
         assertTrue(mobileJs.contains("if (finalW < closeThreshold || (finalW < minW && vx < -0.45 && dx < -32))"))
         assertTrue(mobileJs.contains("traceInput('sidebar-resize', 'rail-drag'"))
