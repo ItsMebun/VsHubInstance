@@ -31,7 +31,9 @@ data class SelectedExtension(
     val isInstalled: Boolean = false,
     val inDesiredSet: Boolean = true,
     val version: String = "",
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    val targetPlatform: String? = null,
+    val forceReinstall: Boolean = false
 )
 
 data class OpenVsxSearchResult(
@@ -50,7 +52,10 @@ data class OpenVsxSearchResult(
     val readmeUrl: String? = null,
     val license: String? = null,
     val repositoryUrl: String? = null,
-    val homepageUrl: String? = null
+    val homepageUrl: String? = null,
+    val targetPlatform: String? = null,
+    val downloads: Map<String, String> = emptyMap(),
+    val allVersions: Map<String, String> = emptyMap()
 )
 
 data class OpenVsxSearchPage(
@@ -298,46 +303,185 @@ class OpenVsxClient(
         }
     }
 
+    @JvmOverloads
     suspend fun fetchDetail(
         namespace: String,
         name: String,
-        version: String? = null
+        version: String? = null,
+        allowUnsupportedFallback: Boolean = true
     ): Result<OpenVsxSearchResult?> {
         val cleanNs = namespace.trim()
         val cleanName = name.trim()
         if (cleanNs.isEmpty() || cleanName.isEmpty()) return Result.success(null)
         val ver = version?.trim().orEmpty()
-        val key = "${cleanNs.lowercase()}.${cleanName.lowercase()}@${ver.ifBlank { "latest" }}"
+        val modeTag = if (allowUnsupportedFallback) "any" else "compat"
+        val key = "${cleanNs.lowercase()}.${cleanName.lowercase()}@${ver.ifBlank { "latest" }}:$modeTag"
         detailCache[key]?.let { return Result.success(it) }
 
         return withContext(Dispatchers.IO) {
             runCatching {
-                val encodedNs = URLEncoder.encode(cleanNs, "UTF-8")
-                val encodedName = URLEncoder.encode(cleanName, "UTF-8")
-                val url = if (ver.isNotEmpty()) {
-                    val encodedVer = URLEncoder.encode(ver, "UTF-8")
-                    "$BASE_API_URL/$encodedNs/$encodedName/$encodedVer"
-                } else {
-                    "$BASE_API_URL/$encodedNs/$encodedName"
-                }
-                val raw = httpTransport.getText(url, timeoutMs)
-                val parsed = parseExtensionDetailResponse(raw) ?: return@runCatching null
-                val resolvedSize = parsed.sizeBytes ?: resolveSizeBytes(
-                    id = parsed.id,
-                    version = parsed.version,
-                    downloadUrl = parsed.downloadUrl
+                val resolved = resolveCompatibleDetail(
+                    cleanNs = cleanNs,
+                    cleanName = cleanName,
+                    version = ver,
+                    allowUnsupportedFallback = allowUnsupportedFallback
+                ) ?: return@runCatching null
+
+                val resolvedSize = resolved.sizeBytes ?: resolveSizeBytes(
+                    id = resolved.id,
+                    version = resolved.version,
+                    downloadUrl = resolved.downloadUrl
                 )
-                if (resolvedSize != null && parsed.version.isNotBlank()) {
-                    sizeCache[cacheKey(parsed.id, parsed.version)] = resolvedSize
+                if (resolvedSize != null && resolved.version.isNotBlank()) {
+                    sizeCache[cacheKey(resolved.id, resolved.version)] = resolvedSize
                 }
-                val enriched = parsed.copy(sizeBytes = resolvedSize)
+                val enriched = resolved.copy(sizeBytes = resolvedSize)
                 detailCache[key] = enriched
                 enriched
             }
         }
     }
 
-    suspend fun fetchMetadata(extensionId: String): Result<OpenVsxSearchResult?> {
+    private suspend fun resolveCompatibleDetail(
+        cleanNs: String,
+        cleanName: String,
+        version: String,
+        allowUnsupportedFallback: Boolean
+    ): OpenVsxSearchResult? {
+        // 1. Try platform-specific linux-arm64 endpoint first (/api/{ns}/{name}/linux-arm64[/{ver}]).
+        //    Note: Open VSX returns HTTP 404 for universal extensions on platform endpoints.
+        val linuxUrl = buildDetailUrl(
+            namespace = cleanNs,
+            name = cleanName,
+            targetPlatform = TARGET_PLATFORM_LINUX_ARM64,
+            version = version.ifBlank { null }
+        )
+        val linuxCandidate = fetchSingleDetailOrNullOn404(linuxUrl)
+        if (linuxCandidate != null) {
+            val effectiveTp = normalizeTargetPlatform(linuxCandidate.targetPlatform)
+                ?: TARGET_PLATFORM_LINUX_ARM64
+            if (isSupportedTargetPlatform(effectiveTp) && !linuxCandidate.downloadUrl.isNullOrBlank()) {
+                return linuxCandidate.copy(targetPlatform = effectiveTp)
+            }
+        }
+
+        // 2. Request universal/plain endpoint WITHOUT targetPlatform (/api/{ns}/{name}[/{ver}]).
+        //    Note: Plain endpoint tries universal first, then falls back to any platform (e.g. alpine-arm64).
+        val plainUrl = buildDetailUrl(
+            namespace = cleanNs,
+            name = cleanName,
+            targetPlatform = null,
+            version = version.ifBlank { null }
+        )
+        val plainCandidate = fetchSingleDetailOrNullOn404(plainUrl) ?: return null
+        val plainResolved = resolveFromDownloadsMapIfNeeded(plainCandidate)
+        val plainTp = normalizeTargetPlatform(plainResolved.targetPlatform)
+            ?: inferTargetPlatformFromPlainResponse(plainResolved)
+
+        if (isSupportedTargetPlatform(plainTp) && !plainResolved.downloadUrl.isNullOrBlank()) {
+            return plainResolved.copy(targetPlatform = plainTp)
+        }
+
+        // 3. When requesting latest version (version is blank) and the plain endpoint resolved to an
+        //    incompatible build (e.g. alpine-arm64 only on latest), scan allVersions newest-first for a
+        //    version that DOES ship a linux-arm64 or universal build.
+        if (version.isEmpty() && plainResolved.allVersions.isNotEmpty()) {
+            val sortedVersions = plainResolved.allVersions.keys
+                .asSequence()
+                .filter { k ->
+                    k.isNotBlank() &&
+                        !k.equals("latest", ignoreCase = true) &&
+                        !k.equals("pre-release", ignoreCase = true) &&
+                        !k.equals(plainResolved.version, ignoreCase = true)
+                }
+                .sortedWith { a, b -> compareVersions(b, a) }
+                .take(MAX_VERSION_PROBE_COUNT)
+                .toList()
+
+            for (candVer in sortedVersions) {
+                val verLinux = fetchSingleDetailOrNullOn404(
+                    buildDetailUrl(cleanNs, cleanName, TARGET_PLATFORM_LINUX_ARM64, candVer)
+                )
+                if (verLinux != null && !verLinux.downloadUrl.isNullOrBlank()) {
+                    val tp = normalizeTargetPlatform(verLinux.targetPlatform) ?: TARGET_PLATFORM_LINUX_ARM64
+                    if (isSupportedTargetPlatform(tp)) {
+                        return verLinux.copy(targetPlatform = tp)
+                    }
+                }
+                val verPlain = fetchSingleDetailOrNullOn404(
+                    buildDetailUrl(cleanNs, cleanName, null, candVer)
+                )?.let { resolveFromDownloadsMapIfNeeded(it) }
+                if (verPlain != null && !verPlain.downloadUrl.isNullOrBlank()) {
+                    val tp = normalizeTargetPlatform(verPlain.targetPlatform)
+                        ?: inferTargetPlatformFromPlainResponse(verPlain)
+                    if (isSupportedTargetPlatform(tp)) {
+                        return verPlain.copy(targetPlatform = tp)
+                    }
+                }
+            }
+        }
+
+        // 4. Nothing compatible exists. Update checks must never return unsupported builds;
+        //    initial installs fall back to the available build so the warning badge can surface.
+        if (!allowUnsupportedFallback) {
+            return null
+        }
+        return plainResolved.copy(targetPlatform = plainTp)
+    }
+
+    private fun fetchSingleDetailOrNullOn404(url: String): OpenVsxSearchResult? {
+        return try {
+            val raw = httpTransport.getText(url, timeoutMs)
+            parseExtensionDetailResponse(raw)
+        } catch (e: OpenVsxException) {
+            if (e.httpCode == 404) {
+                null
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private fun resolveFromDownloadsMapIfNeeded(candidate: OpenVsxSearchResult): OpenVsxSearchResult {
+        val currentTp = normalizeTargetPlatform(candidate.targetPlatform)
+        if (isSupportedTargetPlatform(currentTp) && !candidate.downloadUrl.isNullOrBlank()) {
+            return candidate.copy(targetPlatform = currentTp)
+        }
+        val dlMap = candidate.downloads
+        if (dlMap.isEmpty()) return candidate
+        val linuxDl = dlMap[TARGET_PLATFORM_LINUX_ARM64]?.takeIf { it.isNotBlank() }
+        if (linuxDl != null) {
+            return candidate.copy(
+                downloadUrl = linuxDl,
+                targetPlatform = TARGET_PLATFORM_LINUX_ARM64
+            )
+        }
+        val uniDl = dlMap[TARGET_PLATFORM_UNIVERSAL]?.takeIf { it.isNotBlank() }
+        if (uniDl != null) {
+            return candidate.copy(
+                downloadUrl = uniDl,
+                targetPlatform = TARGET_PLATFORM_UNIVERSAL
+            )
+        }
+        return candidate
+    }
+
+    private fun inferTargetPlatformFromPlainResponse(candidate: OpenVsxSearchResult): String? {
+        val normalized = normalizeTargetPlatform(candidate.targetPlatform)
+        if (normalized != null) return normalized
+        // If Open VSX omits targetPlatform on plain endpoint and has no platform-specific downloads, it's universal.
+        val nonUniversalDownloadKeys = candidate.downloads.keys.filter { it != TARGET_PLATFORM_UNIVERSAL }
+        if (nonUniversalDownloadKeys.isEmpty()) {
+            return TARGET_PLATFORM_UNIVERSAL
+        }
+        return nonUniversalDownloadKeys.firstOrNull()
+    }
+
+    @JvmOverloads
+    suspend fun fetchMetadata(
+        extensionId: String,
+        allowUnsupportedFallback: Boolean = true
+    ): Result<OpenVsxSearchResult?> {
         val trimmed = extensionId.trim()
         if (!isValidExtensionId(trimmed)) {
             return Result.success(null)
@@ -346,7 +490,8 @@ class OpenVsxClient(
         val version = trimmed.substringAfter('@', "").ifBlank { null }
         val namespace = baseId.substringBefore('.')
         val name = baseId.substringAfter('.')
-        return fetchDetail(namespace, name, version).map { it?.copy(id = trimmed) }
+        return fetchDetail(namespace, name, version, allowUnsupportedFallback = allowUnsupportedFallback)
+            .map { it?.copy(id = trimmed) }
     }
 
     suspend fun fetchReadme(readmeUrl: String?): Result<String?> {
@@ -443,6 +588,75 @@ class OpenVsxClient(
         const val DOWNLOAD_TIMEOUT_MS = 30000
         private const val MAX_REDIRECTS = 5
         private const val MAX_ICON_BYTES = 512 * 1024
+        private const val MAX_VERSION_PROBE_COUNT = 12
+
+        const val TARGET_PLATFORM_LINUX_ARM64 = "linux-arm64"
+        const val TARGET_PLATFORM_UNIVERSAL = "universal"
+
+        val KNOWN_TARGET_PLATFORMS: Set<String> = setOf(
+            "win32-x64",
+            "win32-arm64",
+            "win32-ia32",
+            "darwin-x64",
+            "darwin-arm64",
+            "linux-x64",
+            "linux-arm64",
+            "linux-armhf",
+            "alpine-x64",
+            "alpine-arm64",
+            "web",
+            "universal"
+        )
+
+        fun normalizeTargetPlatform(raw: String?): String? {
+            val trimmed = raw?.trim()?.lowercase().orEmpty()
+            if (trimmed.isEmpty() || trimmed == "undefined" || trimmed == "null") {
+                return null
+            }
+            return trimmed
+        }
+
+        fun isSupportedTargetPlatform(raw: String?): Boolean {
+            val normalized = normalizeTargetPlatform(raw) ?: return false
+            return normalized == TARGET_PLATFORM_LINUX_ARM64 || normalized == TARGET_PLATFORM_UNIVERSAL
+        }
+
+        fun isUnsupportedTargetPlatform(raw: String?): Boolean {
+            val normalized = normalizeTargetPlatform(raw) ?: return false
+            return !isSupportedTargetPlatform(normalized)
+        }
+
+        fun isMuslTargetPlatform(raw: String?): Boolean {
+            val normalized = normalizeTargetPlatform(raw) ?: return false
+            return normalized.startsWith("alpine-")
+        }
+
+        internal fun buildDetailUrl(
+            namespace: String,
+            name: String,
+            targetPlatform: String? = null,
+            version: String? = null
+        ): String {
+            val encodedNs = URLEncoder.encode(namespace.trim(), "UTF-8")
+            val encodedName = URLEncoder.encode(name.trim(), "UTF-8")
+            val tp = normalizeTargetPlatform(targetPlatform)
+            val ver = version?.trim()?.takeIf { it.isNotEmpty() }
+            return buildString {
+                append(BASE_API_URL)
+                append('/')
+                append(encodedNs)
+                append('/')
+                append(encodedName)
+                if (tp != null && tp != TARGET_PLATFORM_UNIVERSAL) {
+                    append('/')
+                    append(URLEncoder.encode(tp, "UTF-8"))
+                }
+                if (ver != null) {
+                    append('/')
+                    append(URLEncoder.encode(ver, "UTF-8"))
+                }
+            }
+        }
 
         private val EXTENSION_ID_REGEX = Regex(
             "^[a-zA-Z0-9][a-zA-Z0-9-]*\\.[a-zA-Z0-9][a-zA-Z0-9._-]*(?:@[0-9]+(?:\\.[0-9]+)*(?:-[a-zA-Z0-9._-]+)?)?$"
@@ -617,6 +831,9 @@ class OpenVsxClient(
             val iconUrl = filesObj?.optString("icon", "")?.trim()?.takeIf { it.isNotEmpty() }
             val downloadUrl = filesObj?.optString("download", "")?.trim()?.takeIf { it.isNotEmpty() }
             val readmeUrl = filesObj?.optString("readme", "")?.trim()?.takeIf { it.isNotEmpty() }
+            val targetPlatform = normalizeTargetPlatform(obj.optString("targetPlatform", ""))
+            val downloads = parseStringMap(obj.optJSONObject("downloads"), normalizeKeysLower = true)
+            val allVersions = parseStringMap(obj.optJSONObject("allVersions"), normalizeKeysLower = false)
             val sizeBytes = extractDownloadSizeBytes(obj)
             val downloadCount = obj.optLong("downloadCount", 0L).coerceAtLeast(0L)
             val avgRating = if (obj.has("averageRating") && !obj.isNull("averageRating")) {
@@ -644,8 +861,30 @@ class OpenVsxClient(
                 readmeUrl = readmeUrl,
                 license = license,
                 repositoryUrl = repoUrl,
-                homepageUrl = homepageUrl
+                homepageUrl = homepageUrl,
+                targetPlatform = targetPlatform,
+                downloads = downloads,
+                allVersions = allVersions
             )
+        }
+
+        private fun parseStringMap(obj: JSONObject?, normalizeKeysLower: Boolean): Map<String, String> {
+            if (obj == null) return emptyMap()
+            val out = linkedMapOf<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val rawKey = keys.next()
+                val cleanKey = if (normalizeKeysLower) {
+                    normalizeTargetPlatform(rawKey) ?: continue
+                } else {
+                    rawKey.trim().takeIf { it.isNotEmpty() } ?: continue
+                }
+                val value = obj.optString(rawKey, "").trim()
+                if (value.isNotEmpty()) {
+                    out[cleanKey] = value
+                }
+            }
+            return out
         }
 
         internal fun extractRepositoryUrl(rawRepo: Any?): String? {
@@ -662,12 +901,12 @@ class OpenVsxClient(
 
         internal fun extractDownloadSizeBytes(obj: JSONObject): Long? {
             val sizesObj = obj.optJSONObject("downloadSizes") ?: return null
-            val targetPlatform = obj.optString("targetPlatform", "").trim()
+            val targetPlatform = normalizeTargetPlatform(obj.optString("targetPlatform", ""))
             val preferredKeys = listOfNotNull(
-                targetPlatform.takeIf { it.isNotEmpty() },
-                "universal",
-                "linux-arm64"
-            )
+                targetPlatform,
+                TARGET_PLATFORM_LINUX_ARM64,
+                TARGET_PLATFORM_UNIVERSAL
+            ).distinct()
             for (k in preferredKeys) {
                 val value = sizesObj.optLong(k, -1L)
                 if (value > 0L) return value

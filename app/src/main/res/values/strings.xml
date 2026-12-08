@@ -106,6 +106,18 @@
     <string name="ext_detail_repository">Repository</string>
     <string name="ext_detail_readme_empty">No README available for this extension.</string>
     <string name="ext_detail_license_unknown">Unknown</string>
+    <string name="ext_compat_badge_unsupported">native binary not supported</string>
+    <string name="ext_compat_reinstall_button">Reinstall compatible build</string>
+    <string name="ext_compat_reinstall_queued">Compatible build queued (%1$s)</string>
+    <string name="ext_compat_card_title">Binary compatibility</string>
+    <string name="ext_compat_supported_targets">Supported: arm64 glibc (&lt;= 2.44), Bionic linker64, static PIE, or scripts</string>
+    <string name="ext_compat_migration_available">Compatible build available: v%1$s (%2$s)</string>
+    <string name="ext_compat_browse_warning">No linux-arm64 or universal build advertised (%1$s). Installing may fail on Android.</string>
+    <string name="ext_compat_no_binaries">No native executables detected (pure JS/theme/data).</string>
+    <string name="ext_compat_all_supported">All detected native binaries are compatible with Android.</string>
+
+    <string name="native_exec_error_title">Incompatible native binary blocked</string>
+    <string name="native_exec_error_copy">Copy details</string>
 
     <string name="exit_prompt_title">Leave %1$s?</string>
     <string name="exit_prompt_message">It keeps running in the background.</string>

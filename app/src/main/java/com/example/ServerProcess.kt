@@ -388,6 +388,7 @@ class ServerProcess(
             env["VSCODIUM_FOLDER_EPOCH"] = (instance?.folderEpoch ?: 0).toString()
             val ptySoFile = File(nativeLibDir, "libpty.so")
             env["VSCODIUM_PTY_SO"] = ptySoFile.absolutePath
+            env["VSCODIUM_BUNDLED_GLIBC_VERSION"] = ExtensionBinaryCompatibility.BUNDLED_GLIBC_VERSION
             env["NODE_OPTIONS"] = "--require=${dirs.shimFile.absolutePath} --max-old-space-size=$maxOldSpaceMb"
             if (isDebuggable) {
                 env["VSCODIUM_DEBUG_TIMING"] = "1"
@@ -402,8 +403,16 @@ class ServerProcess(
                 }
             } catch (_: Exception) {}
             try {
-                listOf("pick-folder.req", "pick-folder.req.tmp", "pick-folder.res", "pick-folder.res.tmp", "open-url.req", "open-url.req.tmp")
-                    .forEach { name -> File(dirs.ipcDir, name).delete() }
+                listOf(
+                    "pick-folder.req",
+                    "pick-folder.req.tmp",
+                    "pick-folder.res",
+                    "pick-folder.res.tmp",
+                    "open-url.req",
+                    "open-url.req.tmp",
+                    "native-exec-error.req",
+                    "native-exec-error.req.tmp"
+                ).forEach { name -> File(dirs.ipcDir, name).delete() }
             } catch (_: Exception) {}
         }
     }

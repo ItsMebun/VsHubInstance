@@ -495,43 +495,176 @@
     const ELF_CACHE_MAX = 512;
     const loggedTrampolines = new Set();
 
+    const BUNDLED_GLIBC_VERSION = process.env.VSCODIUM_BUNDLED_GLIBC_VERSION || '2.44';
+    const SUPPORTED_NATIVES_SUMMARY =
+      'arm64 (aarch64) glibc (<= ' + BUNDLED_GLIBC_VERSION + '), Android Bionic (/system/bin/linker64), static PIE ELF, or shebang scripts';
+    const recentNativeBlockIpc = new Map();
+
+    function compareDottedVersions(a, b) {
+      const pa = String(a || '').trim().split('.').map(n => parseInt(n, 10) || 0);
+      const pb = String(b || '').trim().split('.').map(n => parseInt(n, 10) || 0);
+      const len = Math.max(pa.length, pb.length);
+      for (let i = 0; i < len; i++) {
+        const av = pa[i] || 0;
+        const bv = pb[i] || 0;
+        if (av !== bv) return av < bv ? -1 : 1;
+      }
+      return 0;
+    }
+
+    function elfMachineName(machine, eiClass) {
+      switch (machine) {
+        case 183: return 'aarch64';
+        case 62: return 'x86_64';
+        case 40: return 'arm32';
+        case 3: return 'x86';
+        case 243: return eiClass === 2 ? 'riscv64' : 'riscv32';
+        case 8: return 'mips';
+        case 20:
+        case 21: return 'powerpc';
+        default: return 'machine-' + machine;
+      }
+    }
+
+    function readCString(buf, off) {
+      if (!buf || off < 0 || off >= buf.length) return '';
+      let end = off;
+      while (end < buf.length && buf[end] !== 0) end++;
+      return buf.slice(off, end).toString('utf8');
+    }
+
     function parseElfDiagnostic(filePath) {
       let fd = -1;
       try {
+        const st = fs.statSync(filePath);
+        const fileSize = st.size;
         fd = fs.openSync(filePath, 'r');
         const buf = Buffer.alloc(4096);
         const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-        if (bytesRead < 64) return null;
+        if (bytesRead < 52) return null;
         if (buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) return null;
         const eiClass = buf[4];
         const eiData = buf[5];
-        if (eiData !== 1) return { isElf: true, eiClass, eType: 0, machine: 0, interp: null };
-        const eType = buf.readUInt16LE(16);
-        const machine = buf.readUInt16LE(18);
+        const be = eiData === 2;
+        const eType = bytesRead >= 20 ? (be ? buf.readUInt16BE(16) : buf.readUInt16LE(16)) : 0;
+        const machine = bytesRead >= 20 ? (be ? buf.readUInt16BE(18) : buf.readUInt16LE(18)) : 0;
+        const arch = elfMachineName(machine, eiClass);
+        if (eiData !== 1 || eiClass !== 2 || bytesRead < 64) {
+          return {
+            isElf: true,
+            eiClass,
+            eiData,
+            eType,
+            machine,
+            arch,
+            interp: null,
+            maxGlibcVersion: null
+          };
+        }
+        const phoff = Number(buf.readBigUInt64LE(32));
+        const shoff = Number(buf.readBigUInt64LE(40));
+        const phentsize = buf.readUInt16LE(54);
+        const phnum = buf.readUInt16LE(56);
+        const shentsize = buf.readUInt16LE(58);
+        const shnum = buf.readUInt16LE(60);
+
         let interp = null;
-        if (eiClass === 2) {
-          const phoff = Number(buf.readBigUInt64LE(32));
-          const phentsize = buf.readUInt16LE(54);
-          const phnum = buf.readUInt16LE(56);
-          for (let i = 0; i < phnum; i++) {
-            const off = phoff + i * phentsize;
-            if (off + phentsize > bytesRead) break;
-            const pType = buf.readUInt32LE(off);
-            if (pType === 3) {
-              const pOffset = Number(buf.readBigUInt64LE(off + 8));
-              const pFilesz = Number(buf.readBigUInt64LE(off + 32));
-              if (pOffset + pFilesz <= bytesRead) {
-                interp = buf.slice(pOffset, pOffset + pFilesz).toString('utf8').replace(/\0.*$/, '');
-              } else if (pFilesz > 0 && pFilesz < 512) {
-                const ibuf = Buffer.alloc(pFilesz);
-                const r = fs.readSync(fd, ibuf, 0, pFilesz, pOffset);
-                interp = ibuf.slice(0, r).toString('utf8').replace(/\0.*$/, '');
+        if (phoff > 0 && phentsize >= 56 && phnum > 0 && phnum <= 128) {
+          const phTableLen = phnum * phentsize;
+          let phBuf = null;
+          let phBase = 0;
+          if (phoff + phTableLen <= bytesRead) {
+            phBuf = buf;
+            phBase = phoff;
+          } else if (phoff + phTableLen <= fileSize) {
+            phBuf = Buffer.alloc(phTableLen);
+            fs.readSync(fd, phBuf, 0, phTableLen, phoff);
+            phBase = 0;
+          }
+          if (phBuf) {
+            for (let i = 0; i < phnum; i++) {
+              const off = phBase + i * phentsize;
+              if (off + phentsize > phBuf.length) break;
+              const pType = phBuf.readUInt32LE(off);
+              if (pType === 3) {
+                const pOffset = Number(phBuf.readBigUInt64LE(off + 8));
+                const pFilesz = Number(phBuf.readBigUInt64LE(off + 32));
+                if (pFilesz > 0 && pFilesz <= 512 && pOffset + pFilesz <= fileSize) {
+                  if (pOffset + pFilesz <= bytesRead) {
+                    interp = buf.slice(pOffset, pOffset + pFilesz).toString('utf8').replace(/\0.*$/, '');
+                  } else {
+                    const ibuf = Buffer.alloc(pFilesz);
+                    const r = fs.readSync(fd, ibuf, 0, pFilesz, pOffset);
+                    interp = ibuf.slice(0, r).toString('utf8').replace(/\0.*$/, '');
+                  }
+                }
+                break;
               }
-              break;
             }
           }
         }
-        return { isElf: true, eiClass, eType, machine, interp };
+
+        let maxGlibcVersion = null;
+        if (shoff > 0 && shentsize >= 64 && shnum > 0 && shnum <= 512 && shoff + shnum * shentsize <= fileSize) {
+          const shTableLen = shnum * shentsize;
+          if (shTableLen <= 512 * 1024) {
+            const shBuf = Buffer.alloc(shTableLen);
+            fs.readSync(fd, shBuf, 0, shTableLen, shoff);
+            const readSec = function(idx) {
+              if (idx < 0 || idx >= shnum) return null;
+              const b = idx * shentsize;
+              const shType = shBuf.readUInt32LE(b + 4);
+              const shOffset = Number(shBuf.readBigUInt64LE(b + 24));
+              const shSize = Number(shBuf.readBigUInt64LE(b + 32));
+              const shLink = shBuf.readUInt32LE(b + 40);
+              return { shType, shOffset, shSize, shLink };
+            };
+            for (let i = 0; i < shnum; i++) {
+              const sec = readSec(i);
+              // SHT_GNU_verneed == 0x6ffffffe
+              if (!sec || sec.shType !== 0x6ffffffe) continue;
+              const strSec = readSec(sec.shLink);
+              if (!strSec || sec.shSize <= 0 || sec.shSize > 512 * 1024 || strSec.shSize <= 0 || strSec.shSize > 2 * 1024 * 1024) {
+                continue;
+              }
+              if (sec.shOffset + sec.shSize > fileSize || strSec.shOffset + strSec.shSize > fileSize) {
+                continue;
+              }
+              const verBuf = Buffer.alloc(sec.shSize);
+              const strBuf = Buffer.alloc(strSec.shSize);
+              fs.readSync(fd, verBuf, 0, sec.shSize, sec.shOffset);
+              fs.readSync(fd, strBuf, 0, strSec.shSize, strSec.shOffset);
+              let vnOff = 0;
+              let guard = 0;
+              while (vnOff >= 0 && vnOff + 16 <= verBuf.length && guard++ < 4096) {
+                const vnCnt = verBuf.readUInt16LE(vnOff + 2);
+                const vnAux = verBuf.readUInt32LE(vnOff + 8);
+                const vnNext = verBuf.readUInt32LE(vnOff + 12);
+                let auxOff = vnAux > 0 ? vnOff + vnAux : -1;
+                for (let j = 0; j < vnCnt; j++) {
+                  if (auxOff < 0 || auxOff + 16 > verBuf.length) break;
+                  const vnaName = verBuf.readUInt32LE(auxOff + 8);
+                  const vnaNext = verBuf.readUInt32LE(auxOff + 12);
+                  const verName = readCString(strBuf, vnaName);
+                  if (verName && verName.startsWith('GLIBC_')) {
+                    const verNum = verName.slice(6).trim();
+                    if (/^\d/.test(verNum)) {
+                      if (!maxGlibcVersion || compareDottedVersions(verNum, maxGlibcVersion) > 0) {
+                        maxGlibcVersion = verNum;
+                      }
+                    }
+                  }
+                  if (vnaNext <= 0) break;
+                  auxOff += vnaNext;
+                }
+                if (vnNext <= 0) break;
+                vnOff += vnNext;
+              }
+            }
+          }
+        }
+
+        return { isElf: true, eiClass, eiData, eType, machine, arch, interp, maxGlibcVersion };
       } catch (_) {
         return null;
       } finally {
@@ -539,6 +672,47 @@
           try { fs.closeSync(fd); } catch (_) {}
         }
       }
+    }
+
+    function detectPeHeader(realPath, head, n, fileSize) {
+      if (n < 64 || head[0] !== 0x4d || head[1] !== 0x5a) return null;
+      const peOffset = head.readUInt32LE(60);
+      if (peOffset < 0 || peOffset + 6 > fileSize) return null;
+      let fd = -1;
+      try {
+        fd = fs.openSync(realPath, 'r');
+        const sig = Buffer.alloc(6);
+        const r = fs.readSync(fd, sig, 0, 6, peOffset);
+        if (r < 6 || sig[0] !== 0x50 || sig[1] !== 0x45 || sig[2] !== 0 || sig[3] !== 0) return null;
+        const m = sig.readUInt16LE(4);
+        const arch = m === 0x8664 ? 'x86_64' : m === 0x014c ? 'x86' : m === 0xaa64 ? 'aarch64' : (m === 0x01c0 || m === 0x01c4) ? 'arm32' : ('pe-0x' + m.toString(16));
+        return { arch };
+      } catch (_) {
+        return null;
+      } finally {
+        if (fd !== -1) try { fs.closeSync(fd); } catch (_) {}
+      }
+    }
+
+    function detectMachOHeader(head, n) {
+      if (n < 8) return null;
+      const magicBE = head.readUInt32BE(0);
+      const isSingle = magicBE === 0xfeedface || magicBE === 0xcefaedfe || magicBE === 0xfeedfacf || magicBE === 0xcffaedfe;
+      if (isSingle) {
+        const little = magicBE === 0xcefaedfe || magicBE === 0xcffaedfe;
+        const cpu = little ? head.readInt32LE(4) : head.readInt32BE(4);
+        const arch = cpu === 0x0100000c ? 'arm64' : cpu === 0x01000007 ? 'x86_64' : cpu === 0x00000007 ? 'x86' : cpu === 0x0000000c ? 'arm32' : ('macho-0x' + cpu.toString(16));
+        return { arch };
+      }
+      if (magicBE === 0xcafebabe && n >= 16) {
+        const nfat = head.readInt32BE(4);
+        if (nfat >= 1 && nfat <= 16 && n >= 8 + nfat * 20) {
+          const cpu = head.readInt32BE(8);
+          const arch = cpu === 0x0100000c ? 'universal (arm64)' : cpu === 0x01000007 ? 'universal (x86_64)' : 'universal';
+          return { arch };
+        }
+      }
+      return null;
     }
 
     function inspectBinaryFile(filePath) {
@@ -584,7 +758,17 @@
             interpArg: interpArgs.join(' ')
           };
         } else {
-          result = { kind: 'other', mode: st.mode, realPath };
+          const peInfo = detectPeHeader(realPath, head, n, st.size);
+          if (peInfo) {
+            result = { kind: 'pe', mode: st.mode, realPath, arch: peInfo.arch };
+          } else {
+            const machoInfo = detectMachOHeader(head, n);
+            if (machoInfo) {
+              result = { kind: 'macho', mode: st.mode, realPath, arch: machoInfo.arch };
+            } else {
+              result = { kind: 'other', mode: st.mode, realPath };
+            }
+          }
         }
         if (elfInspectCache.size >= ELF_CACHE_MAX) {
           elfInspectCache.clear();
@@ -680,6 +864,201 @@
 
     function isGlibcInterp(interp) {
       return typeof interp === 'string' && /(?:^|\/)ld-linux-aarch64\.so(?:\.\d+)?$/.test(interp);
+    }
+
+    function isMuslInterp(interp) {
+      return typeof interp === 'string' && /(?:^|\/)ld-musl-[a-zA-Z0-9_]+\.so(?:\.\d+)?$/.test(interp);
+    }
+
+    function extractExtensionIdFromPath(filePath) {
+      if (typeof filePath !== 'string') return null;
+      const m = filePath.replace(/\\/g, '/').match(/\/extensions\/([^/]+)\//);
+      return m ? m[1] : null;
+    }
+
+    function classifyNativeBinaryCompat(info, origFile, envObj) {
+      if (!info) return null;
+      const targetFile = origFile || info.realPath || '';
+      const realTarget = info.realPath || targetFile;
+      if (info.kind === 'pe') {
+        return {
+          blocked: true,
+          file: targetFile,
+          arch: info.arch || 'unknown',
+          osFormat: 'Windows PE',
+          libc: 'none',
+          interp: null,
+          requiredGlibcVersion: null,
+          reason: 'Wrong OS: Windows PE (' + (info.arch || 'unknown') + ') binaries cannot run on Android arm64.',
+          supported: SUPPORTED_NATIVES_SUMMARY,
+          extensionId: extractExtensionIdFromPath(targetFile)
+        };
+      }
+      if (info.kind === 'macho') {
+        return {
+          blocked: true,
+          file: targetFile,
+          arch: info.arch || 'unknown',
+          osFormat: 'macOS Mach-O',
+          libc: 'none',
+          interp: null,
+          requiredGlibcVersion: null,
+          reason: 'Wrong OS: macOS Mach-O (' + (info.arch || 'unknown') + ') binaries cannot run on Android arm64.',
+          supported: SUPPORTED_NATIVES_SUMMARY,
+          extensionId: extractExtensionIdFromPath(targetFile)
+        };
+      }
+      if (info.kind !== 'elf' || !info.elf) return null;
+      const elf = info.elf;
+      const osFormat = elf.eiClass === 1 ? 'ELF32' : 'ELF64';
+      const arch = elf.arch || elfMachineName(elf.machine, elf.eiClass);
+      if (elf.eiData !== 1 || elf.eiClass !== 2 || elf.machine !== 183) {
+        return {
+          blocked: true,
+          file: targetFile,
+          arch,
+          osFormat,
+          libc: isMuslInterp(elf.interp) ? 'musl' : isGlibcInterp(elf.interp) ? 'glibc' : 'unknown',
+          interp: elf.interp || null,
+          requiredGlibcVersion: elf.maxGlibcVersion || null,
+          reason: 'Wrong architecture: ' + arch + ' (' + osFormat + ') cannot run on aarch64 (arm64-v8a).',
+          supported: SUPPORTED_NATIVES_SUMMARY,
+          extensionId: extractExtensionIdFromPath(targetFile)
+        };
+      }
+      if (isMuslInterp(elf.interp)) {
+        return {
+          blocked: true,
+          file: targetFile,
+          arch,
+          osFormat: 'Linux ELF64',
+          libc: 'musl',
+          interp: elf.interp,
+          requiredGlibcVersion: null,
+          reason: 'Requires musl dynamic loader (' + elf.interp + '), which is not available on Android.',
+          supported: SUPPORTED_NATIVES_SUMMARY,
+          extensionId: extractExtensionIdFromPath(targetFile)
+        };
+      }
+      if (isGlibcInterp(elf.interp)) {
+        const bundledVer = (envObj && envObj.VSCODIUM_BUNDLED_GLIBC_VERSION) || BUNDLED_GLIBC_VERSION;
+        if (elf.maxGlibcVersion && compareDottedVersions(elf.maxGlibcVersion, bundledVer) > 0) {
+          return {
+            blocked: true,
+            file: targetFile,
+            arch,
+            osFormat: 'Linux ELF64',
+            libc: 'glibc',
+            interp: elf.interp,
+            requiredGlibcVersion: elf.maxGlibcVersion,
+            reason: 'Needs newer glibc (requires GLIBC_' + elf.maxGlibcVersion + ' > bundled ' + bundledVer + ').',
+            supported: SUPPORTED_NATIVES_SUMMARY,
+            extensionId: extractExtensionIdFromPath(targetFile)
+          };
+        }
+        const { glibcLd } = resolveGlibcTrampolinePaths(envObj);
+        if (!glibcLd && isAppDataPath(realTarget, envObj)) {
+          return {
+            blocked: true,
+            file: targetFile,
+            arch,
+            osFormat: 'Linux ELF64',
+            libc: 'glibc',
+            interp: elf.interp,
+            requiredGlibcVersion: elf.maxGlibcVersion || null,
+            reason: 'Bundled glibc trampoline runtime (libg_ld.so) was not found.',
+            supported: SUPPORTED_NATIVES_SUMMARY,
+            extensionId: extractExtensionIdFromPath(targetFile)
+          };
+        }
+        return null;
+      }
+      if (elf.interp && elf.interp !== '/system/bin/linker64') {
+        return {
+          blocked: true,
+          file: targetFile,
+          arch,
+          osFormat,
+          libc: 'unknown',
+          interp: elf.interp,
+          requiredGlibcVersion: null,
+          reason: 'Requires unsupported dynamic loader (' + elf.interp + ').',
+          supported: SUPPORTED_NATIVES_SUMMARY,
+          extensionId: extractExtensionIdFromPath(targetFile)
+        };
+      }
+      if (!elf.interp && elf.eType === 2 && isAppDataPath(realTarget, envObj)) {
+        return {
+          blocked: true,
+          file: targetFile,
+          arch,
+          osFormat,
+          libc: 'static-exec',
+          interp: null,
+          requiredGlibcVersion: null,
+          reason: 'Static non-PIE (ET_EXEC) ELF cannot execute from app data on Android targetSdk 34 SELinux W^X.',
+          supported: SUPPORTED_NATIVES_SUMMARY,
+          extensionId: extractExtensionIdFromPath(targetFile)
+        };
+      }
+      return null;
+    }
+
+    function buildNativeBlockError(blockInfo) {
+      const msg =
+        'Cannot execute native binary ' + blockInfo.file +
+        ' (arch=' + blockInfo.arch +
+        ', format=' + blockInfo.osFormat +
+        ', libc=' + blockInfo.libc +
+        (blockInfo.interp ? ', interp=' + blockInfo.interp : '') +
+        (blockInfo.requiredGlibcVersion ? ', requires GLIBC_' + blockInfo.requiredGlibcVersion : '') +
+        '): ' + blockInfo.reason +
+        ' Supported binaries: ' + (blockInfo.supported || SUPPORTED_NATIVES_SUMMARY) + '.';
+      const err = new Error(msg);
+      err.code = 'ENOEXEC';
+      err.errno = -8;
+      err.path = blockInfo.file;
+      err.syscall = 'spawn';
+      return err;
+    }
+
+    function emitNativeExecErrorIpc(blockInfo, envObj) {
+      if (!blockInfo || !blockInfo.file) return false;
+      const ipcDir = (envObj && envObj.VSCODIUM_IPC_DIR) || process.env.VSCODIUM_IPC_DIR;
+      if (!ipcDir) return false;
+      const dedupeKey = blockInfo.file + '|' + (blockInfo.reason || '');
+      const now = Date.now();
+      const prevAt = recentNativeBlockIpc.get(dedupeKey) || 0;
+      if (now - prevAt < 10000) return false;
+      recentNativeBlockIpc.set(dedupeKey, now);
+      if (recentNativeBlockIpc.size > 64) {
+        recentNativeBlockIpc.clear();
+        recentNativeBlockIpc.set(dedupeKey, now);
+      }
+      try {
+        if (!fs.existsSync(ipcDir)) fs.mkdirSync(ipcDir, { recursive: true });
+        const reqPath = path.join(ipcDir, 'native-exec-error.req');
+        const tmpPath = path.join(ipcDir, 'native-exec-error.req.tmp');
+        const errMsg = buildNativeBlockError(blockInfo).message;
+        const payload = JSON.stringify({
+          id: now + '_' + Math.random().toString(16).slice(2, 10),
+          action: 'nativeExecError',
+          file: blockInfo.file,
+          arch: blockInfo.arch || 'unknown',
+          osFormat: blockInfo.osFormat || 'unknown',
+          libc: blockInfo.libc || 'unknown',
+          interp: blockInfo.interp || '',
+          reason: blockInfo.reason || '',
+          supported: blockInfo.supported || SUPPORTED_NATIVES_SUMMARY,
+          extensionId: blockInfo.extensionId || '',
+          message: errMsg
+        });
+        fs.writeFileSync(tmpPath, payload, 'utf8');
+        fs.renameSync(tmpPath, reqPath);
+        return true;
+      } catch (_) {
+        return false;
+      }
     }
 
     function logTrampolineOnce(origFile, mode, nextFile, nextArgs) {
@@ -1133,7 +1512,23 @@
               nextArgs = prefix.concat(extra, [curFile], nextArgs);
               nextFile = resolvedInterp.file;
               curFile = resolvedInterp.file;
+              if (curFile === process.execPath) {
+                break;
+              }
               continue;
+            }
+            if (info.kind === 'pe' || info.kind === 'macho') {
+              const blockInfo = classifyNativeBinaryCompat(info, curFile, nextOpts.env);
+              diag = {
+                kind: info.kind,
+                origFile: curFile,
+                hadExecBit,
+                blocked: !!blockInfo,
+                blockInfo: blockInfo || null,
+                trampoline: null,
+                trampolineTarget: null
+              };
+              break;
             }
             if (info.kind === 'elf' && info.elf) {
               const realTarget = info.realPath || curFile;
@@ -1143,15 +1538,18 @@
                   nextOpts.argv0 = curFile;
                 }
               }
+              const blockInfo = classifyNativeBinaryCompat(info, curFile, nextOpts.env);
               diag = {
                 kind: 'elf',
                 origFile: curFile,
                 hadExecBit,
                 elf: info.elf,
+                blocked: !!blockInfo,
+                blockInfo: blockInfo || null,
                 trampoline: null,
                 trampolineTarget: null
               };
-              if (isAppDataPath(realTarget, nextOpts.env)) {
+              if (!blockInfo && isAppDataPath(realTarget, nextOpts.env)) {
                 if (isGlibcInterp(info.elf.interp)) {
                   const { glibcLd, glibcLibDir } = resolveGlibcTrampolinePaths(nextOpts.env);
                   if (glibcLd) {
@@ -1198,6 +1596,9 @@
       const errno = err.errno;
       if (code !== 'EACCES' && errno !== -13 && code !== 'ENOENT' && code !== 'ENOEXEC') return err;
       const targetPath = (diag && diag.origFile) || err.path || origFile || '';
+      if (diag && diag.blocked && diag.blockInfo) {
+        return err;
+      }
       if (!diag || diag.kind !== 'elf') return err;
 
       const reasons = [];
@@ -1207,17 +1608,26 @@
       if ((code === 'EACCES' || errno === -13) && isAppDataPath(targetPath)) {
         reasons.push('Android (targetSdk 34) SELinux app_data_file W^X restricts execve/mmap(PROT_EXEC) on writable app data');
       }
-      if (diag.elf && diag.elf.interp === null && diag.elf.eType === 2) {
-        reasons.push('static ET_EXEC ELF cannot be relocated by Bionic linker64 when direct app_data_file execve is blocked');
-      } else if (diag.elf && diag.elf.interp && diag.elf.interp !== '/system/bin/linker64' && !diag.trampoline) {
-        reasons.push('binary requires dynamic loader ' + diag.elf.interp + ' (missing glibc trampoline runtime)');
+      if (diag.elf) {
+        const archLabel = diag.elf.arch || elfMachineName(diag.elf.machine, diag.elf.eiClass);
+        if (diag.elf.eiData !== 1 || diag.elf.eiClass !== 2 || diag.elf.machine !== 183) {
+          reasons.push('wrong binary architecture ' + archLabel + ' (device requires aarch64)');
+        } else if (diag.elf.interp === null && diag.elf.eType === 2) {
+          reasons.push('static ET_EXEC ELF cannot be relocated by Bionic linker64 when direct app_data_file execve is blocked');
+        } else if (isMuslInterp(diag.elf.interp)) {
+          reasons.push('binary uses musl dynamic loader ' + diag.elf.interp + ' (libc=musl, arch=' + archLabel + '), which is not supported on Android');
+        } else if (isGlibcInterp(diag.elf.interp) && !diag.trampoline) {
+          reasons.push('glibc binary (arch=' + archLabel + ', PT_INTERP=' + diag.elf.interp + ') lacked libg_ld.so trampoline');
+        } else if (diag.elf.interp && diag.elf.interp !== '/system/bin/linker64' && !diag.trampoline) {
+          reasons.push('binary requires unsupported dynamic loader ' + diag.elf.interp + ' (arch=' + archLabel + ')');
+        }
       }
       if (!diag.hadExecBit) {
         reasons.push('extracted file lacked +x mode (repaired to 0755)');
       }
       if (reasons.length > 0 && !String(err.message || '').includes('SELinux')) {
         err.message = String(err.message || (code + ' ' + targetPath)) +
-          ' — Root cause: ' + reasons.join('; ') + '.';
+          ' — Root cause: ' + reasons.join('; ') + '. Supported binaries: ' + SUPPORTED_NATIVES_SUMMARY + '.';
         if (typeof console !== 'undefined' && console.error) {
           console.error('[platform-shim] Native spawn failed (' + code + '): ' + targetPath + ' | ' + reasons.join('; '));
         }
@@ -1244,6 +1654,32 @@
         };
       }
       return child;
+    }
+
+    function createBlockedChildEmitter(blockErr, invokeCallback) {
+      const EventEmitter = require('events').EventEmitter;
+      const emitter = new EventEmitter();
+      emitter.pid = undefined;
+      emitter.killed = false;
+      emitter.exitCode = null;
+      emitter.signalCode = null;
+      emitter.stdin = null;
+      emitter.stdout = null;
+      emitter.stderr = null;
+      emitter.kill = function() { return false; };
+      emitter.ref = function() { return emitter; };
+      emitter.unref = function() { return emitter; };
+      process.nextTick(function() {
+        if (typeof invokeCallback === 'function') {
+          invokeCallback(blockErr, '', '');
+          if (emitter.listenerCount('error') > 0) {
+            emitter.emit('error', blockErr);
+          }
+        } else {
+          emitter.emit('error', blockErr);
+        }
+      });
+      return emitter;
     }
 
     function translateShellCommandString(command, options) {
@@ -1379,6 +1815,14 @@
           resolvedArgs = [];
         }
         const res = resolveSpawnInvocation(file, resolvedArgs, resolvedOptions);
+        if (res.diag && res.diag.blocked && res.diag.blockInfo) {
+          const blockErr = buildNativeBlockError(res.diag.blockInfo);
+          emitNativeExecErrorIpc(res.diag.blockInfo, res.options && res.options.env);
+          if (typeof console !== 'undefined' && console.error) {
+            console.error('[platform-shim] Blocked incompatible native spawn: ' + blockErr.message);
+          }
+          return createBlockedChildEmitter(blockErr, null);
+        }
         const child = origSpawn.call(this, res.file, res.args, res.options);
         return attachTrampolineDiagnostics(child, res.diag, file);
       };
@@ -1400,6 +1844,14 @@
           o = undefined;
         }
         const res = resolveSpawnInvocation(file, a, o);
+        if (res.diag && res.diag.blocked && res.diag.blockInfo) {
+          const blockErr = buildNativeBlockError(res.diag.blockInfo);
+          emitNativeExecErrorIpc(res.diag.blockInfo, res.options && res.options.env);
+          if (typeof console !== 'undefined' && console.error) {
+            console.error('[platform-shim] Blocked incompatible native execFile: ' + blockErr.message);
+          }
+          return createBlockedChildEmitter(blockErr, typeof cb === 'function' ? cb : null);
+        }
         const wrappedCb = typeof cb === 'function'
           ? function(err, stdout, stderr) {
               if (err && res.diag) err = enrichSpawnError(err, res.diag, file);
@@ -1420,6 +1872,22 @@
           a = [];
         }
         const res = resolveSpawnInvocation(file, a, o);
+        if (res.diag && res.diag.blocked && res.diag.blockInfo) {
+          const blockErr = buildNativeBlockError(res.diag.blockInfo);
+          emitNativeExecErrorIpc(res.diag.blockInfo, res.options && res.options.env);
+          if (typeof console !== 'undefined' && console.error) {
+            console.error('[platform-shim] Blocked incompatible native spawnSync: ' + blockErr.message);
+          }
+          return {
+            status: null,
+            signal: null,
+            output: [null, null, null],
+            pid: 0,
+            stdout: Buffer.alloc(0),
+            stderr: Buffer.alloc(0),
+            error: blockErr
+          };
+        }
         const out = origSpawnSync.call(this, res.file, res.args, res.options);
         if (out && out.error && res.diag) {
           out.error = enrichSpawnError(out.error, res.diag, file);
@@ -1435,6 +1903,14 @@
           a = [];
         }
         const res = resolveSpawnInvocation(file, a, o);
+        if (res.diag && res.diag.blocked && res.diag.blockInfo) {
+          const blockErr = buildNativeBlockError(res.diag.blockInfo);
+          emitNativeExecErrorIpc(res.diag.blockInfo, res.options && res.options.env);
+          if (typeof console !== 'undefined' && console.error) {
+            console.error('[platform-shim] Blocked incompatible native execFileSync: ' + blockErr.message);
+          }
+          throw blockErr;
+        }
         try {
           return origExecFileSync.call(this, res.file, res.args, res.options);
         } catch (err) {
@@ -1470,12 +1946,18 @@
       if (typeof globalThis !== 'undefined') {
         globalThis.__vscodiumSpawnHelpers = {
           inspectBinaryFile,
+          parseElfDiagnostic,
+          classifyNativeBinaryCompat,
+          buildNativeBlockError,
+          emitNativeExecErrorIpc,
+          compareDottedVersions,
           resolveSpawnInvocation,
           enrichSpawnError,
           enrichChildEnv,
           mapBundledBinary,
           isAppDataPath,
           isGlibcInterp,
+          isMuslInterp,
           resolveGlibcTrampolinePaths,
           translateShellCommandString,
           rewriteSimpleExecCommand: translateShellCommandString,

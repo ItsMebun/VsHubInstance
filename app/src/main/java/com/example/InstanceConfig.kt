@@ -56,7 +56,9 @@ data class ManagedExtension(
     val name: String = id,
     val sizeBytes: Long? = null,
     val downloadUrl: String? = null,
-    val iconUrl: String? = null
+    val iconUrl: String? = null,
+    val targetPlatform: String? = null,
+    val forceReinstall: Boolean = false
 ) {
     fun baseIdLower(): String = id.trim().substringBefore('@').lowercase()
 
@@ -68,6 +70,8 @@ data class ManagedExtension(
         if (sizeBytes != null && sizeBytes > 0L) put("sizeBytes", sizeBytes)
         if (!downloadUrl.isNullOrBlank()) put("downloadUrl", downloadUrl)
         if (!iconUrl.isNullOrBlank()) put("iconUrl", iconUrl)
+        OpenVsxClient.normalizeTargetPlatform(targetPlatform)?.let { put("targetPlatform", it) }
+        if (forceReinstall) put("forceReinstall", true)
     }
 
     companion object {
@@ -96,6 +100,8 @@ data class ManagedExtension(
             val sizeBytes = obj.optLong("sizeBytes", -1L).takeIf { it > 0L }
             val downloadUrl = obj.optString("downloadUrl", "").trim().takeIf { it.isNotEmpty() }
             val iconUrl = obj.optString("iconUrl", "").trim().takeIf { it.isNotEmpty() }
+            val targetPlatform = OpenVsxClient.normalizeTargetPlatform(obj.optString("targetPlatform", ""))
+            val forceReinstall = obj.optBoolean("forceReinstall", false)
             return ManagedExtension(
                 id = baseId,
                 version = version,
@@ -103,7 +109,9 @@ data class ManagedExtension(
                 name = name,
                 sizeBytes = sizeBytes,
                 downloadUrl = downloadUrl,
-                iconUrl = iconUrl
+                iconUrl = iconUrl,
+                targetPlatform = targetPlatform,
+                forceReinstall = forceReinstall
             )
         }
     }

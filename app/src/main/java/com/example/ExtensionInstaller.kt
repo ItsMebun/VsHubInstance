@@ -36,7 +36,9 @@ object ExtensionInstaller {
         val id: String,
         val version: String,
         val folder: File,
-        val sizeBytes: Long
+        val sizeBytes: Long,
+        val targetPlatform: String,
+        val compatibility: ExtensionBinaryCompatibility.ExtensionCompatibilityReport
     )
 
     /**
@@ -93,7 +95,8 @@ object ExtensionInstaller {
                     entry.copy(
                         name = if (entry.name == entry.id && diskMatch.displayName.isNotBlank()) diskMatch.displayName else entry.name,
                         version = entry.version.ifBlank { diskMatch.version },
-                        sizeBytes = diskMatch.sizeBytes
+                        sizeBytes = diskMatch.sizeBytes,
+                        targetPlatform = entry.targetPlatform ?: diskMatch.targetPlatform
                     )
                 )
             } else {
@@ -110,43 +113,79 @@ object ExtensionInstaller {
                         version = diskExt.version,
                         enabled = true,
                         name = diskExt.displayName,
-                        sizeBytes = diskExt.sizeBytes
+                        sizeBytes = diskExt.sizeBytes,
+                        targetPlatform = diskExt.targetPlatform
                     )
                 )
             }
         }
 
-        // Step 4: Determine missing or version-mismatched extensions to install
+        // Step 4: Determine missing, version-mismatched, explicitly forced, or auto-migrating extensions
         val workingPending = instance.pendingEnablementOverrides
             .mapKeys { it.key.trim().substringBefore('@').lowercase() }
             .filterKeys { it.isNotEmpty() }
             .toMutableMap()
 
-        val toInstallIndices = workingManifest.indices.filter { idx ->
+        data class InstallTask(
+            val manifestIndex: Int,
+            val isAutoMigration: Boolean,
+            val preResolvedMeta: OpenVsxSearchResult? = null
+        )
+
+        val installTasks = mutableListOf<InstallTask>()
+        for (idx in workingManifest.indices) {
             val item = workingManifest[idx]
             val key = item.baseIdLower()
             val diskMatch = diskByLower[key]
             when {
-                diskMatch == null -> true
+                diskMatch == null -> installTasks.add(InstallTask(idx, isAutoMigration = false))
+                item.forceReinstall -> installTasks.add(InstallTask(idx, isAutoMigration = false))
                 item.version.isNotBlank() &&
-                    !diskMatch.version.equals(item.version, ignoreCase = true) -> true
-                else -> false
+                    !diskMatch.version.equals(item.version, ignoreCase = true) ->
+                    installTasks.add(InstallTask(idx, isAutoMigration = false))
+                shouldProbeCompatibleMigration(diskMatch) -> {
+                    val baseId = item.id.trim().substringBefore('@')
+                    val ns = baseId.substringBefore('.')
+                    val extName = baseId.substringAfter('.', "")
+                    if (ns.isNotBlank() && extName.isNotBlank()) {
+                        val compatMeta = openVsxClient
+                            .fetchDetail(ns, extName, version = null, allowUnsupportedFallback = false)
+                            .getOrNull()
+                        val metaTp = OpenVsxClient.normalizeTargetPlatform(compatMeta?.targetPlatform)
+                        val diskTp = OpenVsxClient.normalizeTargetPlatform(diskMatch.targetPlatform)
+                        val isNewerOrDifferentPlatform = compatMeta != null &&
+                            !compatMeta.downloadUrl.isNullOrBlank() &&
+                            OpenVsxClient.isSupportedTargetPlatform(metaTp) &&
+                            (diskTp != metaTp || !diskMatch.version.equals(compatMeta.version, ignoreCase = true))
+                        if (isNewerOrDifferentPlatform) {
+                            installTasks.add(
+                                InstallTask(
+                                    manifestIndex = idx,
+                                    isAutoMigration = true,
+                                    preResolvedMeta = compatMeta
+                                )
+                            )
+                        }
+                    }
+                }
             }
         }
 
-        val totalToInstall = toInstallIndices.size
-        for ((stepIdx, manifestIdx) in toInstallIndices.withIndex()) {
+        val totalToInstall = installTasks.size
+        for ((stepIdx, task) in installTasks.withIndex()) {
+            val manifestIdx = task.manifestIndex
             val ext = workingManifest[manifestIdx]
             val ordinal = stepIdx + 1
             var displayName = ext.name.ifBlank { ext.id }
             var doneOrSkipped = false
 
             while (!doneOrSkipped) {
-                onStage(
-                    "Installing extensions $ordinal/$totalToInstall ($displayName)",
-                    0f,
-                    "Fetching metadata..."
-                )
+                val stageTitle = if (task.isAutoMigration) {
+                    "Migrating compatible build $ordinal/$totalToInstall ($displayName)"
+                } else {
+                    "Installing extensions $ordinal/$totalToInstall ($displayName)"
+                }
+                onStage(stageTitle, 0f, "Fetching metadata...")
                 try {
                     val baseId = ext.id.trim().substringBefore('@')
                     val ns = baseId.substringBefore('.')
@@ -154,9 +193,13 @@ object ExtensionInstaller {
                     if (ns.isBlank() || name.isBlank()) {
                         throw OpenVsxException("Invalid extension ID: ${ext.id}")
                     }
-                    val targetVersion = ext.version.trim().ifBlank { null }
-                    val detailResult = openVsxClient.fetchDetail(ns, name, targetVersion)
-                    val meta = detailResult.getOrThrow()
+                    val targetVersion = if (task.isAutoMigration) null else ext.version.trim().ifBlank { null }
+                    val meta = task.preResolvedMeta ?: openVsxClient.fetchDetail(
+                        namespace = ns,
+                        name = name,
+                        version = targetVersion,
+                        allowUnsupportedFallback = !ext.forceReinstall && !task.isAutoMigration
+                    ).getOrThrow()
                         ?: throw OpenVsxException("Extension ${ext.id} was not found on Open VSX.")
                     if (meta.displayName.isNotBlank()) {
                         displayName = meta.displayName
@@ -179,24 +222,17 @@ object ExtensionInstaller {
                             } else {
                                 OpenVsxClient.formatSize(downloaded)
                             }
-                            onStage(
-                                "Installing extensions $ordinal/$totalToInstall ($displayName)",
-                                fraction,
-                                detailText
-                            )
+                            onStage(stageTitle, fraction, detailText)
                         }
                         downloadResult.getOrThrow()
 
-                        onStage(
-                            "Installing extensions $ordinal/$totalToInstall ($displayName)",
-                            1f,
-                            "Unpacking..."
-                        )
+                        onStage(stageTitle, 1f, "Unpacking...")
                         val installed = installVsixFromFile(
                             vsixFile = vsixFile,
                             extensionsDir = extensionsDir,
                             fallbackId = baseId,
-                            fallbackVersion = meta.version
+                            fallbackVersion = meta.version,
+                            targetPlatform = meta.targetPlatform
                         )
                         workingManifest[manifestIdx] = ext.copy(
                             id = installed.id,
@@ -204,7 +240,9 @@ object ExtensionInstaller {
                             name = meta.displayName.ifBlank { displayName },
                             sizeBytes = installed.sizeBytes,
                             downloadUrl = meta.downloadUrl,
-                            iconUrl = meta.iconUrl ?: ext.iconUrl
+                            iconUrl = meta.iconUrl ?: ext.iconUrl,
+                            targetPlatform = installed.targetPlatform,
+                            forceReinstall = false
                         )
                         val installedKey = ExtensionSyncManager.baseIdLower(installed.id)
                         if (installedKey.isNotEmpty() && !workingPending.containsKey(installedKey)) {
@@ -217,27 +255,38 @@ object ExtensionInstaller {
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
-                    val ovxEx = e as? OpenVsxException
-                    val message = e.message ?: "Failed to install ${ext.id}"
-                    Log.w(TAG, "Extension reconcile failure for ${ext.id}: $message", e)
-                    when (
-                        onFailurePrompt(
-                            ext.id,
-                            displayName,
-                            message,
-                            ovxEx?.isOffline == true,
-                            ovxEx?.isRateLimited == true
-                        )
-                    ) {
-                        ReconcileDecision.RETRY -> Unit
-                        ReconcileDecision.SKIP -> doneOrSkipped = true
-                        ReconcileDecision.CANCEL -> return ReconcileResult.Cancelled
+                    if (task.isAutoMigration) {
+                        Log.w(TAG, "Skipping auto-migration for ${ext.id}: ${e.message}")
+                        doneOrSkipped = true
+                    } else {
+                        val ovxEx = e as? OpenVsxException
+                        val message = e.message ?: "Failed to install ${ext.id}"
+                        Log.w(TAG, "Extension reconcile failure for ${ext.id}: $message", e)
+                        when (
+                            onFailurePrompt(
+                                ext.id,
+                                displayName,
+                                message,
+                                ovxEx?.isOffline == true,
+                                ovxEx?.isRateLimited == true
+                            )
+                        ) {
+                            ReconcileDecision.RETRY -> Unit
+                            ReconcileDecision.SKIP -> {
+                                workingManifest[manifestIdx] = ext.copy(forceReinstall = false)
+                                doneOrSkipped = true
+                            }
+                            ReconcileDecision.CANCEL -> return ReconcileResult.Cancelled
+                        }
                     }
                 }
             }
         }
 
-        // Refresh disk sizes after installs
+        // Repair any legacy "undefined" / missing targetPlatform entries in extensions.json without re-downloading
+        repairRegistryTargetPlatforms(extensionsDir, diskByLower.values)
+
+        // Refresh disk sizes & compat reports after installs
         onDisk = ExtensionSyncManager.scanExtensionsFolder(extensionsDir)
         val refreshedByLower = onDisk.associateBy { ExtensionSyncManager.baseIdLower(it.id) }
         val finalManifest = workingManifest.map { item ->
@@ -245,10 +294,12 @@ object ExtensionInstaller {
             if (d != null) {
                 item.copy(
                     version = item.version.ifBlank { d.version },
-                    sizeBytes = d.sizeBytes
+                    sizeBytes = d.sizeBytes,
+                    targetPlatform = d.targetPlatform ?: item.targetPlatform,
+                    forceReinstall = false
                 )
             } else {
-                item
+                item.copy(forceReinstall = false)
             }
         }
 
@@ -276,11 +327,55 @@ object ExtensionInstaller {
         return ReconcileResult.Success(updatedRecord)
     }
 
+    private fun shouldProbeCompatibleMigration(diskExt: ExtensionSyncManager.DiskInstalledExtension): Boolean {
+        if (diskExt.compatibility?.hasUnsupportedNativeBinary == true) return true
+        if (OpenVsxClient.isUnsupportedTargetPlatform(diskExt.targetPlatform)) return true
+        return false
+    }
+
+    private fun repairRegistryTargetPlatforms(
+        extensionsDir: File,
+        diskExtensions: Collection<ExtensionSyncManager.DiskInstalledExtension>
+    ) {
+        val registryFile = File(extensionsDir, REGISTRY_FILE)
+        if (!registryFile.exists() || !registryFile.isFile) return
+        try {
+            val arr = JSONArray(registryFile.readText(Charsets.UTF_8))
+            val byLower = diskExtensions.associateBy { ExtensionSyncManager.baseIdLower(it.id) }
+            var changed = false
+            for (i in 0 until arr.length()) {
+                val entry = arr.optJSONObject(i) ?: continue
+                val id = entry.optJSONObject("identifier")?.optString("id", "")?.trim().orEmpty()
+                if (id.isEmpty()) continue
+                val meta = entry.optJSONObject("metadata") ?: JSONObject().also {
+                    entry.put("metadata", it)
+                    changed = true
+                }
+                val rawTp = meta.optString("targetPlatform", "")
+                val normalizedTp = OpenVsxClient.normalizeTargetPlatform(rawTp)
+                if (normalizedTp == null) {
+                    val diskMatch = byLower[ExtensionSyncManager.baseIdLower(id)]
+                    val inferred = inferTargetPlatformFromCompatibility(
+                        explicitTargetPlatform = null,
+                        report = diskMatch?.compatibility
+                    )
+                    meta.put("targetPlatform", inferred)
+                    changed = true
+                }
+            }
+            if (changed) {
+                writeTextAtomic(registryFile, arr.toString())
+            }
+        } catch (_: Exception) {}
+    }
+
+    @JvmOverloads
     fun installVsixFromFile(
         vsixFile: File,
         extensionsDir: File,
         fallbackId: String? = null,
-        fallbackVersion: String? = null
+        fallbackVersion: String? = null,
+        targetPlatform: String? = null
     ): InstalledVsixResult {
         extensionsDir.mkdirs()
         val stagingDir = File(extensionsDir, ".staging-${UUID.randomUUID()}")
@@ -378,11 +473,36 @@ object ExtensionInstaller {
 
             clearObsoleteEntry(File(extensionsDir, OBSOLETE_FILE), safeFolderName)
             ServerInstaller.ensureExtensionsExecutable(extensionsDir)
+
+            val initialCompat = ExtensionBinaryCompatibility.scanExtensionDirectory(
+                extensionDir = targetDir,
+                extensionId = id,
+                version = version,
+                recordedTargetPlatform = OpenVsxClient.normalizeTargetPlatform(targetPlatform),
+                bypassCache = true
+            )
+            val resolvedPlatform = inferTargetPlatformFromCompatibility(
+                explicitTargetPlatform = targetPlatform,
+                report = initialCompat
+            )
+            val finalCompat = if (resolvedPlatform != initialCompat.recordedTargetPlatform) {
+                ExtensionBinaryCompatibility.scanExtensionDirectory(
+                    extensionDir = targetDir,
+                    extensionId = id,
+                    version = version,
+                    recordedTargetPlatform = resolvedPlatform,
+                    bypassCache = true
+                )
+            } else {
+                initialCompat
+            }
+
             upsertExtensionsRegistryEntry(
                 extensionsDir = extensionsDir,
                 id = id,
                 version = version,
-                folder = targetDir
+                folder = targetDir,
+                targetPlatform = resolvedPlatform
             )
 
             val diskSize = ExtensionSyncManager.calculateDirectorySizeBytes(targetDir)
@@ -390,11 +510,41 @@ object ExtensionInstaller {
                 id = id,
                 version = version,
                 folder = targetDir,
-                sizeBytes = diskSize
+                sizeBytes = diskSize,
+                targetPlatform = resolvedPlatform,
+                compatibility = finalCompat
             )
         } finally {
             if (stagingDir.exists()) stagingDir.deleteRecursively()
         }
+    }
+
+    internal fun inferTargetPlatformFromCompatibility(
+        explicitTargetPlatform: String?,
+        report: ExtensionBinaryCompatibility.ExtensionCompatibilityReport?
+    ): String {
+        val normalizedExplicit = OpenVsxClient.normalizeTargetPlatform(explicitTargetPlatform)
+        if (normalizedExplicit != null) return normalizedExplicit
+        if (report != null) {
+            val issue = report.primaryIssue
+            if (issue != null) {
+                return when {
+                    issue.libc == ExtensionBinaryCompatibility.LibcType.MUSL && issue.arch == "aarch64" -> "alpine-arm64"
+                    issue.libc == ExtensionBinaryCompatibility.LibcType.MUSL && issue.arch == "x86_64" -> "alpine-x64"
+                    issue.kind == ExtensionBinaryCompatibility.BinaryKind.WINDOWS_PE && issue.arch == "x86_64" -> "win32-x64"
+                    issue.kind == ExtensionBinaryCompatibility.BinaryKind.WINDOWS_PE && issue.arch == "aarch64" -> "win32-arm64"
+                    issue.kind == ExtensionBinaryCompatibility.BinaryKind.MACHO && issue.arch.contains("arm64") -> "darwin-arm64"
+                    issue.kind == ExtensionBinaryCompatibility.BinaryKind.MACHO -> "darwin-x64"
+                    issue.arch == "x86_64" -> "linux-x64"
+                    issue.arch == "arm32" -> "linux-armhf"
+                    else -> OpenVsxClient.TARGET_PLATFORM_UNIVERSAL
+                }
+            }
+            if (report.hasSupportedGlibcBinary) {
+                return OpenVsxClient.TARGET_PLATFORM_LINUX_ARM64
+            }
+        }
+        return OpenVsxClient.TARGET_PLATFORM_UNIVERSAL
     }
 
     fun removeExtensionFromDisk(extensionsDir: File, extensionId: String): Boolean {
@@ -482,14 +632,18 @@ object ExtensionInstaller {
         } catch (_: Exception) {}
     }
 
+    @JvmOverloads
     internal fun upsertExtensionsRegistryEntry(
         extensionsDir: File,
         id: String,
         version: String,
-        folder: File
+        folder: File,
+        targetPlatform: String = OpenVsxClient.TARGET_PLATFORM_UNIVERSAL
     ) {
         val registryFile = File(extensionsDir, REGISTRY_FILE)
         val baseLower = id.trim().substringBefore('@').lowercase()
+        val effectiveTargetPlatform = OpenVsxClient.normalizeTargetPlatform(targetPlatform)
+            ?: OpenVsxClient.TARGET_PLATFORM_UNIVERSAL
         val arr = try {
             if (registryFile.exists()) JSONArray(registryFile.readText(Charsets.UTF_8)) else JSONArray()
         } catch (_: Exception) {
@@ -517,7 +671,7 @@ object ExtensionInstaller {
             put("metadata", JSONObject().apply {
                 put("installedTimestamp", System.currentTimeMillis())
                 put("source", "openvsx")
-                put("targetPlatform", "undefined")
+                put("targetPlatform", effectiveTargetPlatform)
                 put("updated", false)
                 put("isPreReleaseVersion", false)
             })

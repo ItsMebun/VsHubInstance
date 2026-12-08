@@ -96,7 +96,8 @@ class HubViewModel @JvmOverloads constructor(
         val detailUpdateChecked: Boolean = false,
         val detailUpdateResult: OpenVsxSearchResult? = null,
         val detailUpdateError: String? = null,
-        val pendingDeleteExtension: SelectedExtension? = null
+        val pendingDeleteExtension: SelectedExtension? = null,
+        val reinstallCandidates: Map<String, OpenVsxSearchResult> = emptyMap()
     ) {
         fun computeMemoryPresets(): MemoryPresets {
             val min = InstanceRecord.MIN_NODE_MEMORY_MB
@@ -126,12 +127,14 @@ class HubViewModel @JvmOverloads constructor(
                 nodeMemoryMb != initialNodeMemoryMb ||
                 trustWorkspaceAutomatically != initialTrustWorkspaceAutomatically ||
                 deletedExtensionIds != initialDeletedExtensionIds ||
+                selectedExtensions.any { it.forceReinstall } ||
                 currentManifestSignature() != initialManifestSignature
 
         fun hasTrustOrExtensionChanges(): Boolean =
             trustWorkspaceAutomatically != initialTrustWorkspaceAutomatically ||
                 settingsJson != initialSettingsJson ||
                 deletedExtensionIds != initialDeletedExtensionIds ||
+                selectedExtensions.any { it.forceReinstall } ||
                 currentManifestSignature() != initialManifestSignature
 
         fun extensionsCountAndSizeSummary(): String {
@@ -181,6 +184,7 @@ class HubViewModel @JvmOverloads constructor(
     private var updateCheckJob: Job? = null
     private var searchGeneration: Long = 0L
     private val metadataJobs = mutableMapOf<String, Job>()
+    private val reinstallProbeJobs = mutableMapOf<String, Job>()
     private var syncHandle: ExtensionSyncManager.SyncHandle? = null
     private val dismissedInstalledLowerIds = mutableSetOf<String>()
 
@@ -235,7 +239,9 @@ class HubViewModel @JvmOverloads constructor(
                 isInstalled = false,
                 inDesiredSet = true,
                 version = entry.version,
-                enabled = entry.enabled
+                enabled = entry.enabled,
+                targetPlatform = entry.targetPlatform,
+                forceReinstall = entry.forceReinstall
             )
         }
         val signature = initialSelected.map {
@@ -413,11 +419,15 @@ class HubViewModel @JvmOverloads constructor(
             val key = ExtensionSyncManager.baseIdLower(ext.id)
             val diskMatch = diskByLower[key]
             val overrideEnabled = current.pendingEnablementOverrides[key]
+            val preserveQueuedReinstall = ext.forceReinstall
             ext.copy(
                 name = if (diskMatch != null && (ext.name == ext.id || ext.name.isBlank())) diskMatch.displayName else ext.name,
                 version = ext.version.ifBlank { diskMatch?.version.orEmpty() },
                 sizeBytes = diskMatch?.sizeBytes ?: ext.sizeBytes,
-                enabled = overrideEnabled ?: ext.enabled
+                isInstalled = if (preserveQueuedReinstall) false else ext.isInstalled,
+                enabled = overrideEnabled ?: ext.enabled,
+                targetPlatform = ext.targetPlatform ?: diskMatch?.targetPlatform,
+                forceReinstall = preserveQueuedReinstall
             )
         }
         val activeDetailDisk = current.detailExtensionId?.let { detId ->
@@ -441,6 +451,7 @@ class HubViewModel @JvmOverloads constructor(
             initialManifestSignature = nextInitialSig
         )
         hydrateMetadataForExtensions(merged.filter { it.sizeBytes == null })
+        probeReinstallCandidatesForDisk(disk)
     }
 
     fun selectSection(section: EditorSection) {
@@ -670,7 +681,9 @@ class HubViewModel @JvmOverloads constructor(
                 version = item.version.ifBlank { prev.version },
                 sizeBytes = item.sizeBytes ?: prev.sizeBytes,
                 inDesiredSet = true,
-                enabled = true
+                enabled = true,
+                targetPlatform = item.targetPlatform ?: prev.targetPlatform,
+                forceReinstall = false
             )
         } else {
             updatedList.add(
@@ -681,7 +694,8 @@ class HubViewModel @JvmOverloads constructor(
                     isInstalled = false,
                     inDesiredSet = true,
                     version = item.version,
-                    enabled = true
+                    enabled = true,
+                    targetPlatform = item.targetPlatform
                 )
             )
         }
@@ -698,6 +712,58 @@ class HubViewModel @JvmOverloads constructor(
         if (item.sizeBytes == null) {
             resolveItemSizeInBackground(item.id, item.version, item.downloadUrl)
         }
+    }
+
+    fun reinstallCompatibleExtension(extensionId: String) {
+        val current = _editorState.value ?: return
+        val key = ExtensionSyncManager.baseIdLower(extensionId)
+        val candidate = current.reinstallCandidates[key] ?: return
+        val existingIdx = current.selectedExtensions.indexOfFirst {
+            ExtensionSyncManager.baseIdLower(it.id) == key
+        }
+        val preservedEnabled = if (existingIdx >= 0) {
+            current.selectedExtensions[existingIdx].enabled
+        } else {
+            true
+        }
+        val updatedList = current.selectedExtensions.toMutableList()
+        val candidateVersion = candidate.version.trim()
+        val fullId = if (candidateVersion.isNotBlank()) "${candidate.id}@$candidateVersion" else candidate.id
+        if (existingIdx >= 0) {
+            val prev = updatedList[existingIdx]
+            updatedList[existingIdx] = prev.copy(
+                id = fullId,
+                name = candidate.displayName.ifBlank { prev.name },
+                version = candidateVersion,
+                sizeBytes = candidate.sizeBytes ?: prev.sizeBytes,
+                isInstalled = false,
+                inDesiredSet = true,
+                enabled = preservedEnabled,
+                targetPlatform = candidate.targetPlatform,
+                forceReinstall = true
+            )
+        } else {
+            updatedList.add(
+                SelectedExtension(
+                    id = fullId,
+                    name = candidate.displayName.ifBlank { candidate.id },
+                    sizeBytes = candidate.sizeBytes,
+                    isInstalled = false,
+                    inDesiredSet = true,
+                    version = candidateVersion,
+                    enabled = preservedEnabled,
+                    targetPlatform = candidate.targetPlatform,
+                    forceReinstall = true
+                )
+            )
+        }
+        _editorState.value = current.copy(
+            selectedExtensions = updatedList,
+            deletedExtensionIds = current.deletedExtensionIds.filterNot {
+                ExtensionSyncManager.baseIdLower(it) == key
+            },
+            pendingEnablementOverrides = current.pendingEnablementOverrides + (key to preservedEnabled)
+        )
     }
 
     fun onAddManualExtension(): Boolean {
@@ -875,7 +941,7 @@ class HubViewModel @JvmOverloads constructor(
                 return@launch
             }
 
-            val detailResult = openVsxClient.fetchDetail(ns, name, null)
+            val detailResult = openVsxClient.fetchDetail(ns, name, null, allowUnsupportedFallback = true)
             if (!isActive || _editorState.value?.detailExtensionId != cleanBaseId) return@launch
 
             val meta = detailResult.getOrNull()
@@ -896,6 +962,9 @@ class HubViewModel @JvmOverloads constructor(
                 isDetailLoading = false,
                 detailErrorMessage = if (meta == null && latest.detailDiskExtension == null) detailErr else null
             )
+            if (diskMatch != null) {
+                probeReinstallCandidatesForDisk(listOf(diskMatch))
+            }
         }
     }
 
@@ -937,7 +1006,12 @@ class HubViewModel @JvmOverloads constructor(
         )
 
         updateCheckJob = viewModelScope.launch {
-            val result = openVsxClient.fetchDetail(ns, name, version = null)
+            val result = openVsxClient.fetchDetail(
+                ns,
+                name,
+                version = null,
+                allowUnsupportedFallback = false
+            )
             if (!isActive || _editorState.value?.detailExtensionId != cleanBaseId) return@launch
             val latest = _editorState.value ?: return@launch
 
@@ -978,7 +1052,9 @@ class HubViewModel @JvmOverloads constructor(
                     version = remote.version,
                     sizeBytes = remote.sizeBytes ?: ext.sizeBytes,
                     inDesiredSet = true,
-                    isInstalled = false
+                    isInstalled = false,
+                    targetPlatform = remote.targetPlatform ?: ext.targetPlatform,
+                    forceReinstall = false
                 )
             } else {
                 ext
@@ -1063,6 +1139,45 @@ class HubViewModel @JvmOverloads constructor(
         }
     }
 
+    private fun probeReinstallCandidatesForDisk(disk: List<ExtensionSyncManager.DiskInstalledExtension>) {
+        for (d in disk) {
+            val baseId = d.id.trim().substringBefore('@')
+            val key = baseId.lowercase()
+            val needsCompatibleBuild = (d.compatibility?.hasUnsupportedNativeBinary == true) ||
+                OpenVsxClient.isUnsupportedTargetPlatform(d.targetPlatform)
+            if (!needsCompatibleBuild) continue
+            if (_editorState.value?.reinstallCandidates?.containsKey(key) == true) continue
+            val ns = baseId.substringBefore('.')
+            val name = baseId.substringAfter('.', "")
+            if (ns.isBlank() || name.isBlank()) continue
+            if (reinstallProbeJobs[key]?.isActive == true) continue
+
+            reinstallProbeJobs[key] = viewModelScope.launch {
+                val candidate = openVsxClient.fetchDetail(
+                    ns,
+                    name,
+                    version = null,
+                    allowUnsupportedFallback = false
+                ).getOrNull() ?: return@launch
+
+                val resolvedTp = OpenVsxClient.normalizeTargetPlatform(candidate.targetPlatform)
+                val diskTp = OpenVsxClient.normalizeTargetPlatform(d.targetPlatform)
+                val isIdenticalBrokenUniversal = d.compatibility?.hasUnsupportedNativeBinary == true &&
+                    candidate.version.equals(d.version, ignoreCase = true) &&
+                    resolvedTp == OpenVsxClient.TARGET_PLATFORM_UNIVERSAL &&
+                    diskTp == OpenVsxClient.TARGET_PLATFORM_UNIVERSAL
+                if (isIdenticalBrokenUniversal) return@launch
+
+                val current = _editorState.value ?: return@launch
+                if (!current.reinstallCandidates.containsKey(key)) {
+                    _editorState.value = current.copy(
+                        reinstallCandidates = current.reinstallCandidates + (key to candidate)
+                    )
+                }
+            }
+        }
+    }
+
     private fun stopExtensionBackgroundTasks() {
         syncScanJob?.cancel()
         syncScanJob = null
@@ -1080,6 +1195,8 @@ class HubViewModel @JvmOverloads constructor(
         searchGeneration++
         metadataJobs.values.forEach { it.cancel() }
         metadataJobs.clear()
+        reinstallProbeJobs.values.forEach { it.cancel() }
+        reinstallProbeJobs.clear()
         syncHandle?.stop()
         syncHandle = null
         dismissedInstalledLowerIds.clear()
@@ -1172,7 +1289,9 @@ class HubViewModel @JvmOverloads constructor(
                     version = ver,
                     enabled = ext.enabled,
                     name = ext.name.ifBlank { baseId },
-                    sizeBytes = ext.sizeBytes
+                    sizeBytes = ext.sizeBytes,
+                    targetPlatform = OpenVsxClient.normalizeTargetPlatform(ext.targetPlatform),
+                    forceReinstall = ext.forceReinstall
                 )
             }
         val legacySpecs = manifestToSave.map {

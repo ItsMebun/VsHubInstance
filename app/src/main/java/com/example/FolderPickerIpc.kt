@@ -25,22 +25,36 @@ class FolderPickerIpc(
     private val onRequest: (requestId: String) -> Unit,
     private val onReturnToHub: (() -> Unit)?,
     private val onActiveFolderReport: ((report: ActiveFolderReport) -> Unit)? = null,
-    private val onOpenExternalUrl: ((url: String) -> Unit)? = null
+    private val onOpenExternalUrl: ((url: String) -> Unit)? = null,
+    private val onNativeExecError: ((report: NativeExecErrorReport) -> Unit)? = null
 ) {
     constructor(
         ipcDir: File,
         onRequest: (requestId: String) -> Unit,
         onReturnToHub: (() -> Unit)?
-    ) : this(ipcDir, onRequest, onReturnToHub, null, null)
+    ) : this(ipcDir, onRequest, onReturnToHub, null, null, null)
 
     constructor(
         ipcDir: File,
         onRequest: (requestId: String) -> Unit
-    ) : this(ipcDir, onRequest, null, null, null)
+    ) : this(ipcDir, onRequest, null, null, null, null)
 
     data class ActiveFolderReport(
         val folder: ActiveFolder?,
         val epoch: Int
+    )
+
+    data class NativeExecErrorReport(
+        val id: String,
+        val file: String,
+        val arch: String,
+        val osFormat: String,
+        val libc: String,
+        val interp: String,
+        val reason: String,
+        val supported: String,
+        val extensionId: String,
+        val message: String
     )
 
     companion object {
@@ -49,6 +63,7 @@ class FolderPickerIpc(
         private const val RES_FILE = "pick-folder.res"
         private const val RES_TMP_FILE = "pick-folder.res.tmp"
         const val OPEN_URL_REQ_FILE = "open-url.req"
+        const val NATIVE_EXEC_ERROR_REQ_FILE = "native-exec-error.req"
 
         const val ACTIVE_FOLDER_FILE = "active-folder.json"
         const val SESSION_EPOCH_FILE = "session-epoch.txt"
@@ -59,6 +74,7 @@ class FolderPickerIpc(
         const val ACTION_PICK_FOLDER = "pickFolder"
         const val ACTION_RETURN_TO_HUB = "returnToHub"
         const val ACTION_OPEN_URL = "openUrl"
+        const val ACTION_NATIVE_EXEC_ERROR = "nativeExecError"
 
         fun writeAtomicText(target: File, content: String) {
             target.parentFile?.mkdirs()
@@ -180,6 +196,7 @@ class FolderPickerIpc(
 
         val targetFile = File(ipcDir, REQ_FILE)
         val openUrlReqFile = File(ipcDir, OPEN_URL_REQ_FILE)
+        val nativeExecErrReqFile = File(ipcDir, NATIVE_EXEC_ERROR_REQ_FILE)
         val activeFolderFile = File(ipcDir, ACTIVE_FOLDER_FILE)
         val eventMask = FileObserver.CREATE or FileObserver.MOVED_TO or FileObserver.CLOSE_WRITE
 
@@ -195,6 +212,9 @@ class FolderPickerIpc(
                 if (openUrlReqFile.exists()) {
                     checkAndProcessOpenUrlRequest()
                 }
+                if (nativeExecErrReqFile.exists()) {
+                    checkAndProcessNativeExecErrorRequest()
+                }
                 if (activeFolderFile.exists()) {
                     checkActiveFolderReport()
                 }
@@ -205,6 +225,7 @@ class FolderPickerIpc(
         scope.launch(Dispatchers.IO) {
             checkAndProcessRequest()
             checkAndProcessOpenUrlRequest()
+            checkAndProcessNativeExecErrorRequest()
             checkActiveFolderReport()
         }
     }
@@ -233,6 +254,8 @@ class FolderPickerIpc(
             checkAndProcessRequest()
         } else if (path == OPEN_URL_REQ_FILE) {
             checkAndProcessOpenUrlRequest()
+        } else if (path == NATIVE_EXEC_ERROR_REQ_FILE) {
+            checkAndProcessNativeExecErrorRequest()
         } else if (path == ACTIVE_FOLDER_FILE) {
             checkActiveFolderReport()
         }
@@ -412,6 +435,58 @@ class FolderPickerIpc(
                 return null
             }
             url
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun checkAndProcessNativeExecErrorRequest() {
+        val parsedReport: NativeExecErrorReport? = synchronized(lock) {
+            val reqFile = File(ipcDir, NATIVE_EXEC_ERROR_REQ_FILE)
+            if (!reqFile.exists()) return
+            val content = try {
+                reqFile.readText(Charsets.UTF_8)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to read native exec error IPC file", e)
+                return
+            }
+            val parsed = parseNativeExecErrorRequest(content)
+            if (parsed == null) {
+                val ageMs = System.currentTimeMillis() - reqFile.lastModified()
+                if (ageMs in 0L..250L) {
+                    return
+                }
+                try { reqFile.delete() } catch (_: Exception) {}
+                Log.w(TAG, "Ignored malformed native-exec-error IPC request: $content")
+                return
+            }
+            try { reqFile.delete() } catch (_: Exception) {}
+            parsed
+        }
+        if (parsedReport != null) {
+            Log.w(TAG, "Native binary blocked by runtime shim: ${parsedReport.file} (${parsedReport.reason})")
+            onNativeExecError?.invoke(parsedReport)
+        }
+    }
+
+    internal fun parseNativeExecErrorRequest(jsonStr: String): NativeExecErrorReport? {
+        return try {
+            val json = JSONObject(jsonStr)
+            val file = json.optString("file", "").trim()
+            val message = json.optString("message", "").trim()
+            if (file.isEmpty() && message.isEmpty()) return null
+            NativeExecErrorReport(
+                id = json.optString("id", "").trim(),
+                file = file,
+                arch = json.optString("arch", "unknown").trim(),
+                osFormat = json.optString("osFormat", "unknown").trim(),
+                libc = json.optString("libc", "unknown").trim(),
+                interp = json.optString("interp", "").trim(),
+                reason = json.optString("reason", "").trim(),
+                supported = json.optString("supported", ExtensionBinaryCompatibility.SUPPORTED_SUMMARY).trim(),
+                extensionId = json.optString("extensionId", "").trim(),
+                message = message
+            )
         } catch (_: Exception) {
             null
         }

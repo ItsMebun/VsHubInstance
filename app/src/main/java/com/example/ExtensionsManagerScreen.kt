@@ -122,6 +122,7 @@ internal fun ExtensionsManagerScreen(
     onCheckForUpdate: (String) -> Unit,
     onApplyUpdate: (OpenVsxSearchResult) -> Unit,
     onLoadIcon: (String?, (ByteArray?) -> Unit) -> Unit,
+    onReinstallCompatible: (String) -> Unit = {},
     isTargetRunning: Boolean = false,
     rootWidthPx: Int = 0,
     rootHeightPx: Int = 0,
@@ -138,6 +139,7 @@ internal fun ExtensionsManagerScreen(
             onApplyUpdate = onApplyUpdate,
             onInstall = { meta -> onInstallSearchResult(meta) },
             onToggleEnabled = { enabled -> onToggleExtensionEnabled(state.detailExtensionId, enabled) },
+            onReinstallCompatible = { onReinstallCompatible(state.detailExtensionId) },
             onLoadIcon = onLoadIcon
         )
         return
@@ -307,6 +309,7 @@ internal fun ExtensionsManagerScreen(
                         onToggleEnabled = onToggleExtensionEnabled,
                         onRequestDelete = onRequestDeleteExtension,
                         onOpenDetail = onOpenDetail,
+                        onReinstallCompatible = onReinstallCompatible,
                         onLoadIcon = onLoadIcon
                     )
                 }
@@ -369,6 +372,7 @@ private fun InstalledExtensionsTab(
     onToggleEnabled: (String, Boolean) -> Unit,
     onRequestDelete: (SelectedExtension) -> Unit,
     onOpenDetail: (String) -> Unit,
+    onReinstallCompatible: (String) -> Unit,
     onLoadIcon: (String?, (ByteArray?) -> Unit) -> Unit
 ) {
     val colors = HubTokens.colors
@@ -407,90 +411,165 @@ private fun InstalledExtensionsTab(
             key = { ExtensionSyncManager.baseIdLower(it.id) }
         ) { ext ->
             val baseLower = ExtensionSyncManager.baseIdLower(ext.id)
+            val baseTagId = ext.id.substringBefore('@')
             val disk = diskByLower[baseLower]
             val publisher = disk?.publisher ?: ext.id.substringBefore('.', "")
             val displayName = disk?.displayName ?: ext.name
             val version = disk?.version?.ifBlank { ext.version } ?: ext.version
             val sizeBytes = disk?.sizeBytes ?: ext.sizeBytes
-            val statusSuffix = if (ext.isInstalled || disk != null) "" else " \u00B7 Queued"
+            val effectivePlatform = OpenVsxClient.normalizeTargetPlatform(
+                ext.targetPlatform ?: disk?.targetPlatform
+            )
+            val compat = disk?.compatibility
+            val isUnsupported = (compat?.hasUnsupportedNativeBinary == true) ||
+                OpenVsxClient.isUnsupportedTargetPlatform(disk?.targetPlatform ?: ext.targetPlatform)
+            val reinstallCandidate = state.reinstallCandidates[baseLower]
+            val statusSuffix = if ((ext.isInstalled || disk != null) && !ext.forceReinstall) "" else " \u00B7 Queued"
 
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = colors.surface,
-                border = BorderStroke(1.dp, colors.outline),
+                border = BorderStroke(1.dp, if (isUnsupported && !ext.forceReinstall) colors.danger.copy(alpha = 0.55f) else colors.outline),
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable { onOpenDetail(ext.id) }
-                    .testTag("ext_mgr_installed_card_${ext.id.substringBefore('@')}")
+                    .testTag("ext_mgr_installed_card_$baseTagId")
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    ExtensionIconBox(
-                        localIconFile = disk?.localIconFile,
-                        iconUrl = null,
-                        onLoadIcon = onLoadIcon
-                    )
-
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Text(
-                            text = displayName,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = if (ext.enabled) colors.text else colors.secondaryText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                        ExtensionIconBox(
+                            localIconFile = disk?.localIconFile,
+                            iconUrl = null,
+                            onLoadIcon = onLoadIcon
                         )
-                        val metaLine = buildString {
-                            if (publisher.isNotBlank()) append(publisher)
-                            if (version.isNotBlank()) {
-                                if (isNotEmpty()) append(" \u00B7 ")
-                                append("v$version")
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = displayName,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = if (ext.enabled) colors.text else colors.secondaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val metaLine = buildString {
+                                if (publisher.isNotBlank()) append(publisher)
+                                if (version.isNotBlank()) {
+                                    if (isNotEmpty()) append(" \u00B7 ")
+                                    append("v$version")
+                                }
+                                if (effectivePlatform != null) {
+                                    if (isNotEmpty()) append(" \u00B7 ")
+                                    append(effectivePlatform)
+                                }
+                                if (sizeBytes != null && sizeBytes > 0L) {
+                                    if (isNotEmpty()) append(" \u00B7 ")
+                                    append(OpenVsxClient.formatSize(sizeBytes))
+                                }
+                                if (statusSuffix.isNotEmpty()) append(statusSuffix)
                             }
-                            if (sizeBytes != null && sizeBytes > 0L) {
-                                if (isNotEmpty()) append(" \u00B7 ")
-                                append(OpenVsxClient.formatSize(sizeBytes))
-                            }
-                            if (statusSuffix.isNotEmpty()) append(statusSuffix)
+                            Text(
+                                text = metaLine,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.secondaryText,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        Text(
-                            text = metaLine,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = colors.secondaryText,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
+
+                        Switch(
+                            checked = ext.enabled,
+                            onCheckedChange = { checked -> onToggleEnabled(ext.id, checked) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = colors.onAccent,
+                                checkedTrackColor = colors.accent,
+                                uncheckedThumbColor = colors.secondaryText,
+                                uncheckedTrackColor = colors.field
+                            ),
+                            modifier = Modifier.testTag("ext_mgr_switch_$baseTagId")
                         )
+
+                        IconButton(
+                            onClick = { onRequestDelete(ext) },
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("ext_mgr_delete_$baseTagId")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Delete,
+                                contentDescription = stringResource(R.string.ext_mgr_delete_cd, displayName),
+                                tint = colors.danger
+                            )
+                        }
                     }
 
-                    Switch(
-                        checked = ext.enabled,
-                        onCheckedChange = { checked -> onToggleEnabled(ext.id, checked) },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = colors.onAccent,
-                            checkedTrackColor = colors.accent,
-                            uncheckedThumbColor = colors.secondaryText,
-                            uncheckedTrackColor = colors.field
-                        ),
-                        modifier = Modifier.testTag("ext_mgr_switch_${ext.id.substringBefore('@')}")
-                    )
-
-                    IconButton(
-                        onClick = { onRequestDelete(ext) },
-                        modifier = Modifier
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .testTag("ext_mgr_delete_${ext.id.substringBefore('@')}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Delete,
-                            contentDescription = stringResource(R.string.ext_mgr_delete_cd, displayName),
-                            tint = colors.danger
-                        )
+                    if (isUnsupported || ext.forceReinstall) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (isUnsupported && !ext.forceReinstall) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = colors.danger.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.5f)),
+                                    modifier = Modifier.testTag("ext_mgr_unsupported_badge_$baseTagId")
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.ext_compat_badge_unsupported),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colors.danger,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                                val reasonText = compat?.primaryIssue?.reason
+                                if (!reasonText.isNullOrBlank()) {
+                                    Text(
+                                        text = "${compat.primaryIssue!!.relativePath}: $reasonText",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colors.secondaryText,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (ext.forceReinstall) {
+                                Text(
+                                    text = stringResource(
+                                        R.string.ext_compat_reinstall_queued,
+                                        ext.targetPlatform ?: OpenVsxClient.TARGET_PLATFORM_UNIVERSAL
+                                    ),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.accent,
+                                    modifier = Modifier.testTag("ext_mgr_reinstall_queued_$baseTagId")
+                                )
+                            } else if (isUnsupported && reinstallCandidate != null) {
+                                FilledTonalButton(
+                                    onClick = { onReinstallCompatible(ext.id) },
+                                    shape = RoundedCornerShape(20.dp),
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = colors.tonalContainer,
+                                        contentColor = colors.accent
+                                    ),
+                                    modifier = Modifier
+                                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("ext_mgr_reinstall_button_$baseTagId")
+                                ) {
+                                    Text(stringResource(R.string.ext_compat_reinstall_button))
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -842,6 +921,21 @@ private fun BrowseResultCard(
                         )
                     }
                 }
+                if (OpenVsxClient.isUnsupportedTargetPlatform(result.targetPlatform)) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = colors.danger.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.5f)),
+                        modifier = Modifier.testTag("ext_browse_unsupported_badge_${result.id}")
+                    ) {
+                        Text(
+                            text = "${stringResource(R.string.ext_compat_badge_unsupported)} (${result.targetPlatform})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.danger,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
             }
 
             if (selectedMatch != null) {
@@ -897,6 +991,7 @@ private fun ExtensionDetailScreen(
     onApplyUpdate: (OpenVsxSearchResult) -> Unit,
     onInstall: (OpenVsxSearchResult) -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
+    onReinstallCompatible: () -> Unit = {},
     onLoadIcon: (String?, (ByteArray?) -> Unit) -> Unit
 ) {
     val colors = HubTokens.colors
@@ -918,6 +1013,11 @@ private fun ExtensionDetailScreen(
     val sizeBytes = disk?.sizeBytes ?: meta?.sizeBytes ?: selectedMatch?.sizeBytes
     val repoUrl = disk?.repositoryUrl ?: meta?.repositoryUrl ?: meta?.homepageUrl
     val readme = state.detailReadmeText
+    val compat = disk?.compatibility
+    val effectivePlatform = OpenVsxClient.normalizeTargetPlatform(
+        disk?.targetPlatform ?: selectedMatch?.targetPlatform ?: meta?.targetPlatform
+    )
+    val reinstallCandidate = state.reinstallCandidates[baseLower]
 
     Scaffold(
         containerColor = colors.background,
@@ -1138,6 +1238,160 @@ private fun ExtensionDetailScreen(
                                 text = state.detailUpdateError,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.danger
+                            )
+                        }
+                    }
+                }
+
+                if (meta != null && OpenVsxClient.isUnsupportedTargetPlatform(meta.targetPlatform) && selectedMatch == null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.danger.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ext_detail_browse_warning")
+                    ) {
+                        Text(
+                            text = stringResource(
+                                R.string.ext_compat_browse_warning,
+                                meta.targetPlatform ?: "unsupported"
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.danger,
+                            modifier = Modifier.padding(14.dp)
+                        )
+                    }
+                }
+
+                if (disk != null || compat != null || effectivePlatform != null) {
+                    val isUnsupported = (compat?.hasUnsupportedNativeBinary == true) ||
+                        OpenVsxClient.isUnsupportedTargetPlatform(effectivePlatform)
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.surface,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isUnsupported && selectedMatch?.forceReinstall != true) {
+                                colors.danger.copy(alpha = 0.55f)
+                            } else {
+                                colors.outline
+                            }
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ext_detail_compat_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.ext_compat_card_title),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.text
+                                )
+                                if (isUnsupported && selectedMatch?.forceReinstall != true) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = colors.danger.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.5f)),
+                                        modifier = Modifier.testTag("ext_detail_unsupported_badge")
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.ext_compat_badge_unsupported),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = colors.danger,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            if (effectivePlatform != null) {
+                                Text(
+                                    text = "Target platform: $effectivePlatform",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (OpenVsxClient.isUnsupportedTargetPlatform(effectivePlatform)) {
+                                        colors.danger
+                                    } else {
+                                        colors.secondaryText
+                                    }
+                                )
+                            }
+                            if (compat != null) {
+                                if (compat.binaries.isEmpty()) {
+                                    Text(
+                                        text = stringResource(R.string.ext_compat_no_binaries),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.secondaryText
+                                    )
+                                } else {
+                                    if (!isUnsupported) {
+                                        Text(
+                                            text = stringResource(R.string.ext_compat_all_supported),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.accent
+                                        )
+                                    }
+                                    for (bin in compat.binaries.take(8)) {
+                                        val glibcNote = bin.requiredGlibcVersion?.let { " (glibc $it)" }.orEmpty()
+                                        val detailLine = buildString {
+                                            append("${bin.relativePath}: ${bin.arch} \u00B7 ${bin.libc.label}$glibcNote")
+                                            if (!bin.isSupported && !bin.reason.isNullOrBlank()) {
+                                                append(" \u2014 ${bin.reason}")
+                                            }
+                                        }
+                                        Text(
+                                            text = detailLine,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (bin.isSupported) colors.secondaryText else colors.danger
+                                        )
+                                    }
+                                }
+                            }
+                            if (selectedMatch?.forceReinstall == true) {
+                                Text(
+                                    text = stringResource(
+                                        R.string.ext_compat_reinstall_queued,
+                                        selectedMatch.targetPlatform ?: OpenVsxClient.TARGET_PLATFORM_UNIVERSAL
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.accent,
+                                    modifier = Modifier.testTag("ext_detail_reinstall_queued")
+                                )
+                            } else if (isUnsupported && reinstallCandidate != null) {
+                                Text(
+                                    text = stringResource(
+                                        R.string.ext_compat_migration_available,
+                                        reinstallCandidate.version,
+                                        reinstallCandidate.targetPlatform ?: OpenVsxClient.TARGET_PLATFORM_UNIVERSAL
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.accent
+                                )
+                                Button(
+                                    onClick = onReinstallCompatible,
+                                    shape = RoundedCornerShape(20.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.accent,
+                                        contentColor = colors.onAccent
+                                    ),
+                                    modifier = Modifier
+                                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("ext_detail_reinstall_button")
+                                ) {
+                                    Text(stringResource(R.string.ext_compat_reinstall_button))
+                                }
+                            }
+                            Text(
+                                text = stringResource(R.string.ext_compat_supported_targets),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.secondaryText
                             )
                         }
                     }

@@ -227,6 +227,8 @@ class InstanceActivity : ComponentActivity(),
     private var folderPickerIpc: FolderPickerIpc? = null
     private var pendingFolderRequestId: String? = null
     private var awaitingPermissionForFolderRequest: Boolean = false
+    private var lastNativeExecAlertKey: String? = null
+    private var lastNativeExecAlertAtMs: Long = 0L
 
     private var awaitingImportPicker: Boolean = false
 
@@ -438,7 +440,8 @@ class InstanceActivity : ComponentActivity(),
             onRequest = { reqId -> runOnUiThread { handleFolderPickerRequest(reqId) } },
             onReturnToHub = { runOnUiThread { showExitPromptSheet() } },
             onActiveFolderReport = { report -> handleActiveFolderReport(report) },
-            onOpenExternalUrl = { url -> runOnUiThread { openExternalBrowserUrl(url) } }
+            onOpenExternalUrl = { url -> runOnUiThread { openExternalBrowserUrl(url) } },
+            onNativeExecError = { report -> runOnUiThread { showNativeExecErrorDialog(report) } }
         ).also { it.start(lifecycleScope) }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -822,6 +825,42 @@ class InstanceActivity : ComponentActivity(),
         } catch (e: Exception) {
             Log.e(TAG, "Failed to open external browser URL: $url", e)
         }
+    }
+
+    internal fun showNativeExecErrorDialog(report: FolderPickerIpc.NativeExecErrorReport) {
+        if (isFinishing || isDestroyed) return
+        val key = "${report.file}|${report.reason}"
+        val now = System.currentTimeMillis()
+        if (key == lastNativeExecAlertKey && (now - lastNativeExecAlertAtMs) < 10_000L) {
+            return
+        }
+        lastNativeExecAlertKey = key
+        lastNativeExecAlertAtMs = now
+
+        val detailText = buildString {
+            if (report.extensionId.isNotBlank()) {
+                appendLine("Extension: ${report.extensionId}")
+            }
+            appendLine("File: ${report.file}")
+            appendLine("Detected: arch=${report.arch}, format=${report.osFormat}, libc=${report.libc}")
+            if (report.interp.isNotBlank()) {
+                appendLine("Loader: ${report.interp}")
+            }
+            if (report.reason.isNotBlank()) {
+                appendLine("Reason: ${report.reason}")
+            }
+            append("Supported: ${report.supported}")
+        }
+        val builder = ThemeColorHelper.createHubAlertDialogBuilder(this)
+            .setTitle(R.string.native_exec_error_title)
+            .setMessage(detailText)
+            .setNeutralButton(R.string.native_exec_error_copy) { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Native Binary Error", detailText))
+                Toast.makeText(this, R.string.diagnostics_copied_toast, Toast.LENGTH_SHORT).show()
+            }
+            .setPositiveButton(R.string.hub_action_ok, null)
+        ThemeColorHelper.styleAndShowHubDialog(builder, this)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

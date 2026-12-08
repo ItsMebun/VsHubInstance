@@ -46,7 +46,9 @@ object ExtensionSyncManager {
         val folder: File,
         val localIconFile: File?,
         val localReadmeFile: File?,
-        val enabled: Boolean = true
+        val enabled: Boolean = true,
+        val targetPlatform: String? = null,
+        val compatibility: ExtensionBinaryCompatibility.ExtensionCompatibilityReport? = null
     )
 
     fun interface SyncHandle {
@@ -60,6 +62,7 @@ object ExtensionSyncManager {
     fun scanExtensionsFolder(extensionsDir: File): List<DiskInstalledExtension> {
         if (!extensionsDir.exists() || !extensionsDir.isDirectory) return emptyList()
         val obsoleteFolders = readObsoleteSet(File(extensionsDir, VSCODE_OBSOLETE_FILE))
+        val registryPlatforms = readRegistryTargetPlatforms(File(extensionsDir, VSCODE_EXTENSIONS_REGISTRY_FILE))
         val children = extensionsDir.listFiles() ?: return emptyList()
 
         val bestByIdLower = linkedMapOf<String, DiskInstalledExtension>()
@@ -72,7 +75,7 @@ object ExtensionSyncManager {
             val pkgFile = File(child, "package.json")
             if (!pkgFile.exists() || !pkgFile.isFile) continue
 
-            val scanned = parseExtensionDirectory(child, pkgFile) ?: continue
+            val scanned = parseExtensionDirectory(child, pkgFile, registryPlatforms) ?: continue
             val key = baseIdLower(scanned.id)
             if (key in BUNDLED_HELPER_IDS) continue
 
@@ -84,7 +87,34 @@ object ExtensionSyncManager {
         return bestByIdLower.values.sortedBy { it.displayName.lowercase() }
     }
 
-    private fun parseExtensionDirectory(dir: File, pkgFile: File): DiskInstalledExtension? {
+    internal fun readRegistryTargetPlatforms(registryFile: File): Map<String, String> {
+        if (!registryFile.exists() || !registryFile.isFile) return emptyMap()
+        return try {
+            val raw = registryFile.readText(Charsets.UTF_8).trim()
+            if (raw.isEmpty()) return emptyMap()
+            val arr = JSONArray(raw)
+            val out = mutableMapOf<String, String>()
+            for (i in 0 until arr.length()) {
+                val entry = arr.optJSONObject(i) ?: continue
+                val id = entry.optJSONObject("identifier")?.optString("id", "")?.trim().orEmpty()
+                if (id.isEmpty()) continue
+                val meta = entry.optJSONObject("metadata")
+                val tp = OpenVsxClient.normalizeTargetPlatform(meta?.optString("targetPlatform", ""))
+                if (tp != null) {
+                    out[baseIdLower(id)] = tp
+                }
+            }
+            out
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun parseExtensionDirectory(
+        dir: File,
+        pkgFile: File,
+        registryPlatforms: Map<String, String>
+    ): DiskInstalledExtension? {
         return try {
             val raw = pkgFile.readText(Charsets.UTF_8)
             val pkg = JSONObject(raw)
@@ -117,6 +147,13 @@ object ExtensionSyncManager {
             }
             val localReadmeFile = findLocalReadmeFile(dir)
             val sizeBytes = calculateDirectorySizeBytes(dir)
+            val recordedTargetPlatform = registryPlatforms[baseIdLower(id)]
+            val compatReport = ExtensionBinaryCompatibility.scanExtensionDirectory(
+                extensionDir = dir,
+                extensionId = id,
+                version = version,
+                recordedTargetPlatform = recordedTargetPlatform
+            )
 
             DiskInstalledExtension(
                 id = id,
@@ -131,7 +168,9 @@ object ExtensionSyncManager {
                 folder = dir,
                 localIconFile = localIconFile,
                 localReadmeFile = localReadmeFile,
-                enabled = true
+                enabled = true,
+                targetPlatform = recordedTargetPlatform,
+                compatibility = compatReport
             )
         } catch (e: Exception) {
             Log.w(TAG, "Skipping unreadable extension dir ${dir.name}: ${e.message}")

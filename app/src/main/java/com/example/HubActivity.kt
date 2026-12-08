@@ -349,6 +349,7 @@ fun HubRootScreen(
                 onCheckForUpdate = viewModel::checkForExtensionUpdate,
                 onApplyUpdate = viewModel::applyExtensionUpdate,
                 onLoadIcon = viewModel::loadExtensionIconBytes,
+                onReinstallCompatible = viewModel::reinstallCompatibleExtension,
                 rootWidthPx = rootWidthPx,
                 rootHeightPx = rootHeightPx,
                 unshrunkRootHeightByWidth = unshrunkRootHeightByWidth
