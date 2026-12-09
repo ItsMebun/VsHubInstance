@@ -4316,17 +4316,957 @@
   window.addEventListener('touchend', endTouch, { capture: false, passive: true });
   window.addEventListener('touchcancel', endTouch, { capture: false, passive: true });
 
-  // Terminal touch handling on document.body (fires BEFORE xterm Gesture's stopPropagation on document):
-  // 1) Vertical swipe outside .xterm-screen scrolls .xterm-scrollable-element via WheelEvent
-  // 2) Clean single tap inside .terminal-wrapper focuses .xterm-helper-textarea so soft IME opens reliably
+  // =====================================================================
+  // Editor Long-Press Floating Context Menu (keeps soft keyboard open)
+  // =====================================================================
+  var editorMenuEl = null;
+  var editorLongPressTimer = 0;
+  var editorTouchStart = null;
+  var editorMenuJustOpenedAt = 0;
+
+  function dismissEditorTouchMenu() {
+    if (editorLongPressTimer) {
+      clearTimeout(editorLongPressTimer);
+      editorLongPressTimer = 0;
+    }
+    if (editorMenuEl && editorMenuEl.parentNode) {
+      editorMenuEl.parentNode.removeChild(editorMenuEl);
+    }
+    editorMenuEl = null;
+  }
+
+  function showEditorTouchMenu(x, y, targetEl) {
+    dismissEditorTouchMenu();
+    editorMenuJustOpenedAt = Date.now();
+    var bar = document.createElement('div');
+    bar.setAttribute('data-vsc-role', 'editor-touch-menu');
+    bar.setAttribute('role', 'toolbar');
+    bar.setAttribute('aria-label', 'Editor clipboard actions');
+
+    var actions = [
+      { id: 'cut', label: 'Cut' },
+      { id: 'copy', label: 'Copy' },
+      { id: 'paste', label: 'Paste' },
+      { id: 'selectAll', label: 'Select All' },
+      { id: 'contextMenu', label: 'More' }
+    ];
+
+    for (var i = 0; i < actions.length; i++) {
+      (function(act) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('data-vsc-role', 'editor-touch-btn');
+        btn.setAttribute('data-vsc-action', act.id);
+        btn.textContent = act.label;
+        var stopFocusLoss = function(ev) {
+          if (ev.cancelable) ev.preventDefault();
+          ev.stopPropagation();
+        };
+        btn.addEventListener('touchstart', stopFocusLoss, { capture: true, passive: false });
+        btn.addEventListener('mousedown', stopFocusLoss, true);
+        btn.addEventListener('pointerdown', stopFocusLoss, true);
+        btn.addEventListener('touchend', function(ev) {
+          if (ev.cancelable) ev.preventDefault();
+          ev.stopPropagation();
+          runEditorMenuAction(act.id, x, y, targetEl);
+        }, { capture: true, passive: false });
+        btn.addEventListener('click', function(ev) {
+          if (ev.cancelable) ev.preventDefault();
+          ev.stopPropagation();
+          runEditorMenuAction(act.id, x, y, targetEl);
+        }, true);
+        bar.appendChild(btn);
+      })(actions[i]);
+    }
+
+    document.body.appendChild(bar);
+    editorMenuEl = bar;
+
+    var vvW = (window.visualViewport && window.visualViewport.width) || window.innerWidth || 360;
+    var vvH = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 640;
+    var vvLeft = (window.visualViewport && window.visualViewport.offsetLeft) || 0;
+    var vvTop = (window.visualViewport && window.visualViewport.offsetTop) || 0;
+    var rect = bar.getBoundingClientRect();
+    var left = Math.round(x - rect.width / 2);
+    left = Math.max(vvLeft + 8, Math.min(vvLeft + vvW - rect.width - 8, left));
+    var top = Math.round(y - rect.height - 16);
+    if (top < vvTop + 8) {
+      top = Math.min(vvTop + vvH - rect.height - 8, Math.round(y + 18));
+    }
+    bar.style.left = left + 'px';
+    bar.style.top = top + 'px';
+  }
+
+  function runEditorMenuAction(actionId, x, y, targetEl) {
+    dismissEditorTouchMenu();
+    if (actionId === 'contextMenu') {
+      var ctxTarget = targetEl || document.activeElement || document.querySelector('.monaco-editor .view-lines');
+      if (ctxTarget) {
+        try {
+          var gEv = new CustomEvent('-monaco-gesturecontextmenu', {
+            bubbles: true,
+            cancelable: true,
+            detail: { initialTarget: ctxTarget, pageX: x, pageY: y, clientX: x, clientY: y }
+          });
+          ctxTarget.dispatchEvent(gEv);
+        } catch (_) {}
+        try {
+          ctxTarget.dispatchEvent(new MouseEvent('contextmenu', {
+            bubbles: true,
+            cancelable: true,
+            clientX: x,
+            clientY: y,
+            button: 2
+          }));
+        } catch (_) {}
+      }
+      return;
+    }
+    if (window.__vscodiumKeys && typeof window.__vscodiumKeys.performEditAction === 'function') {
+      window.__vscodiumKeys.performEditAction(actionId);
+    }
+  }
+
+  function ensureEditorLongPressListeners() {
+    if (!document.body || document.body.__vscEditorLongPressWired) return;
+    document.body.__vscEditorLongPressWired = true;
+
+    document.body.addEventListener('touchstart', function(e) {
+      var deepTarget = getDeepEventTarget(e);
+      if (deepTarget && deepTarget.closest && deepTarget.closest('[data-vsc-role="editor-touch-menu"]')) {
+        return;
+      }
+      dismissEditorTouchMenu();
+      if (!e.touches || e.touches.length !== 1) {
+        editorTouchStart = null;
+        return;
+      }
+      if (!deepTarget || !deepTarget.closest) return;
+      if (deepTarget.closest('.terminal-wrapper') ||
+          deepTarget.closest('[data-vsc-role="touch-scrollbar"]') ||
+          deepTarget.closest('[data-vsc-role="sidebar-handle"]') ||
+          deepTarget.closest('[data-vsc-role="sidebar-edge-tab"]')) {
+        return;
+      }
+      var monacoZone = deepTarget.closest('.monaco-editor .view-lines, .monaco-editor .lines-content, .monaco-editor .native-edit-context, .monaco-editor .inputarea');
+      var plainZone = (!monacoZone && (deepTarget.tagName === 'TEXTAREA' || (deepTarget.tagName === 'INPUT' && !/^(button|checkbox|radio|submit|reset|file)$/i.test(deepTarget.type || 'text'))))
+        ? deepTarget
+        : null;
+      var zone = monacoZone || plainZone;
+      if (!zone) {
+        editorTouchStart = null;
+        return;
+      }
+      var t = e.touches[0];
+      editorTouchStart = {
+        x: t.clientX,
+        y: t.clientY,
+        target: deepTarget,
+        zone: zone
+      };
+      if (editorLongPressTimer) clearTimeout(editorLongPressTimer);
+      editorLongPressTimer = setTimeout(function() {
+        editorLongPressTimer = 0;
+        if (!editorTouchStart) return;
+        var s = editorTouchStart;
+        editorTouchStart = null;
+        showEditorTouchMenu(s.x, s.y, s.zone);
+      }, 450);
+    }, { capture: true, passive: true });
+
+    document.body.addEventListener('touchmove', function(e) {
+      if (!editorTouchStart || !e.touches || e.touches.length !== 1) return;
+      var t = e.touches[0];
+      if (Math.abs(t.clientX - editorTouchStart.x) > 12 || Math.abs(t.clientY - editorTouchStart.y) > 12) {
+        editorTouchStart = null;
+        if (editorLongPressTimer) {
+          clearTimeout(editorLongPressTimer);
+          editorLongPressTimer = 0;
+        }
+      }
+    }, { capture: true, passive: true });
+
+    var clearEditorHold = function() {
+      editorTouchStart = null;
+      if (editorLongPressTimer) {
+        clearTimeout(editorLongPressTimer);
+        editorLongPressTimer = 0;
+      }
+    };
+    document.body.addEventListener('touchend', clearEditorHold, { capture: true, passive: true });
+    document.body.addEventListener('touchcancel', clearEditorHold, { capture: true, passive: true });
+    window.addEventListener('keydown', function(ev) {
+      if (editorMenuEl && ev.key !== 'Shift' && ev.key !== 'Control' && ev.key !== 'Alt') {
+        dismissEditorTouchMenu();
+      }
+    }, true);
+  }
+
+  // =====================================================================
+  // Termux-Style Terminal Selection, Draggable Handles, Copy & Paste
+  // =====================================================================
+  var termSelState = {
+    wrap: null,
+    term: null,
+    anchor: null,
+    focus: null,
+    activeMode: false,
+    marking: false,
+    cursor: null,
+    handleStartEl: null,
+    handleEndEl: null,
+    cursorEl: null,
+    badgeEl: null,
+    menuEl: null,
+    dragRole: null,
+    autoScrollTimer: 0
+  };
+  var termLongPressTimer = 0;
   var termTouchSession = null;
   var bodyHadOpenMenuAtTouchStart = false;
+  var termHoldTriggeredThisTouch = false;
+
+  function resolveTerminalWrapAndInstance(preferredWrap) {
+    var wrap = preferredWrap;
+    if (!wrap || !wrap.isConnected) {
+      var activeEl = document.activeElement;
+      if (activeEl && activeEl.closest) {
+        wrap = activeEl.closest('.terminal-wrapper');
+      }
+    }
+    if (!wrap || !wrap.isConnected) {
+      var all = document.querySelectorAll('.terminal-wrapper');
+      for (var i = 0; i < all.length; i++) {
+        var r = all[i].getBoundingClientRect();
+        if (r && r.width > 20 && r.height > 20) {
+          wrap = all[i];
+          break;
+        }
+      }
+    }
+    if (!wrap) return null;
+    var term = wrap.xterm || null;
+    if (!term) return null;
+    return { wrap: wrap, term: term };
+  }
+
+  function getTermMetrics(wrap, term) {
+    var screenEl = wrap.querySelector('.xterm-screen') || wrap;
+    var rect = screenEl.getBoundingClientRect();
+    var cols = Math.max(1, (term && term.cols) || 80);
+    var rows = Math.max(1, (term && term.rows) || 24);
+    var buf = term && term.buffer && term.buffer.active;
+    var viewportY = buf ? (buf.viewportY || 0) : 0;
+    var length = buf ? (buf.length || rows) : rows;
+    var cellW = Math.max(2, rect.width / cols);
+    var cellH = Math.max(4, rect.height / rows);
+    return {
+      screenEl: screenEl,
+      rect: rect,
+      cols: cols,
+      rows: rows,
+      cellW: cellW,
+      cellH: cellH,
+      viewportY: viewportY,
+      length: length
+    };
+  }
+
+  function pointToTermCell(wrap, term, clientX, clientY) {
+    var m = getTermMetrics(wrap, term);
+    var col = Math.floor((clientX - m.rect.left) / m.cellW);
+    var row = Math.floor((clientY - m.rect.top) / m.cellH);
+    col = Math.max(0, Math.min(m.cols - 1, col));
+    row = Math.max(0, Math.min(m.rows - 1, row));
+    var absRow = Math.max(0, Math.min(Math.max(0, m.length - 1), m.viewportY + row));
+    return { col: col, absRow: absRow };
+  }
+
+  function cellToScreenRect(wrap, term, absRow, col) {
+    var m = getTermMetrics(wrap, term);
+    var visRow = absRow - m.viewportY;
+    var x = m.rect.left + col * m.cellW;
+    var y = m.rect.top + visRow * m.cellH;
+    return {
+      x: x,
+      y: y,
+      right: x + m.cellW,
+      bottom: y + m.cellH,
+      cellW: m.cellW,
+      cellH: m.cellH,
+      visible: visRow >= 0 && visRow < m.rows,
+      metrics: m
+    };
+  }
+
+  function compareCells(a, b) {
+    if (a.absRow !== b.absRow) return a.absRow - b.absRow;
+    return a.col - b.col;
+  }
+
+  function selectTermRange(term, anchor, focus) {
+    if (!term || !anchor || !focus) return;
+    var cols = Math.max(1, term.cols || 80);
+    var start = compareCells(anchor, focus) <= 0 ? anchor : focus;
+    var end = compareCells(anchor, focus) <= 0 ? focus : anchor;
+    var span = (end.absRow - start.absRow) * cols + (end.col - start.col) + 1;
+    try {
+      if (typeof term.select === 'function') {
+        term.select(start.col, start.absRow, Math.max(1, span));
+      }
+    } catch (_) {}
+  }
+
+  function getLineString(term, absRow) {
+    try {
+      var buf = term && term.buffer && term.buffer.active;
+      var line = buf && typeof buf.getLine === 'function' ? buf.getLine(absRow) : null;
+      return line && typeof line.translateToString === 'function' ? line.translateToString(false) : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function findWordBoundsAtCell(term, absRow, col) {
+    var cols = Math.max(1, term.cols || 80);
+    var str = getLineString(term, absRow);
+    var clampedCol = Math.max(0, Math.min(cols - 1, col));
+    if (!str || clampedCol >= str.length) {
+      return { startCol: clampedCol, endCol: clampedCol };
+    }
+    var isWordChar = function(ch) {
+      return !!ch && /[a-zA-Z0-9_.\-~/:@=+]/.test(ch);
+    };
+    if (!isWordChar(str.charAt(clampedCol))) {
+      return { startCol: clampedCol, endCol: clampedCol };
+    }
+    var s = clampedCol;
+    var e = clampedCol;
+    while (s > 0 && isWordChar(str.charAt(s - 1))) s--;
+    while (e + 1 < str.length && e + 1 < cols && isWordChar(str.charAt(e + 1))) e++;
+    return { startCol: s, endCol: e };
+  }
+
+  function notifyKeyBridgeSelection(hasSel) {
+    try {
+      if (window.__vscodiumKeys && typeof window.__vscodiumKeys.syncSelectionState === 'function') {
+        window.__vscodiumKeys.syncSelectionState(!!hasSel);
+      }
+    } catch (_) {}
+  }
+
+  function writeTerminalClipboard(text) {
+    if (!text) return Promise.resolve(false);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      return navigator.clipboard.writeText(text).then(function() { return true; }).catch(function() { return false; });
+    }
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return Promise.resolve(!!ok);
+    } catch (_) {
+      return Promise.resolve(false);
+    }
+  }
+
+  function pasteIntoTerminal(wrap, overrideText) {
+    var resolved = resolveTerminalWrapAndInstance(wrap || termSelState.wrap);
+    if (!resolved) return false;
+    var applyText = function(text) {
+      if (typeof text !== 'string' || text.length === 0) return;
+      try {
+        if (typeof resolved.term.paste === 'function') {
+          resolved.term.paste(text);
+          return;
+        }
+      } catch (_) {}
+      var ta = resolved.wrap.querySelector('.xterm-helper-textarea');
+      if (ta) {
+        try {
+          ta.value = text;
+          ta.dispatchEvent(new InputEvent('input', { data: text, inputType: 'insertFromPaste', bubbles: true }));
+        } catch (_) {}
+      }
+    };
+    if (typeof overrideText === 'string') {
+      applyText(overrideText);
+      return true;
+    }
+    if (!navigator.clipboard || typeof navigator.clipboard.readText !== 'function') return false;
+    navigator.clipboard.readText().then(function(clipText) {
+      applyText(clipText);
+    }).catch(function() {});
+    return true;
+  }
+
+  function copyTerminalSelection(wrap) {
+    var resolved = resolveTerminalWrapAndInstance(wrap || termSelState.wrap);
+    if (!resolved) return false;
+    var term = resolved.term;
+    var text = '';
+    try {
+      if (typeof term.getSelection === 'function') {
+        text = term.getSelection() || '';
+      }
+    } catch (_) {}
+    if (!text && termSelState.anchor && termSelState.focus) {
+      selectTermRange(term, termSelState.anchor, termSelState.focus);
+      try { text = term.getSelection() || ''; } catch (_) {}
+    }
+    if (!text) return false;
+    writeTerminalClipboard(text);
+    return true;
+  }
+
+  function clearTermSelectionOverlay(clearXtermSelection) {
+    if (termSelState.autoScrollTimer) {
+      clearTimeout(termSelState.autoScrollTimer);
+      termSelState.autoScrollTimer = 0;
+    }
+    if (clearXtermSelection && termSelState.term && typeof termSelState.term.clearSelection === 'function') {
+      try { termSelState.term.clearSelection(); } catch (_) {}
+    }
+    var els = [termSelState.handleStartEl, termSelState.handleEndEl, termSelState.cursorEl, termSelState.badgeEl, termSelState.menuEl];
+    for (var i = 0; i < els.length; i++) {
+      if (els[i] && els[i].parentNode) els[i].parentNode.removeChild(els[i]);
+    }
+    termSelState.handleStartEl = null;
+    termSelState.handleEndEl = null;
+    termSelState.cursorEl = null;
+    termSelState.badgeEl = null;
+    termSelState.menuEl = null;
+    termSelState.anchor = null;
+    termSelState.focus = null;
+    termSelState.marking = false;
+    termSelState.dragRole = null;
+    notifyKeyBridgeSelection(false);
+  }
+
+  function ensureTermHandlesAndMenu() {
+    if (!termSelState.wrap || !termSelState.term || !termSelState.anchor || !termSelState.focus) return;
+    if (!termSelState.handleStartEl) {
+      termSelState.handleStartEl = createTermHandleElement('start');
+      document.body.appendChild(termSelState.handleStartEl);
+    }
+    if (!termSelState.handleEndEl) {
+      termSelState.handleEndEl = createTermHandleElement('end');
+      document.body.appendChild(termSelState.handleEndEl);
+    }
+    if (!termSelState.activeMode && !termSelState.menuEl) {
+      termSelState.menuEl = createTermMenuElement();
+      document.body.appendChild(termSelState.menuEl);
+    }
+    positionTermSelectionOverlays();
+  }
+
+  function createTermHandleElement(role) {
+    var el = document.createElement('div');
+    el.setAttribute('data-vsc-role', role === 'start' ? 'term-handle-start' : 'term-handle-end');
+    el.setAttribute('aria-label', role === 'start' ? 'Selection start handle' : 'Selection end handle');
+    var startDrag = function(ev) {
+      if (ev.cancelable) ev.preventDefault();
+      ev.stopPropagation();
+      termSelState.dragRole = role;
+    };
+    var moveDrag = function(ev) {
+      if (termSelState.dragRole !== role || !ev.touches || ev.touches.length !== 1) return;
+      if (ev.cancelable) ev.preventDefault();
+      ev.stopPropagation();
+      var t = ev.touches[0];
+      updateHandleDragPosition(role, t.clientX, t.clientY);
+    };
+    var endDrag = function(ev) {
+      if (termSelState.dragRole !== role) return;
+      if (ev.cancelable) ev.preventDefault();
+      ev.stopPropagation();
+      termSelState.dragRole = null;
+      if (termSelState.autoScrollTimer) {
+        clearTimeout(termSelState.autoScrollTimer);
+        termSelState.autoScrollTimer = 0;
+      }
+      positionTermSelectionOverlays();
+    };
+    el.addEventListener('touchstart', startDrag, { capture: true, passive: false });
+    el.addEventListener('touchmove', moveDrag, { capture: true, passive: false });
+    el.addEventListener('touchend', endDrag, { capture: true, passive: false });
+    el.addEventListener('touchcancel', endDrag, { capture: true, passive: false });
+    el.addEventListener('mousedown', startDrag, true);
+    return el;
+  }
+
+  function updateHandleDragPosition(role, clientX, clientY) {
+    if (!termSelState.wrap || !termSelState.term) return;
+    var m = getTermMetrics(termSelState.wrap, termSelState.term);
+    var sampleY = clientY - Math.round(m.cellH * 0.75);
+    var cell = pointToTermCell(termSelState.wrap, termSelState.term, clientX, sampleY);
+    if (role === 'start') {
+      termSelState.anchor = cell;
+    } else {
+      termSelState.focus = cell;
+    }
+    if (compareCells(termSelState.anchor, termSelState.focus) > 0) {
+      var tmp = termSelState.anchor;
+      termSelState.anchor = termSelState.focus;
+      termSelState.focus = tmp;
+      termSelState.dragRole = role === 'start' ? 'end' : 'start';
+    }
+    selectTermRange(termSelState.term, termSelState.anchor, termSelState.focus);
+    notifyKeyBridgeSelection(true);
+    positionTermSelectionOverlays();
+
+    if (sampleY < m.rect.top + 16 && m.viewportY > 0 && typeof termSelState.term.scrollLines === 'function') {
+      termSelState.term.scrollLines(-1);
+    } else if (sampleY > m.rect.bottom - 16 && typeof termSelState.term.scrollLines === 'function') {
+      termSelState.term.scrollLines(1);
+    }
+  }
+
+  function createTermMenuElement() {
+    var bar = document.createElement('div');
+    bar.setAttribute('data-vsc-role', 'term-touch-menu');
+    bar.setAttribute('role', 'toolbar');
+    bar.setAttribute('aria-label', 'Terminal selection actions');
+
+    var items = [
+      { id: 'copy', label: 'Copy' },
+      { id: 'paste', label: 'Paste' },
+      { id: 'selMode', label: 'Select Text' },
+      { id: 'selectAll', label: 'Select All' },
+      { id: 'clear', label: 'Clear' }
+    ];
+    for (var i = 0; i < items.length; i++) {
+      (function(item) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('data-vsc-role', 'term-touch-btn');
+        btn.textContent = item.label;
+        var preventFocus = function(ev) {
+          if (ev.cancelable) ev.preventDefault();
+          ev.stopPropagation();
+        };
+        btn.addEventListener('touchstart', preventFocus, { capture: true, passive: false });
+        btn.addEventListener('mousedown', preventFocus, true);
+        btn.addEventListener('pointerdown', preventFocus, true);
+        var exec = function(ev) {
+          if (ev.cancelable) ev.preventDefault();
+          ev.stopPropagation();
+          if (item.id === 'copy') {
+            copyTerminalSelection(termSelState.wrap);
+            clearTermSelectionOverlay(true);
+          } else if (item.id === 'paste') {
+            var targetWrap = termSelState.wrap;
+            clearTermSelectionOverlay(true);
+            pasteIntoTerminal(targetWrap);
+          } else if (item.id === 'selMode') {
+            var w = termSelState.wrap;
+            enterTerminalSelectionMode(w, termSelState.focus);
+          } else if (item.id === 'selectAll') {
+            selectAllInTerminal(termSelState.wrap);
+          } else if (item.id === 'clear') {
+            clearTermSelectionOverlay(true);
+          }
+        };
+        btn.addEventListener('touchend', exec, { capture: true, passive: false });
+        btn.addEventListener('click', exec, true);
+        bar.appendChild(btn);
+      })(items[i]);
+    }
+    return bar;
+  }
+
+  function positionTermSelectionOverlays() {
+    if (!termSelState.wrap || !termSelState.term) return;
+    var vvW = (window.visualViewport && window.visualViewport.width) || window.innerWidth || 360;
+    var vvH = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 640;
+
+    if (termSelState.anchor && termSelState.focus) {
+      var orderedStart = compareCells(termSelState.anchor, termSelState.focus) <= 0 ? termSelState.anchor : termSelState.focus;
+      var orderedEnd = compareCells(termSelState.anchor, termSelState.focus) <= 0 ? termSelState.focus : termSelState.anchor;
+      var startPos = cellToScreenRect(termSelState.wrap, termSelState.term, orderedStart.absRow, orderedStart.col);
+      var endPos = cellToScreenRect(termSelState.wrap, termSelState.term, orderedEnd.absRow, orderedEnd.col);
+
+      if (termSelState.handleStartEl) {
+        termSelState.handleStartEl.style.display = startPos.visible ? 'block' : 'none';
+        termSelState.handleStartEl.style.left = Math.round(startPos.x - 20) + 'px';
+        termSelState.handleStartEl.style.top = Math.round(startPos.bottom) + 'px';
+      }
+      if (termSelState.handleEndEl) {
+        termSelState.handleEndEl.style.display = endPos.visible ? 'block' : 'none';
+        termSelState.handleEndEl.style.left = Math.round(endPos.right - 4) + 'px';
+        termSelState.handleEndEl.style.top = Math.round(endPos.bottom) + 'px';
+      }
+      if (termSelState.menuEl) {
+        var menuRect = termSelState.menuEl.getBoundingClientRect();
+        var centerX = (startPos.x + endPos.right) / 2;
+        var left = Math.round(centerX - menuRect.width / 2);
+        left = Math.max(8, Math.min(vvW - menuRect.width - 8, left));
+        var top = Math.round(Math.min(startPos.y, endPos.y) - menuRect.height - 12);
+        if (top < 8) {
+          top = Math.min(vvH - menuRect.height - 8, Math.round(Math.max(startPos.bottom, endPos.bottom) + 34));
+        }
+        termSelState.menuEl.style.left = left + 'px';
+        termSelState.menuEl.style.top = top + 'px';
+      }
+    }
+
+    if (termSelState.activeMode && termSelState.cursorEl && termSelState.cursor) {
+      var curPos = cellToScreenRect(termSelState.wrap, termSelState.term, termSelState.cursor.absRow, termSelState.cursor.col);
+      termSelState.cursorEl.style.display = curPos.visible ? 'block' : 'none';
+      termSelState.cursorEl.style.left = Math.round(curPos.x) + 'px';
+      termSelState.cursorEl.style.top = Math.round(curPos.y) + 'px';
+      termSelState.cursorEl.style.width = Math.max(6, Math.round(curPos.cellW)) + 'px';
+      termSelState.cursorEl.style.height = Math.max(12, Math.round(curPos.cellH)) + 'px';
+    }
+  }
+
+  function updateSelectionBadgeUi() {
+    if (!termSelState.badgeEl) return;
+    var labelEl = termSelState.badgeEl.querySelector('[data-vsc-role="term-sel-status"]');
+    if (labelEl) {
+      labelEl.textContent = termSelState.marking ? 'SEL · MARKING' : 'SEL · MOVE';
+    }
+    var markBtn = termSelState.badgeEl.querySelector('[data-vsc-action="mark"]');
+    if (markBtn) {
+      markBtn.textContent = termSelState.marking ? 'Unmark' : 'Mark';
+    }
+  }
+
+  function ensureSelectionModeBadge() {
+    if (termSelState.badgeEl) {
+      updateSelectionBadgeUi();
+      return;
+    }
+    var badge = document.createElement('div');
+    badge.setAttribute('data-vsc-role', 'term-sel-badge');
+
+    var statusSpan = document.createElement('span');
+    statusSpan.setAttribute('data-vsc-role', 'term-sel-status');
+    statusSpan.textContent = 'SEL · MOVE';
+    badge.appendChild(statusSpan);
+
+    var btns = [
+      { id: 'mark', label: 'Mark' },
+      { id: 'all', label: 'All' },
+      { id: 'copy', label: 'Copy' },
+      { id: 'paste', label: 'Paste' },
+      { id: 'exit', label: 'Done' }
+    ];
+    for (var i = 0; i < btns.length; i++) {
+      (function(bSpec) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('data-vsc-role', 'term-sel-badge-btn');
+        btn.setAttribute('data-vsc-action', bSpec.id);
+        btn.textContent = bSpec.label;
+        var stopBlur = function(ev) {
+          if (ev.cancelable) ev.preventDefault();
+          ev.stopPropagation();
+        };
+        btn.addEventListener('touchstart', stopBlur, { capture: true, passive: false });
+        btn.addEventListener('mousedown', stopBlur, true);
+        var actFn = function(ev) {
+          if (ev.cancelable) ev.preventDefault();
+          ev.stopPropagation();
+          if (bSpec.id === 'mark') {
+            toggleTermSelectionMark();
+          } else if (bSpec.id === 'all') {
+            selectAllInTerminal(termSelState.wrap);
+          } else if (bSpec.id === 'copy') {
+            copyTerminalSelection(termSelState.wrap);
+            exitTerminalSelectionMode();
+          } else if (bSpec.id === 'paste') {
+            var w = termSelState.wrap;
+            exitTerminalSelectionMode();
+            pasteIntoTerminal(w);
+          } else if (bSpec.id === 'exit') {
+            exitTerminalSelectionMode();
+          }
+        };
+        btn.addEventListener('touchend', actFn, { capture: true, passive: false });
+        btn.addEventListener('click', actFn, true);
+        badge.appendChild(btn);
+      })(btns[i]);
+    }
+    document.body.appendChild(badge);
+    termSelState.badgeEl = badge;
+    updateSelectionBadgeUi();
+  }
+
+  function scrollCursorIntoTermView() {
+    var term = termSelState.term;
+    if (!term || !termSelState.cursor) return;
+    var buf = term.buffer && term.buffer.active;
+    if (!buf) return;
+    var vy = buf.viewportY || 0;
+    var rows = term.rows || 24;
+    if (termSelState.cursor.absRow < vy && typeof term.scrollToLine === 'function') {
+      term.scrollToLine(termSelState.cursor.absRow);
+    } else if (termSelState.cursor.absRow >= vy + rows && typeof term.scrollToLine === 'function') {
+      term.scrollToLine(Math.max(0, termSelState.cursor.absRow - rows + 1));
+    }
+  }
+
+  function toggleTermSelectionMark(forceMarking) {
+    if (!termSelState.term || !termSelState.cursor) return;
+    var next = typeof forceMarking === 'boolean' ? forceMarking : !termSelState.marking;
+    termSelState.marking = next;
+    if (next) {
+      termSelState.anchor = { col: termSelState.cursor.col, absRow: termSelState.cursor.absRow };
+      termSelState.focus = { col: termSelState.cursor.col, absRow: termSelState.cursor.absRow };
+      selectTermRange(termSelState.term, termSelState.anchor, termSelState.focus);
+      ensureTermHandlesAndMenu();
+      notifyKeyBridgeSelection(true);
+    } else {
+      if (termSelState.handleStartEl && termSelState.handleStartEl.parentNode) termSelState.handleStartEl.parentNode.removeChild(termSelState.handleStartEl);
+      if (termSelState.handleEndEl && termSelState.handleEndEl.parentNode) termSelState.handleEndEl.parentNode.removeChild(termSelState.handleEndEl);
+      termSelState.handleStartEl = null;
+      termSelState.handleEndEl = null;
+      termSelState.anchor = null;
+      termSelState.focus = null;
+      if (typeof termSelState.term.clearSelection === 'function') {
+        try { termSelState.term.clearSelection(); } catch (_) {}
+      }
+      notifyKeyBridgeSelection(false);
+    }
+    updateSelectionBadgeUi();
+    positionTermSelectionOverlays();
+  }
+
+  function moveTermSelectionCursor(deltaCol, deltaRow, withShift) {
+    if (!termSelState.term || !termSelState.cursor) return;
+    var term = termSelState.term;
+    var buf = term.buffer && term.buffer.active;
+    var cols = Math.max(1, term.cols || 80);
+    var maxRow = Math.max(0, ((buf && buf.length) || term.rows || 24) - 1);
+    if (withShift && !termSelState.marking) {
+      toggleTermSelectionMark(true);
+    }
+    termSelState.cursor.col = Math.max(0, Math.min(cols - 1, termSelState.cursor.col + deltaCol));
+    termSelState.cursor.absRow = Math.max(0, Math.min(maxRow, termSelState.cursor.absRow + deltaRow));
+    scrollCursorIntoTermView();
+    if (termSelState.marking) {
+      termSelState.focus = { col: termSelState.cursor.col, absRow: termSelState.cursor.absRow };
+      selectTermRange(term, termSelState.anchor, termSelState.focus);
+      ensureTermHandlesAndMenu();
+      notifyKeyBridgeSelection(true);
+    }
+    positionTermSelectionOverlays();
+  }
+
+  function enterTerminalSelectionMode(preferredWrap, startCell) {
+    var resolved = resolveTerminalWrapAndInstance(preferredWrap);
+    if (!resolved) return false;
+    var wrap = resolved.wrap;
+    var term = resolved.term;
+    if (termSelState.menuEl && termSelState.menuEl.parentNode) {
+      termSelState.menuEl.parentNode.removeChild(termSelState.menuEl);
+      termSelState.menuEl = null;
+    }
+    termSelState.wrap = wrap;
+    termSelState.term = term;
+    termSelState.activeMode = true;
+    var buf = term.buffer && term.buffer.active;
+    var initCell = startCell || {
+      col: Math.max(0, Math.min((term.cols || 80) - 1, (buf && buf.cursorX) || 0)),
+      absRow: Math.max(0, ((buf && buf.viewportY) || 0) + ((buf && buf.cursorY) || 0))
+    };
+    termSelState.cursor = { col: initCell.col, absRow: initCell.absRow };
+    if (!termSelState.cursorEl) {
+      termSelState.cursorEl = document.createElement('div');
+      termSelState.cursorEl.setAttribute('data-vsc-role', 'term-sel-cursor');
+      document.body.appendChild(termSelState.cursorEl);
+    }
+    ensureSelectionModeBadge();
+    if (termSelState.anchor && termSelState.focus) {
+      termSelState.marking = true;
+      updateSelectionBadgeUi();
+      ensureTermHandlesAndMenu();
+    }
+    positionTermSelectionOverlays();
+    var ta = wrap.querySelector('.xterm-helper-textarea');
+    if (ta && typeof ta.focus === 'function') {
+      try { ta.focus({ preventScroll: true }); } catch (_) {}
+    }
+    return true;
+  }
+
+  function exitTerminalSelectionMode() {
+    termSelState.activeMode = false;
+    termSelState.cursor = null;
+    clearTermSelectionOverlay(true);
+    return true;
+  }
+
+  function selectAllInTerminal(preferredWrap) {
+    var resolved = resolveTerminalWrapAndInstance(preferredWrap);
+    if (!resolved) return false;
+    var wrap = resolved.wrap;
+    var term = resolved.term;
+    var buf = term.buffer && term.buffer.active;
+    var totalRows = Math.max(1, (buf && buf.length) || term.rows || 24);
+    var cols = Math.max(1, term.cols || 80);
+    termSelState.wrap = wrap;
+    termSelState.term = term;
+    termSelState.anchor = { col: 0, absRow: 0 };
+    termSelState.focus = { col: cols - 1, absRow: totalRows - 1 };
+    if (typeof term.selectAll === 'function') {
+      try { term.selectAll(); } catch (_) { selectTermRange(term, termSelState.anchor, termSelState.focus); }
+    } else {
+      selectTermRange(term, termSelState.anchor, termSelState.focus);
+    }
+    if (termSelState.activeMode) {
+      termSelState.marking = true;
+      updateSelectionBadgeUi();
+    }
+    ensureTermHandlesAndMenu();
+    notifyKeyBridgeSelection(true);
+    return true;
+  }
+
+  window.__vscodiumTerminalActions = {
+    enterSelectionMode: enterTerminalSelectionMode,
+    exitSelectionMode: exitTerminalSelectionMode,
+    isSelectionMode: function() { return !!termSelState.activeMode; },
+    hasSelection: function() {
+      var res = resolveTerminalWrapAndInstance(termSelState.wrap);
+      if (res && typeof res.term.hasSelection === 'function' && res.term.hasSelection()) return true;
+      return !!(termSelState.anchor && termSelState.focus);
+    },
+    copy: function() { return copyTerminalSelection(termSelState.wrap); },
+    paste: function(text) { return pasteIntoTerminal(termSelState.wrap, text); },
+    selectAll: function() { return selectAllInTerminal(termSelState.wrap); }
+  };
+
+  function handleTerminalKeyboardShortcuts(e) {
+    var active = document.activeElement;
+    var inTerminal = termSelState.activeMode ||
+      (active && ((active.className && String(active.className).indexOf('xterm-helper-textarea') !== -1) ||
+        (active.closest && active.closest('.terminal-wrapper'))));
+    if (!inTerminal) return;
+    var wrap = (active && active.closest && active.closest('.terminal-wrapper')) || termSelState.wrap;
+
+    // Paste shortcuts: Ctrl+Shift+V, Alt+V, Shift+Insert
+    if ((e.ctrlKey && e.shiftKey && !e.altKey && (e.key === 'V' || e.key === 'v')) ||
+        (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'v' || e.key === 'V')) ||
+        (e.shiftKey && !e.ctrlKey && !e.altKey && e.key === 'Insert')) {
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      pasteIntoTerminal(wrap);
+      return;
+    }
+
+    // Copy shortcut: Ctrl+Shift+C
+    if (e.ctrlKey && e.shiftKey && !e.altKey && (e.key === 'C' || e.key === 'c')) {
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      copyTerminalSelection(wrap);
+      if (termSelState.activeMode) exitTerminalSelectionMode();
+      else clearTermSelectionOverlay(true);
+      return;
+    }
+
+    // Termux Selection Mode toggle: Ctrl+Shift+Space or Ctrl+Shift+M
+    if (e.ctrlKey && e.shiftKey && !e.altKey &&
+        (e.code === 'Space' || e.key === ' ' || e.key === 'M' || e.key === 'm')) {
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      if (termSelState.activeMode) exitTerminalSelectionMode();
+      else enterTerminalSelectionMode(wrap);
+      return;
+    }
+
+    if (!termSelState.activeMode || !termSelState.term || !termSelState.cursor) return;
+
+    // Ignore lone modifier presses
+    if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') return;
+    if (e.cancelable) e.preventDefault();
+    e.stopPropagation();
+
+    var buf = termSelState.term.buffer && termSelState.term.buffer.active;
+    var cols = Math.max(1, termSelState.term.cols || 80);
+    var rows = Math.max(1, termSelState.term.rows || 24);
+    var maxRow = Math.max(0, ((buf && buf.length) || rows) - 1);
+
+    if (e.key === 'Escape' || e.key === 'q') {
+      exitTerminalSelectionMode();
+    } else if (e.key === 'Enter' || e.key === 'y') {
+      copyTerminalSelection(termSelState.wrap);
+      exitTerminalSelectionMode();
+    } else if (e.key === 'p') {
+      var targetWrap = termSelState.wrap;
+      exitTerminalSelectionMode();
+      pasteIntoTerminal(targetWrap);
+    } else if (e.key === ' ' || e.key === 'v') {
+      toggleTermSelectionMark();
+    } else if ((e.ctrlKey && (e.key === 'a' || e.key === 'A')) || e.key === 'a') {
+      selectAllInTerminal(termSelState.wrap);
+    } else if (e.key === 'ArrowLeft' || (!e.ctrlKey && !e.altKey && e.key === 'h')) {
+      moveTermSelectionCursor(-1, 0, e.shiftKey);
+    } else if (e.key === 'ArrowRight' || (!e.ctrlKey && !e.altKey && e.key === 'l')) {
+      moveTermSelectionCursor(1, 0, e.shiftKey);
+    } else if (e.key === 'ArrowUp' || (!e.ctrlKey && !e.altKey && e.key === 'k')) {
+      moveTermSelectionCursor(0, -1, e.shiftKey);
+    } else if (e.key === 'ArrowDown' || (!e.ctrlKey && !e.altKey && e.key === 'j')) {
+      moveTermSelectionCursor(0, 1, e.shiftKey);
+    } else if (e.key === 'PageUp') {
+      moveTermSelectionCursor(0, -Math.max(1, rows - 2), e.shiftKey);
+    } else if (e.key === 'PageDown') {
+      moveTermSelectionCursor(0, Math.max(1, rows - 2), e.shiftKey);
+    } else if (e.key === 'Home' || e.key === '0' || e.key === '^') {
+      moveTermSelectionCursor(-termSelState.cursor.col, 0, e.shiftKey);
+    } else if (e.key === 'End' || e.key === '$') {
+      var lineTxt = getLineString(termSelState.term, termSelState.cursor.absRow).replace(/\s+$/, '');
+      var endCol = Math.max(0, Math.min(cols - 1, lineTxt.length > 0 ? lineTxt.length - 1 : cols - 1));
+      moveTermSelectionCursor(endCol - termSelState.cursor.col, 0, e.shiftKey);
+    } else if (e.key === 'g') {
+      moveTermSelectionCursor(-termSelState.cursor.col, -termSelState.cursor.absRow, e.shiftKey);
+    } else if (e.key === 'G') {
+      moveTermSelectionCursor(0, maxRow - termSelState.cursor.absRow, e.shiftKey);
+    } else if (e.key === 'w') {
+      var curLineW = getLineString(termSelState.term, termSelState.cursor.absRow);
+      var pos = termSelState.cursor.col;
+      while (pos < curLineW.length && /\S/.test(curLineW.charAt(pos))) pos++;
+      while (pos < curLineW.length && /\s/.test(curLineW.charAt(pos))) pos++;
+      if (pos >= cols) pos = cols - 1;
+      moveTermSelectionCursor(pos - termSelState.cursor.col, 0, e.shiftKey);
+    } else if (e.key === 'b') {
+      var curLineB = getLineString(termSelState.term, termSelState.cursor.absRow);
+      var posB = Math.max(0, termSelState.cursor.col - 1);
+      while (posB > 0 && /\s/.test(curLineB.charAt(posB))) posB--;
+      while (posB > 0 && /\S/.test(curLineB.charAt(posB - 1))) posB--;
+      moveTermSelectionCursor(posB - termSelState.cursor.col, 0, e.shiftKey);
+    }
+  }
+
+  window.addEventListener('keydown', handleTerminalKeyboardShortcuts, true);
 
   function ensureTerminalBodyListeners() {
+    ensureEditorLongPressListeners();
     if (!document.body || document.body.__vscTermTouchWired) return;
     document.body.__vscTermTouchWired = true;
 
     document.body.addEventListener('touchstart', function(e) {
+      var deepTarget = getDeepEventTarget(e);
+      if (deepTarget && deepTarget.closest &&
+          (deepTarget.closest('[data-vsc-role="term-handle-start"]') ||
+           deepTarget.closest('[data-vsc-role="term-handle-end"]') ||
+           deepTarget.closest('[data-vsc-role="term-touch-menu"]') ||
+           deepTarget.closest('[data-vsc-role="term-sel-badge"]'))) {
+        return;
+      }
+
+      if (termLongPressTimer) {
+        clearTimeout(termLongPressTimer);
+        termLongPressTimer = 0;
+      }
+      termHoldTriggeredThisTouch = false;
+
       bodyHadOpenMenuAtTouchStart = findOpenContextViews().length > 0 ||
         !!document.querySelector('[data-vsc-role="sidebar-views-overflow-menu"]') ||
         !!activePaneHeaderOverflowMenu ||
@@ -4351,6 +5291,9 @@
       }
       var termWrap = target.closest('.terminal-wrapper');
       if (!termWrap) {
+        if ((termSelState.anchor || termSelState.activeMode) && (!deepTarget || !deepTarget.closest || !deepTarget.closest('.terminal-wrapper'))) {
+          exitTerminalSelectionMode();
+        }
         termTouchSession = null;
         return;
       }
@@ -4363,6 +5306,27 @@
         moved: false,
         isOnScreen: !!target.closest('.xterm-screen')
       };
+
+      if (termTouchSession.isOnScreen) {
+        termLongPressTimer = setTimeout(function() {
+          termLongPressTimer = 0;
+          if (!termTouchSession || termTouchSession.moved) return;
+          var resolved = resolveTerminalWrapAndInstance(termTouchSession.wrap);
+          if (!resolved) return;
+          termHoldTriggeredThisTouch = true;
+          var cell = pointToTermCell(resolved.wrap, resolved.term, termTouchSession.startX, termTouchSession.startY);
+          var bounds = findWordBoundsAtCell(resolved.term, cell.absRow, cell.col);
+          termSelState.wrap = resolved.wrap;
+          termSelState.term = resolved.term;
+          termSelState.activeMode = false;
+          termSelState.marking = false;
+          termSelState.anchor = { col: bounds.startCol, absRow: cell.absRow };
+          termSelState.focus = { col: bounds.endCol, absRow: cell.absRow };
+          selectTermRange(resolved.term, termSelState.anchor, termSelState.focus);
+          ensureTermHandlesAndMenu();
+          notifyKeyBridgeSelection(true);
+        }, 460);
+      }
     }, { capture: false, passive: true });
 
     document.body.addEventListener('touchmove', function(e) {
@@ -4370,6 +5334,10 @@
       var t = e.touches[0];
       if (Math.abs(t.clientX - termTouchSession.startX) > 10 || Math.abs(t.clientY - termTouchSession.startY) > 10) {
         termTouchSession.moved = true;
+        if (termLongPressTimer) {
+          clearTimeout(termLongPressTimer);
+          termLongPressTimer = 0;
+        }
       }
       if (!termTouchSession.isOnScreen) {
         var stepY = termTouchSession.lastY - t.clientY;
@@ -4392,16 +5360,29 @@
             showTouchScrollbarBriefly(sbEl.__vscTouchSbEntry);
           }
         }
+      } else if (termTouchSession.moved && (termSelState.handleStartEl || termSelState.handleEndEl)) {
+        positionTermSelectionOverlays();
       }
     }, { capture: false, passive: true });
 
     document.body.addEventListener('touchend', function(e) {
+      if (termLongPressTimer) {
+        clearTimeout(termLongPressTimer);
+        termLongPressTimer = 0;
+      }
       var s = termTouchSession;
       termTouchSession = null;
+      if (termHoldTriggeredThisTouch) {
+        termHoldTriggeredThisTouch = false;
+        return;
+      }
       if (!s || s.moved || dragSession || bodyHadOpenMenuAtTouchStart || hadOpenContextMenuAtTouchStart) return;
       if (findOpenContextViews().length > 0) return;
       var t = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0] : null;
       if (t && (Math.abs(t.clientX - s.startX) > 10 || Math.abs(t.clientY - s.startY) > 10)) return;
+      if (termSelState.anchor && !termSelState.activeMode) {
+        clearTermSelectionOverlay(true);
+      }
       var ta = s.wrap.querySelector('.xterm-helper-textarea');
       if (ta && typeof ta.focus === 'function') {
         traceInput('terminal-focus', 'terminal-tap');
@@ -4414,6 +5395,11 @@
     }, { capture: false, passive: true });
 
     document.body.addEventListener('touchcancel', function() {
+      if (termLongPressTimer) {
+        clearTimeout(termLongPressTimer);
+        termLongPressTimer = 0;
+      }
+      termHoldTriggeredThisTouch = false;
       termTouchSession = null;
     }, { capture: false, passive: true });
   }

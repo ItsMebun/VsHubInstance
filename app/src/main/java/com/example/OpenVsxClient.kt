@@ -55,7 +55,9 @@ data class OpenVsxSearchResult(
     val homepageUrl: String? = null,
     val targetPlatform: String? = null,
     val downloads: Map<String, String> = emptyMap(),
-    val allVersions: Map<String, String> = emptyMap()
+    val allVersions: Map<String, String> = emptyMap(),
+    val dependencies: List<String> = emptyList(),
+    val bundledExtensions: List<String> = emptyList()
 )
 
 data class OpenVsxSearchPage(
@@ -844,6 +846,8 @@ class OpenVsxClient(
             val license = obj.optString("license", "").trim().takeIf { it.isNotEmpty() }
             val repoUrl = extractRepositoryUrl(obj.opt("repository"))
             val homepageUrl = obj.optString("homepage", "").trim().takeIf { it.isNotEmpty() }
+            val dependencies = parseExtensionRefList(obj.optJSONArray("dependencies"))
+            val bundledExtensions = parseExtensionRefList(obj.optJSONArray("bundledExtensions"))
 
             return OpenVsxSearchResult(
                 id = id,
@@ -864,8 +868,37 @@ class OpenVsxClient(
                 homepageUrl = homepageUrl,
                 targetPlatform = targetPlatform,
                 downloads = downloads,
-                allVersions = allVersions
+                allVersions = allVersions,
+                dependencies = dependencies,
+                bundledExtensions = bundledExtensions
             )
+        }
+
+        internal fun parseExtensionRefList(arr: org.json.JSONArray?): List<String> {
+            if (arr == null || arr.length() == 0) return emptyList()
+            val out = mutableListOf<String>()
+            val seen = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val raw = when (val item = arr.opt(i)) {
+                    is String -> item.trim()
+                    is JSONObject -> {
+                        val ns = item.optString("namespace", "").trim()
+                        val ext = item.optString("extension", item.optString("name", "")).trim()
+                        val id = item.optString("id", "").trim()
+                        when {
+                            ns.isNotEmpty() && ext.isNotEmpty() -> "$ns.$ext"
+                            id.isNotEmpty() -> id
+                            else -> ""
+                        }
+                    }
+                    else -> ""
+                }
+                val cleanId = raw.substringBefore('@').trim()
+                if (isValidExtensionId(cleanId) && seen.add(cleanId.lowercase())) {
+                    out.add(cleanId)
+                }
+            }
+            return out
         }
 
         private fun parseStringMap(obj: JSONObject?, normalizeKeysLower: Boolean): Map<String, String> {

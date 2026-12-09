@@ -164,11 +164,35 @@ class WebKeyInjector(
         val shouldConsumeLatchedModifiers: Boolean
     )
 
+    enum class FocusKind {
+        NONE,
+        MONACO,
+        TERMINAL,
+        PLAIN_INPUT;
+
+        companion object {
+            fun fromWire(raw: String?): FocusKind = when (raw?.trim()?.lowercase()) {
+                "monaco" -> MONACO
+                "terminal" -> TERMINAL
+                "plain" -> PLAIN_INPUT
+                else -> NONE
+            }
+        }
+    }
+
     var modifierState: ModifierState = ModifierState()
         private set
 
     @Volatile
     var isEditableOrTerminalFocused: Boolean = false
+        private set
+
+    @Volatile
+    var focusKind: FocusKind = FocusKind.NONE
+        private set
+
+    @Volatile
+    var hasEditorSelection: Boolean = false
         private set
 
     private val lastTapTimesMs = mutableMapOf<String, Long>()
@@ -258,7 +282,54 @@ class WebKeyInjector(
     fun onEditableFocusChanged(authToken: String?, focused: Boolean) {
         if (!isAuthorized(authToken)) return
         isEditableOrTerminalFocused = focused
+        if (!focused) {
+            focusKind = FocusKind.NONE
+            hasEditorSelection = false
+        }
         onEditableFocusChanged.invoke(focused)
+    }
+
+    @JavascriptInterface
+    fun onEditableFocusKindChanged(authToken: String?, kind: String?) {
+        if (!isAuthorized(authToken)) return
+        val parsed = FocusKind.fromWire(kind)
+        focusKind = parsed
+        val focused = parsed != FocusKind.NONE
+        isEditableOrTerminalFocused = focused
+        if (!focused) {
+            hasEditorSelection = false
+        }
+        onEditableFocusChanged.invoke(focused)
+    }
+
+    @JavascriptInterface
+    fun onEditorSelectionChanged(authToken: String?, hasSelection: Boolean) {
+        if (!isAuthorized(authToken)) return
+        hasEditorSelection = hasSelection
+    }
+
+    fun dispatchEditAction(webView: WebView?, action: String) {
+        webView ?: return
+        val actionJson = JSONObject.quote(action)
+        val js = "window.__vscodiumKeys && window.__vscodiumKeys.performEditAction && window.__vscodiumKeys.performEditAction($actionJson);"
+        webView.evaluateJavascript(js, null)
+    }
+
+    fun dispatchRawKey(
+        webView: WebView?,
+        key: String,
+        domCode: String,
+        keyCode: Int,
+        ctrl: Boolean = false,
+        alt: Boolean = false,
+        shift: Boolean = false,
+        toWorkbench: Boolean = false
+    ) {
+        webView ?: return
+        val keyJson = JSONObject.quote(key)
+        val codeJson = JSONObject.quote(domCode)
+        val js = "window.__vscodiumKeys && window.__vscodiumKeys.dispatchKey($keyJson, $codeJson, $keyCode, $ctrl, $alt, $shift, $toWorkbench);"
+        webView.evaluateJavascript(js, null)
     }
 
     fun syncModifiersToWebView(webView: WebView?) {
@@ -324,36 +395,108 @@ class WebKeyInjector(
                     reset: true, submit: true
                 };
                 var editableFocused = null;
+                var editableKind = null;
+                var reportedSelection = null;
                 var blurCheckTimer = 0;
+                var lastEditableEl = null;
 
-                function isEditableOrTerminalElement(el) {
-                    if (!el || el.nodeType !== 1) return false;
-                    if (el.disabled) return false;
+                function getElementFocusKind(el) {
+                    if (!el || el.nodeType !== 1) return 'none';
+                    if (el.disabled) return 'none';
                     var cls = (el.className && typeof el.className === 'string') ? el.className : '';
-                    if (cls.indexOf('xterm-helper-textarea') !== -1 ||
-                        cls.indexOf('inputarea') !== -1 ||
-                        cls.indexOf('native-edit-context') !== -1 ||
-                        el.editContext) {
-                        return true;
+                    if (cls.indexOf('xterm-helper-textarea') !== -1 || (el.closest && el.closest('.terminal-wrapper'))) {
+                        return 'terminal';
                     }
-                    if (el.readOnly) return false;
+                    if (cls.indexOf('inputarea') !== -1 ||
+                        cls.indexOf('native-edit-context') !== -1 ||
+                        el.editContext ||
+                        (el.closest && el.closest('.monaco-editor'))) {
+                        return 'monaco';
+                    }
+                    if (el.readOnly) return 'none';
                     var tag = (el.tagName || '').toUpperCase();
-                    if (tag === 'TEXTAREA') return true;
+                    if (tag === 'TEXTAREA') return 'plain';
                     if (tag === 'INPUT') {
                         var t = (el.type || 'text').toLowerCase();
-                        return !nonEditableInputTypes[t];
+                        return nonEditableInputTypes[t] ? 'none' : 'plain';
                     }
-                    return !!el.isContentEditable;
+                    return el.isContentEditable ? 'plain' : 'none';
                 }
 
-                function syncEditableFocus(nextFocused) {
-                    var normalized = !!nextFocused;
-                    if (editableFocused === normalized) return;
-                    editableFocused = normalized;
-                    var b = window.$JS_INTERFACE_NAME;
-                    if (b && typeof b.onEditableFocusChanged === 'function') {
-                        try { b.onEditableFocusChanged(bridgeToken, normalized); } catch (_) {}
+                function isEditableOrTerminalElement(el) {
+                    return getElementFocusKind(el) !== 'none';
+                }
+
+                function computeSelectionActive() {
+                    if (window.__vscAllSelected) return true;
+                    var el = document.activeElement;
+                    if (el && el.editContext) {
+                        var ec = el.editContext;
+                        if (typeof ec.selectionStart === 'number' && typeof ec.selectionEnd === 'number' && ec.selectionStart !== ec.selectionEnd) {
+                            return true;
+                        }
                     }
+                    if (el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) {
+                        if (typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number' && el.selectionStart !== el.selectionEnd) {
+                            return true;
+                        }
+                    }
+                    try {
+                        if (el && el.closest) {
+                            var ed = el.closest('.monaco-editor');
+                            if (ed) {
+                                var selBox = ed.querySelector('.selected-text');
+                                if (selBox && selBox.style && selBox.style.width && selBox.style.width !== '0px') {
+                                    return true;
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                    try {
+                        var domSel = window.getSelection ? window.getSelection() : null;
+                        if (domSel && !domSel.isCollapsed && String(domSel.toString() || '').length > 0) {
+                            return true;
+                        }
+                    } catch (_) {}
+                    if (window.__vscodiumTerminalActions &&
+                        typeof window.__vscodiumTerminalActions.hasSelection === 'function' &&
+                        window.__vscodiumTerminalActions.hasSelection()) {
+                        return true;
+                    }
+                    return false;
+                }
+
+                function syncSelectionState(forceValue) {
+                    var nextSel = typeof forceValue === 'boolean' ? forceValue : computeSelectionActive();
+                    if (reportedSelection === nextSel) return;
+                    reportedSelection = nextSel;
+                    var b = window.$JS_INTERFACE_NAME;
+                    if (b && typeof b.onEditorSelectionChanged === 'function') {
+                        try { b.onEditorSelectionChanged(bridgeToken, nextSel); } catch (_) {}
+                    }
+                }
+
+                function syncEditableFocusKind(nextKind, el) {
+                    if (nextKind && nextKind !== 'none' && el) {
+                        lastEditableEl = el;
+                    }
+                    var normalized = nextKind !== 'none';
+                    var b = window.$JS_INTERFACE_NAME;
+                    if (editableKind !== nextKind) {
+                        editableKind = nextKind;
+                        editableFocused = normalized;
+                        if (b && typeof b.onEditableFocusKindChanged === 'function') {
+                            try { b.onEditableFocusKindChanged(bridgeToken, nextKind); } catch (_) {}
+                        } else if (b && typeof b.onEditableFocusChanged === 'function') {
+                            try { b.onEditableFocusChanged(bridgeToken, normalized); } catch (_) {}
+                        }
+                    } else if (editableFocused !== normalized) {
+                        editableFocused = normalized;
+                        if (b && typeof b.onEditableFocusChanged === 'function') {
+                            try { b.onEditableFocusChanged(bridgeToken, normalized); } catch (_) {}
+                        }
+                    }
+                    syncSelectionState();
                 }
 
                 window.addEventListener('focusin', function(ev) {
@@ -361,15 +504,30 @@ class WebKeyInjector(
                         clearTimeout(blurCheckTimer);
                         blurCheckTimer = 0;
                     }
-                    syncEditableFocus(isEditableOrTerminalElement(ev.target || document.activeElement));
+                    var targetEl = ev.target || document.activeElement;
+                    syncEditableFocusKind(getElementFocusKind(targetEl), targetEl);
                 }, true);
 
                 window.addEventListener('focusout', function() {
                     if (blurCheckTimer) clearTimeout(blurCheckTimer);
                     blurCheckTimer = setTimeout(function() {
                         blurCheckTimer = 0;
-                        syncEditableFocus(isEditableOrTerminalElement(document.activeElement));
+                        var active = document.activeElement;
+                        syncEditableFocusKind(getElementFocusKind(active), active);
                     }, 0);
+                }, true);
+
+                document.addEventListener('selectionchange', function() {
+                    syncSelectionState();
+                }, true);
+                window.addEventListener('keyup', function() {
+                    syncSelectionState();
+                }, true);
+                window.addEventListener('mouseup', function() {
+                    syncSelectionState();
+                }, true);
+                window.addEventListener('touchend', function() {
+                    setTimeout(syncSelectionState, 20);
                 }, true);
 
                 function fireKey(key, code, keyCode, ctrlKey, altKey, shiftKey, toWorkbench) {
@@ -483,9 +641,25 @@ class WebKeyInjector(
                     '>': { code: 'Period', keyCode: 190 }
                 };
 
-                // Intercept IME beforeinput when Ctrl or Alt is latched so mobile soft keyboards
-                // can invoke workbench/terminal chords like Ctrl+P, Ctrl+S, Ctrl+C seamlessly.
+                // Intercept IME beforeinput when Ctrl or Alt is latched OR when deleting with active selection / EditContext
                 window.addEventListener('beforeinput', function(ev) {
+                    var target = ev.target || document.activeElement;
+                    if (target && target.editContext && ev.inputType === 'deleteContentBackward') {
+                        var ec = target.editContext;
+                        var atLineStart = (ec.selectionStart || 0) === 0 && (ec.selectionEnd || 0) === 0;
+                        if (window.__vscAllSelected || atLineStart || computeSelectionActive()) {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                            window.__vscAllSelected = false;
+                            fireKey('Backspace', 'Backspace', 8, false, false, false, false);
+                            setTimeout(syncSelectionState, 10);
+                            return;
+                        }
+                    }
+                    if (window.__vscAllSelected && target && target.editContext && ev.inputType === 'insertText' && ev.data) {
+                        window.__vscAllSelected = false;
+                        fireKey('Backspace', 'Backspace', 8, false, false, false, false);
+                    }
                     if (!mods.ctrl && !mods.alt) return;
                     var data = ev.data;
                     if (!data || typeof data !== 'string' || data.length === 0) return;
@@ -507,6 +681,211 @@ class WebKeyInjector(
                     fireKey(keyOut, domCode, codeNum, useCtrl, useAlt, useShift, false);
                 }, true);
 
+                function resolveEditableTarget() {
+                    var active = document.activeElement;
+                    if (active && isEditableOrTerminalElement(active)) return active;
+                    if (lastEditableEl && lastEditableEl.isConnected && isEditableOrTerminalElement(lastEditableEl)) {
+                        try { lastEditableEl.focus({ preventScroll: true }); } catch (_) { try { lastEditableEl.focus(); } catch (_) {} }
+                        return lastEditableEl;
+                    }
+                    return document.querySelector('.monaco-editor .native-edit-context, .monaco-editor .inputarea, .xterm-helper-textarea');
+                }
+
+                function getPlainInputSelectionText(el) {
+                    if (!el || typeof el.selectionStart !== 'number' || typeof el.selectionEnd !== 'number') return '';
+                    return String(el.value || '').slice(el.selectionStart, el.selectionEnd);
+                }
+
+                function replacePlainInputSelection(el, text) {
+                    if (!el) return;
+                    var start = typeof el.selectionStart === 'number' ? el.selectionStart : (el.value || '').length;
+                    var end = typeof el.selectionEnd === 'number' ? el.selectionEnd : start;
+                    var val = String(el.value || '');
+                    el.value = val.slice(0, start) + text + val.slice(end);
+                    var nextPos = start + text.length;
+                    try { el.setSelectionRange(nextPos, nextPos); } catch (_) {}
+                    try {
+                        el.dispatchEvent(new InputEvent('input', { data: text, inputType: 'insertText', bubbles: true }));
+                    } catch (_) {
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+
+                function getMonacoEditorSelectionText(target) {
+                    try {
+                        if (target && target.editContext) {
+                            var ec = target.editContext;
+                            var s = ec.selectionStart || 0;
+                            var e = ec.selectionEnd || s;
+                            if (e > s && ec.text) {
+                                return ec.text.slice(Math.min(s, e), Math.max(s, e));
+                            }
+                        }
+                    } catch (_) {}
+                    try {
+                        var domSel = window.getSelection ? window.getSelection().toString() : '';
+                        if (domSel) return domSel;
+                    } catch (_) {}
+                    return '';
+                }
+
+                function performEditAction(action) {
+                    var target = resolveEditableTarget();
+                    if (!target) return false;
+                    var kind = getElementFocusKind(target);
+
+                    if (action === 'selectAll') {
+                        window.__vscAllSelected = true;
+                        if (kind === 'terminal') {
+                            if (window.__vscodiumTerminalActions && window.__vscodiumTerminalActions.selectAll) {
+                                window.__vscodiumTerminalActions.selectAll();
+                            }
+                            syncSelectionState(true);
+                            return true;
+                        }
+                        if (kind === 'monaco') {
+                            fireKey('a', 'KeyA', 65, true, false, false, false);
+                            syncSelectionState(true);
+                            return true;
+                        }
+                        if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
+                            try { target.select(); } catch (_) {}
+                            try { target.setSelectionRange(0, String(target.value || '').length); } catch (_) {}
+                            syncSelectionState(String(target.value || '').length > 0);
+                            return true;
+                        }
+                        try { document.execCommand('selectAll'); } catch (_) {}
+                        syncSelectionState(true);
+                        return true;
+                    }
+
+                    if (action === 'copy' || action === 'cut') {
+                        if (action === 'cut') window.__vscAllSelected = false;
+                        if (kind === 'terminal') {
+                            if (window.__vscodiumTerminalActions && window.__vscodiumTerminalActions.copy) {
+                                window.__vscodiumTerminalActions.copy();
+                            }
+                            syncSelectionState(false);
+                            return true;
+                        }
+                        if (kind === 'monaco') {
+                            var copyText = '';
+                            try {
+                                var dt = new DataTransfer();
+                                var ce = new ClipboardEvent(action, { bubbles: true, cancelable: true, clipboardData: dt });
+                                target.dispatchEvent(ce);
+                                copyText = dt.getData('text/plain') || '';
+                            } catch (_) {}
+                            if (!copyText) {
+                                copyText = getMonacoEditorSelectionText(target);
+                            }
+                            if (copyText && navigator.clipboard && navigator.clipboard.writeText) {
+                                try { navigator.clipboard.writeText(copyText); } catch (_) {}
+                            }
+                            if (action === 'copy' && !copyText) {
+                                fireKey('c', 'KeyC', 67, true, false, false, false);
+                            } else if (action === 'cut' && !copyText) {
+                                fireKey('x', 'KeyX', 88, true, false, false, false);
+                            }
+                            if (action === 'cut') syncSelectionState(false);
+                            return true;
+                        }
+                        if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
+                            var plainText = getPlainInputSelectionText(target);
+                            if (plainText && navigator.clipboard && navigator.clipboard.writeText) {
+                                try { navigator.clipboard.writeText(plainText); } catch (_) {}
+                            }
+                            if (action === 'cut' && plainText) {
+                                replacePlainInputSelection(target, '');
+                            }
+                            syncSelectionState(false);
+                            return true;
+                        }
+                        try { document.execCommand(action); } catch (_) {}
+                        syncSelectionState(false);
+                        return true;
+                    }
+
+                    if (action === 'paste' || action === 'pasteAsPlainText') {
+                        window.__vscAllSelected = false;
+                        if (!navigator.clipboard || typeof navigator.clipboard.readText !== 'function') {
+                            return false;
+                        }
+                        navigator.clipboard.readText().then(function(text) {
+                            if (typeof text !== 'string' || text.length === 0) return;
+                            var pasteTarget = resolveEditableTarget() || target;
+                            var pasteKind = getElementFocusKind(pasteTarget);
+                            if (pasteKind === 'terminal') {
+                                if (window.__vscodiumTerminalActions && window.__vscodiumTerminalActions.paste) {
+                                    window.__vscodiumTerminalActions.paste(text);
+                                }
+                                return;
+                            }
+                            if (pasteKind === 'monaco') {
+                                var handled = false;
+                                try {
+                                    var dt = new DataTransfer();
+                                    dt.setData('text/plain', text);
+                                    var pe = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+                                    pasteTarget.dispatchEvent(pe);
+                                    handled = true;
+                                } catch (_) {}
+                                if (!handled && pasteTarget.editContext) {
+                                    try {
+                                        var ec = pasteTarget.editContext;
+                                        var s = ec.selectionStart || 0;
+                                        var e = ec.selectionEnd || s;
+                                        var tue = new TextUpdateEvent('textupdate', {
+                                            text: text,
+                                            updateRangeStart: s,
+                                            updateRangeEnd: e,
+                                            selectionStart: s + text.length,
+                                            selectionEnd: s + text.length
+                                        });
+                                        ec.dispatchEvent(tue);
+                                    } catch (_) {}
+                                }
+                                syncSelectionState(false);
+                                return;
+                            }
+                            if (pasteTarget.tagName === 'INPUT' || pasteTarget.tagName === 'TEXTAREA') {
+                                replacePlainInputSelection(pasteTarget, text);
+                                syncSelectionState(false);
+                                return;
+                            }
+                            try { document.execCommand('insertText', false, text); } catch (_) {}
+                            syncSelectionState(false);
+                        }).catch(function() {});
+                        return true;
+                    }
+
+                    if (action === 'deleteSelection') {
+                        window.__vscAllSelected = false;
+                        if (kind === 'monaco' || kind === 'terminal') {
+                            fireKey('Backspace', 'Backspace', 8, false, false, false, false);
+                            setTimeout(syncSelectionState, 10);
+                            return true;
+                        }
+                        if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
+                            var s = typeof target.selectionStart === 'number' ? target.selectionStart : 0;
+                            var e = typeof target.selectionEnd === 'number' ? target.selectionEnd : s;
+                            if (e > s) {
+                                replacePlainInputSelection(target, '');
+                            } else if (s > 0) {
+                                var val = String(target.value || '');
+                                target.value = val.slice(0, s - 1) + val.slice(s);
+                                try { target.setSelectionRange(s - 1, s - 1); } catch (_) {}
+                                target.dispatchEvent(new Event('input', { bubbles: true }));
+                            }
+                            syncSelectionState(false);
+                            return true;
+                        }
+                    }
+
+                    return false;
+                }
+
                 window.__vscodiumKeys = {
                     setModifiers: function(c, a, s, cl, al, sl) {
                         mods.ctrl = !!c;
@@ -518,7 +897,10 @@ class WebKeyInjector(
                     },
                     getModifiers: function() { return Object.assign({}, mods); },
                     isEditableFocused: function() { return isEditableOrTerminalElement(document.activeElement); },
-                    dispatchKey: fireKey
+                    getFocusKind: function() { return getElementFocusKind(document.activeElement); },
+                    dispatchKey: fireKey,
+                    performEditAction: performEditAction,
+                    syncSelectionState: syncSelectionState
                 };
             })();
         """.trimIndent()

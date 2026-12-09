@@ -441,7 +441,8 @@ class InstanceActivity : ComponentActivity(),
             onReturnToHub = { runOnUiThread { showExitPromptSheet() } },
             onActiveFolderReport = { report -> handleActiveFolderReport(report) },
             onOpenExternalUrl = { url -> runOnUiThread { openExternalBrowserUrl(url) } },
-            onNativeExecError = { report -> runOnUiThread { showNativeExecErrorDialog(report) } }
+            onNativeExecError = { report -> runOnUiThread { showNativeExecErrorDialog(report) } },
+            onMissingDep = { report -> handleMissingDepRequest(report) }
         ).also { it.start(lifecycleScope) }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -863,6 +864,48 @@ class InstanceActivity : ComponentActivity(),
         ThemeColorHelper.styleAndShowHubDialog(builder, this)
     }
 
+    internal fun handleMissingDepRequest(report: FolderPickerIpc.MissingDepReport) {
+        if (!::instanceRecord.isInitialized) return
+        val paths = InstanceStore.resolvePaths(this, instanceRecord)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val outcome = try {
+                ExtensionDependencyManager.handleMissingDepRequest(
+                    context = applicationContext,
+                    paths = paths,
+                    report = report
+                )
+            } catch (e: Exception) {
+                ExtensionDependencyManager.MissingDepOutcome.Failed(
+                    report.module,
+                    e.message ?: "Dependency installation failed"
+                )
+            }
+            withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed) return@withContext
+                when (outcome) {
+                    is ExtensionDependencyManager.MissingDepOutcome.Installed -> {
+                        Toast.makeText(
+                            this@InstanceActivity,
+                            getString(R.string.ext_dep_installed_toast, outcome.packageName),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    is ExtensionDependencyManager.MissingDepOutcome.AlreadyPresent -> Unit
+                    is ExtensionDependencyManager.MissingDepOutcome.Unsupported -> {
+                        val builder = ThemeColorHelper.createHubAlertDialogBuilder(this@InstanceActivity)
+                            .setTitle(R.string.ext_dep_unsupported_title)
+                            .setMessage(outcome.message)
+                            .setPositiveButton(R.string.hub_action_ok, null)
+                        ThemeColorHelper.styleAndShowHubDialog(builder, this@InstanceActivity)
+                    }
+                    is ExtensionDependencyManager.MissingDepOutcome.Failed -> {
+                        Log.w(TAG, "Failed auto-installing ${outcome.packageName}: ${outcome.message}")
+                    }
+                }
+            }
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         touchAccessoryBar?.applyTheme(ThemeColorHelper.isNightMode(this))
@@ -917,6 +960,7 @@ class InstanceActivity : ComponentActivity(),
         bridgesInstalledForPort = 0
 
         val wv = EditorWebView(this).apply {
+            keyInjector = this@InstanceActivity.keyInjector
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             setBackgroundColor(ThemeColorHelper.getLastPageColor(this@InstanceActivity))
         }

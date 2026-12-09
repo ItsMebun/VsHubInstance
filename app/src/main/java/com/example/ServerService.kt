@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -393,6 +394,32 @@ class ServerService : Service() {
                             instance = updatedRecord,
                             userDataDir = dirs.userDataDir
                         )
+                        try {
+                            val openTarget = updatedRecord.resolveOpenTarget()
+                            val workspaceDir = when (openTarget?.kind) {
+                                ActiveFolder.Kind.FOLDER -> File(openTarget.path)
+                                ActiveFolder.Kind.WORKSPACE_FILE -> File(openTarget.path).parentFile
+                                null -> dirs.workspaceDir
+                            }
+                            ExtensionDependencyManager.reconcileExtensionDependencies(
+                                context = applicationContext,
+                                dirs = dirs,
+                                workspaceDir = workspaceDir
+                            ) { stageMsg, detail ->
+                                if (managed.generation.get() == gen) {
+                                    updateInstanceState(
+                                        instanceId,
+                                        gen,
+                                        ServerState.Installing(
+                                            message = stageMsg,
+                                            detail = detail
+                                        )
+                                    )
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Auto-dependency reconciliation skipped for ${updatedRecord.id}: ${e.message}")
+                        }
                     }
 
                     updateInstanceState(instanceId, gen, ServerState.Installing("Starting VSCodium"))

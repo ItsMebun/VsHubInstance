@@ -20,6 +20,7 @@ object ExtensionInstaller {
     private const val BUFFER_SIZE = 32 * 1024
     private const val REGISTRY_FILE = "extensions.json"
     private const val OBSOLETE_FILE = ".obsolete"
+    private const val MAX_RECURSIVE_DEPENDENCIES = 32
 
     enum class ReconcileDecision {
         RETRY,
@@ -129,10 +130,39 @@ object ExtensionInstaller {
         data class InstallTask(
             val manifestIndex: Int,
             val isAutoMigration: Boolean,
-            val preResolvedMeta: OpenVsxSearchResult? = null
+            val preResolvedMeta: OpenVsxSearchResult? = null,
+            val isAutoDependency: Boolean = false
         )
 
         val installTasks = mutableListOf<InstallTask>()
+        var autoDepAddedCount = 0
+
+        fun enqueueDeclaredDependencies(rawDepIds: Iterable<String>) {
+            for (rawDep in rawDepIds) {
+                if (autoDepAddedCount >= MAX_RECURSIVE_DEPENDENCIES) return
+                val baseDep = rawDep.trim().substringBefore('@').trim()
+                if (!OpenVsxClient.isValidExtensionId(baseDep)) continue
+                val depLower = baseDep.lowercase()
+                if (depLower.startsWith("vscode.")) continue
+                if (depLower in deletedLowerSet) continue
+                if (depLower in ExtensionSyncManager.BUNDLED_HELPER_IDS) continue
+                if (!seenLower.add(depLower)) continue
+                val newIdx = workingManifest.size
+                workingManifest.add(
+                    ManagedExtension(
+                        id = baseDep,
+                        name = baseDep,
+                        enabled = true
+                    )
+                )
+                workingPending[depLower] = true
+                autoDepAddedCount++
+                if (diskByLower[depLower] == null) {
+                    installTasks.add(InstallTask(newIdx, isAutoMigration = false, isAutoDependency = true))
+                }
+            }
+        }
+
         for (idx in workingManifest.indices) {
             val item = workingManifest[idx]
             val key = item.baseIdLower()
@@ -171,11 +201,25 @@ object ExtensionInstaller {
             }
         }
 
-        val totalToInstall = installTasks.size
-        for ((stepIdx, task) in installTasks.withIndex()) {
+        // Also seed missing extensionDependencies / extensionPack declared by already-installed enabled extensions
+        for (diskExt in onDisk) {
+            val diskKey = ExtensionSyncManager.baseIdLower(diskExt.id)
+            val enabledOverride = workingPending[diskKey]
+            val manifestEntry = workingManifest.firstOrNull { it.baseIdLower() == diskKey }
+            val isEnabled = enabledOverride ?: (manifestEntry?.enabled ?: diskExt.enabled)
+            if (isEnabled) {
+                enqueueDeclaredDependencies(readDeclaredExtensionDependencies(diskExt.folder))
+            }
+        }
+
+        var cursor = 0
+        while (cursor < installTasks.size) {
+            val task = installTasks[cursor]
+            val totalToInstall = installTasks.size
             val manifestIdx = task.manifestIndex
             val ext = workingManifest[manifestIdx]
-            val ordinal = stepIdx + 1
+            val ordinal = cursor + 1
+            cursor++
             var displayName = ext.name.ifBlank { ext.id }
             var doneOrSkipped = false
 
@@ -248,6 +292,10 @@ object ExtensionInstaller {
                         if (installedKey.isNotEmpty() && !workingPending.containsKey(installedKey)) {
                             workingPending[installedKey] = ext.enabled
                         }
+                        if (ext.enabled) {
+                            val pkgDeps = readDeclaredExtensionDependencies(installed.folder)
+                            enqueueDeclaredDependencies(meta.dependencies + meta.bundledExtensions + pkgDeps)
+                        }
                         doneOrSkipped = true
                     } finally {
                         if (vsixFile.exists()) vsixFile.delete()
@@ -255,8 +303,11 @@ object ExtensionInstaller {
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
-                    if (task.isAutoMigration) {
-                        Log.w(TAG, "Skipping auto-migration for ${ext.id}: ${e.message}")
+                    if (task.isAutoMigration || task.isAutoDependency) {
+                        Log.w(TAG, "Skipping auto-resolved dependency/migration for ${ext.id}: ${e.message}")
+                        if (task.isAutoDependency) {
+                            workingManifest[manifestIdx] = ext.copy(forceReinstall = false)
+                        }
                         doneOrSkipped = true
                     } else {
                         val ovxEx = e as? OpenVsxException
@@ -303,21 +354,27 @@ object ExtensionInstaller {
             }
         }
 
+        // Filter out auto-added dependency stubs that were never actually installed on disk
+        val cleanedFinalManifest = finalManifest.filter { item ->
+            refreshedByLower[item.baseIdLower()] != null ||
+                instance.effectiveManifest().any { it.baseIdLower() == item.baseIdLower() }
+        }
+
         val updatedRecord = if (persistToStore) {
             InstanceStore.updateExtensionState(
                 context = context,
                 id = instance.id,
-                manifest = finalManifest,
+                manifest = cleanedFinalManifest,
                 deletedExtensionIds = emptyList(),
                 pendingEnablementOverrides = workingPending
             ) ?: instance.copy(
-                extensionsManifest = finalManifest,
+                extensionsManifest = cleanedFinalManifest,
                 deletedExtensionIds = emptyList(),
                 pendingEnablementOverrides = workingPending
             )
         } else {
             instance.copy(
-                extensionsManifest = finalManifest,
+                extensionsManifest = cleanedFinalManifest,
                 deletedExtensionIds = emptyList(),
                 pendingEnablementOverrides = workingPending
             )
@@ -325,6 +382,28 @@ object ExtensionInstaller {
 
         onStage("Starting VSCodium", null, "")
         return ReconcileResult.Success(updatedRecord)
+    }
+
+    internal fun readDeclaredExtensionDependencies(extensionDir: File): List<String> {
+        val pkgFile = File(extensionDir, "package.json")
+        if (!pkgFile.exists() || !pkgFile.isFile) return emptyList()
+        return try {
+            val obj = JSONObject(pkgFile.readText(Charsets.UTF_8))
+            val out = mutableListOf<String>()
+            val seen = mutableSetOf<String>()
+            for (field in listOf("extensionDependencies", "extensionPack")) {
+                val arr = obj.optJSONArray(field) ?: continue
+                for (i in 0 until arr.length()) {
+                    val depId = arr.optString(i, "").trim().substringBefore('@').trim()
+                    if (OpenVsxClient.isValidExtensionId(depId) && seen.add(depId.lowercase())) {
+                        out.add(depId)
+                    }
+                }
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     private fun shouldProbeCompatibleMigration(diskExt: ExtensionSyncManager.DiskInstalledExtension): Boolean {

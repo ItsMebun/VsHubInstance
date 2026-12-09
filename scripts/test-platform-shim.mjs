@@ -281,6 +281,288 @@ test('pure JS shebang extension script executes normally without blocking', () =
   assert.equal(run.stdout, 'hello-pure-js');
 });
 
+test('Live Server and non-workbench HTTP servers are never intercepted by workbench HTML wrapper', async () => {
+  const shim = globalThis.__vscodiumPlatformShim;
+  assert.ok(shim && typeof shim.wrapRequestListener === 'function', 'wrapRequestListener must be exported');
+  assert.equal(typeof globalThis.__vscodiumIsWorkbenchMainProcess, 'function');
+  assert.equal(typeof globalThis.__vscodiumGetExpectedServerPort, 'function');
+
+  // Extension Host / forked child must NOT be classified as workbench main process
+  assert.equal(
+    globalThis.__vscodiumIsWorkbenchMainProcess(
+      ['node', '/out/bootstrap-fork.js'],
+      { VSCODE_ESM_ENTRYPOINT: 'vs/workbench/api/node/extensionHostProcess' }
+    ),
+    false
+  );
+  assert.equal(
+    globalThis.__vscodiumIsWorkbenchMainProcess(
+      ['node', '/out/server-main.js', '--host=127.0.0.1', '--port=13337'],
+      {}
+    ),
+    true
+  );
+
+  // Even if wrapRequestListener is called, non-workbench port (e.g. Live Server on 5500 vs workbench on 13337) passes through untouched
+  const origArgv = process.argv.slice();
+  const origPortEnv = process.env.VSCODIUM_PORT;
+  try {
+    process.argv = ['node', '/out/server-main.js', '--port=13337'];
+    delete process.env.VSCODIUM_PORT;
+    assert.equal(globalThis.__vscodiumGetExpectedServerPort(), 13337);
+
+    const reqHeaders = { 'accept-encoding': 'gzip, br', host: '127.0.0.1:5500' };
+    const req = {
+      method: 'GET',
+      url: '/index.html',
+      headers: reqHeaders,
+      socket: { localPort: 5500 }
+    };
+    let writtenBody = '';
+    const resHeaders = {};
+    const res = {
+      statusCode: 200,
+      setHeader(k, v) { resHeaders[k.toLowerCase()] = v; },
+      writeHead(code, hdrs) {
+        this.statusCode = code;
+        if (hdrs) Object.assign(resHeaders, hdrs);
+      },
+      write(chunk) { writtenBody += String(chunk); return true; },
+      end(chunk) { if (chunk) writtenBody += String(chunk); }
+    };
+
+    const rawLiveServerHtml = '<!DOCTYPE html><html><body><h1>Live Server</h1></body></html>';
+    const wrapped = shim.wrapRequestListener((r, rs) => {
+      rs.writeHead(200, { 'content-type': 'text/html', 'content-length': String(Buffer.byteLength(rawLiveServerHtml)) });
+      rs.end(rawLiveServerHtml);
+    });
+    wrapped(req, res);
+    assert.equal(req.headers['accept-encoding'], 'gzip, br', 'accept-encoding must not be stripped for Live Server');
+    assert.equal(writtenBody, rawLiveServerHtml, 'Live Server index.html must pass through completely untouched');
+    assert.equal(resHeaders['content-length'], String(Buffer.byteLength(rawLiveServerHtml)));
+  } finally {
+    process.argv = origArgv;
+    if (origPortEnv !== undefined) process.env.VSCODIUM_PORT = origPortEnv;
+  }
+});
+
+test('missing dependency IPC and child env inheritance work for CLI, Python, and Node', () => {
+  const reqFile = path.join(layout.ipcDir, 'missing-dep.req');
+  if (fs.existsSync(reqFile)) fs.unlinkSync(reqFile);
+
+  helpers.inspectCommandMissingDep({ code: 'ENOENT', message: 'spawn prettier ENOENT' }, 'prettier', [], '', { VSCODIUM_IPC_DIR: layout.ipcDir });
+  assert.ok(fs.existsSync(reqFile), 'missing-dep.req must be created for known pure CLI');
+  let payload = JSON.parse(fs.readFileSync(reqFile, 'utf8'));
+  assert.equal(payload.action, 'missingDep');
+  assert.equal(payload.kind, 'cli');
+  assert.equal(payload.module, 'prettier');
+
+  fs.unlinkSync(reqFile);
+  helpers.inspectCommandMissingDep(null, 'python3', ['-m', 'black'], "ModuleNotFoundError: No module named 'black.files'", { VSCODIUM_IPC_DIR: layout.ipcDir });
+  assert.ok(fs.existsSync(reqFile), 'missing-dep.req must be created for Python missing module');
+  payload = JSON.parse(fs.readFileSync(reqFile, 'utf8'));
+  assert.equal(payload.kind, 'python');
+  assert.equal(payload.module, 'black');
+
+  fs.unlinkSync(reqFile);
+  helpers.inspectCommandMissingDep(null, 'node', ['lint.js'], "Error: Cannot find module 'eslint/lib/api'", { VSCODIUM_IPC_DIR: layout.ipcDir });
+  assert.ok(fs.existsSync(reqFile), 'missing-dep.req must be created for Node missing package');
+  payload = JSON.parse(fs.readFileSync(reqFile, 'utf8'));
+  assert.equal(payload.kind, 'node');
+  assert.equal(payload.module, 'eslint');
+
+  // enrichChildEnv exposes VSCODIUM_DEPS_DIR, NODE_PATH, PYTHONPATH when dirs exist
+  const depsRoot = path.join(layout.homeDir, '.local', 'share', 'vscodium-deps');
+  const nodeDepsDir = path.join(depsRoot, 'node', 'node_modules');
+  const pyDepsDir = path.join(depsRoot, 'python');
+  fs.mkdirSync(nodeDepsDir, { recursive: true });
+  fs.mkdirSync(pyDepsDir, { recursive: true });
+  process.env.VSCODIUM_DEPS_DIR = depsRoot;
+  const childEnv = helpers.enrichChildEnv({});
+  assert.equal(childEnv.VSCODIUM_DEPS_DIR, depsRoot);
+  assert.ok(childEnv.NODE_PATH.includes(nodeDepsDir), 'NODE_PATH must include deps node_modules');
+  assert.ok(childEnv.PYTHONPATH.includes(pyDepsDir), 'PYTHONPATH must include deps python');
+});
+
+test('Agent Manager multi-pane layout stacks cleanly in 360px/412px portrait and resets in 800px landscape', async () => {
+  const patchPre = globalThis.__vscodiumPatchWebviewPreIndexHtml;
+  assert.equal(typeof patchPre, 'function');
+  const samplePreHtml = [
+    '<!DOCTYPE html><html><head>',
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'sha256-AAAA\';">',
+    '</head><body><script async type="module">',
+    'function toContentHtml(data){ return \'<!DOCTYPE html>\\n\' + newDocument.documentElement.outerHTML; }',
+    'unloadMonitor.onIframeLoaded(newFrame);',
+    '</script></body></html>'
+  ].join('\n');
+  const patchedPre = patchPre(samplePreHtml);
+  const fnIdx = patchedPre.indexOf('function __vscodiumAdaptMobileWebview(');
+  assert.ok(fnIdx > 0, '__vscodiumAdaptMobileWebview helper must be injected');
+  const endScriptIdx = patchedPre.indexOf('</script>', fnIdx);
+  const helperCode = patchedPre.slice(fnIdx, endScriptIdx);
+  const adaptFn = new Function(`${helperCode}; return __vscodiumAdaptMobileWebview;`)();
+
+  function makeMockDom(viewportW) {
+    const allEls = [];
+    class MockEl {
+      constructor(tag, { id = '', className = '', role = '', rect = null, text = '', style = {} } = {}) {
+        this.tagName = tag.toUpperCase();
+        this.id = id;
+        this.className = className;
+        this.attributes = {};
+        if (role) this.attributes.role = role;
+        this._rect = rect || { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+        this.textContent = text;
+        this.children = [];
+        this.parentElement = null;
+        this.isConnected = true;
+        this.scrollWidth = 0;
+        this.clientWidth = 0;
+        this._styleMap = Object.assign({ display: 'block', visibility: 'visible', flexDirection: 'row', color: 'rgb(200,200,200)' }, style);
+        this.style = {
+          setProperty: (k, v) => { this._styleMap[k] = v; },
+          textContent: ''
+        };
+        allEls.push(this);
+      }
+      appendChild(ch) {
+        ch.parentElement = this;
+        this.children.push(ch);
+        return ch;
+      }
+      setAttribute(k, v) {
+        if (k === 'id') this.id = v;
+        this.attributes[k] = String(v);
+      }
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; }
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k); }
+      removeAttribute(k) { delete this.attributes[k]; }
+      getBoundingClientRect() { return this._rect; }
+      closest() { return null; }
+      contains(other) {
+        let cur = other;
+        while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+        return false;
+      }
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+      querySelectorAll(sel) {
+        const tokens = sel.split(',').map((s) => s.trim()).filter(Boolean);
+        return allEls.filter((el) => {
+          if (!this.contains(el) && el !== this) return false;
+          return tokens.some((t) => {
+            if (t === 'textarea') return el.tagName === 'TEXTAREA';
+            if (t === 'div') return el.tagName === 'DIV';
+            if (t === 'section') return el.tagName === 'SECTION';
+            if (t === 'main') return el.tagName === 'MAIN';
+            if (t === 'article') return el.tagName === 'ARTICLE';
+            if (t === 'header') return el.tagName === 'HEADER';
+            if (t === 'nav') return el.tagName === 'NAV';
+            if (t === 'footer') return el.tagName === 'FOOTER';
+            if (t === 'button') return el.tagName === 'BUTTON';
+            if (t === '[role="toolbar"]') return el.attributes.role === 'toolbar';
+            if (t === '[role="button"]') return el.attributes.role === 'button';
+            if (t === '[role="tab"]') return el.attributes.role === 'tab';
+            if (t.startsWith('[') && t.endsWith(']')) {
+              const attr = t.slice(1, -1);
+              return Object.prototype.hasOwnProperty.call(el.attributes, attr);
+            }
+            return false;
+          });
+        });
+      }
+    }
+
+    const docEl = new MockEl('html');
+    const head = new MockEl('head');
+    const body = new MockEl('body');
+    docEl.appendChild(head);
+    docEl.appendChild(body);
+
+    const outerSplit = new MockEl('div', {
+      style: { display: 'flex', flexDirection: 'row' },
+      rect: { left: 0, top: 0, right: viewportW, bottom: 700, width: viewportW, height: 700 }
+    });
+    const projectsPane = new MockEl('aside', {
+      text: 'PROJECTS local main New project',
+      rect: { left: 0, top: 40, right: Math.round(viewportW * 0.45), bottom: 700, width: Math.round(viewportW * 0.45), height: 660 }
+    });
+    const outerSash = new MockEl('div', {
+      role: 'separator',
+      rect: { left: Math.round(viewportW * 0.45), top: 40, right: Math.round(viewportW * 0.45) + 4, bottom: 700, width: 4, height: 660 }
+    });
+    const rightWorkspace = new MockEl('div', {
+      style: { display: 'flex', flexDirection: 'row' },
+      rect: { left: Math.round(viewportW * 0.45) + 4, top: 40, right: viewportW, bottom: 700, width: Math.round(viewportW * 0.55) - 4, height: 660 }
+    });
+    const sessionPane = new MockEl('div', {
+      rect: { left: Math.round(viewportW * 0.45) + 4, top: 40, right: Math.round(viewportW * 0.72), bottom: 700, width: 110, height: 660 }
+    });
+    const textarea = new MockEl('textarea', {
+      rect: { left: Math.round(viewportW * 0.45) + 12, top: 580, right: Math.round(viewportW * 0.7), bottom: 640, width: 90, height: 60 }
+    });
+    const composerBar = new MockEl('div', {
+      style: { display: 'flex', flexDirection: 'row' },
+      rect: { left: Math.round(viewportW * 0.45) + 8, top: 645, right: Math.round(viewportW * 0.7), bottom: 685, width: 95, height: 40 }
+    });
+    composerBar.scrollWidth = 220;
+    composerBar.clientWidth = 95;
+    composerBar.appendChild(new MockEl('button', { text: 'Code' }));
+    composerBar.appendChild(new MockEl('button', { text: 'Send' }));
+    sessionPane.appendChild(textarea);
+    sessionPane.appendChild(composerBar);
+
+    const diffPane = new MockEl('div', {
+      text: 'Branch Added +9 -0 untracked',
+      rect: { left: Math.round(viewportW * 0.72), top: 40, right: viewportW, bottom: 700, width: 110, height: 660 }
+    });
+
+    rightWorkspace.appendChild(sessionPane);
+    rightWorkspace.appendChild(diffPane);
+    outerSplit.appendChild(projectsPane);
+    outerSplit.appendChild(outerSash);
+    outerSplit.appendChild(rightWorkspace);
+    body.appendChild(outerSplit);
+
+    const doc = {
+      documentElement: docEl,
+      head,
+      body,
+      createElement: (tag) => new MockEl(tag),
+      getElementById: (id) => allEls.find((e) => e.id === id) || null,
+      querySelector: (sel) => docEl.querySelector(sel),
+      querySelectorAll: (sel) => docEl.querySelectorAll(sel)
+    };
+    const win = {
+      innerWidth: viewportW,
+      getComputedStyle: (el) => Object.assign({ getPropertyValue: (p) => el._styleMap[p] || '' }, el._styleMap),
+      addEventListener: () => {}
+    };
+    return { doc, win, docEl, outerSplit, projectsPane, outerSash, rightWorkspace, sessionPane, diffPane, composerBar };
+  }
+
+  for (const width of [360, 412]) {
+    const m = makeMockDom(width);
+    adaptFn(m.doc, m.win);
+    assert.equal(m.docEl.getAttribute('data-vsc-has-stack'), 'true', `has-stack set at ${width}px`);
+    assert.equal(m.outerSplit.getAttribute('data-vsc-webview-stack'), 'true', `outer split stacked at ${width}px`);
+    assert.equal(m.outerSash.getAttribute('data-vsc-webview-splitter'), 'true', `splitter hidden at ${width}px`);
+    assert.equal(m.projectsPane.getAttribute('data-vsc-webview-sidepane'), 'true', `PROJECTS marked sidepane at ${width}px`);
+    assert.equal(m.rightWorkspace.getAttribute('data-vsc-webview-mainpane'), 'true', `rightWorkspace marked mainpane at ${width}px`);
+    assert.equal(m.rightWorkspace.getAttribute('data-vsc-webview-stack'), 'true', `inner split stacked at ${width}px`);
+    assert.equal(m.sessionPane.getAttribute('data-vsc-webview-mainpane'), 'true', `sessionPane marked mainpane at ${width}px`);
+    assert.equal(m.diffPane.getAttribute('data-vsc-webview-sidepane'), 'true', `diffPane marked sidepane at ${width}px`);
+    assert.equal(m.composerBar.getAttribute('data-vsc-webview-wrap-bar'), 'true', `bottom composerBar wrapped even with top>160 at ${width}px`);
+  }
+
+  // Landscape (> 640px) clears all mobile stack attributes
+  const land = makeMockDom(800);
+  land.outerSplit.setAttribute('data-vsc-webview-stack', 'true');
+  adaptFn(land.doc, land.win);
+  assert.equal(land.docEl.getAttribute('data-vsc-has-stack'), null, 'landscape must clear data-vsc-has-stack');
+  assert.equal(land.outerSplit.getAttribute('data-vsc-webview-stack'), null, 'landscape must clear data-vsc-webview-stack');
+  assert.equal(land.composerBar.getAttribute('data-vsc-webview-wrap-bar'), null, 'landscape must clear wrap-bar');
+});
+
 test.after(() => {
   fs.rmSync(layout.root, { recursive: true, force: true });
 });

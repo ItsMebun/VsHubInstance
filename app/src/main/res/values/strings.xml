@@ -118,6 +118,8 @@
 
     <string name="native_exec_error_title">Incompatible native binary blocked</string>
     <string name="native_exec_error_copy">Copy details</string>
+    <string name="ext_dep_installed_toast">Installed dependency: %1$s</string>
+    <string name="ext_dep_unsupported_title">Dependency requires native binary</string>
 
     <string name="exit_prompt_title">Leave %1$s?</string>
     <string name="exit_prompt_message">It keeps running in the background.</string>

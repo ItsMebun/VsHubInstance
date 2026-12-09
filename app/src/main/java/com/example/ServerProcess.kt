@@ -347,6 +347,12 @@ class ServerProcess(
             env["VSCODIUM_NATIVE_LIB_DIR"] = nativeLibDir
             env["VSCODIUM_TOOLS_DIR"] = dirs.toolsDir.absolutePath
             env["VSCODIUM_TOOLS_BIN"] = dirs.toolsBinDir.absolutePath
+            val depsRoot = ExtensionDependencyManager.depsRootDir(dirs.homeDir).apply { mkdirs() }
+            val depsNodeModules = ExtensionDependencyManager.nodeModulesDir(dirs.homeDir).apply { mkdirs() }
+            val depsPythonDir = ExtensionDependencyManager.pythonDepsDir(dirs.homeDir).apply { mkdirs() }
+            env["VSCODIUM_DEPS_DIR"] = depsRoot.absolutePath
+            env["NODE_PATH"] = prependPathValue(env["NODE_PATH"], depsNodeModules.absolutePath)
+            env["PYTHONPATH"] = prependPathValue(env["PYTHONPATH"], depsPythonDir.absolutePath)
 
             val pythonLibDir = File(dirs.toolsDir, "lib/python3.14")
             val pythonBinary = File(nativeLibDir, "libt_python3.so")
@@ -411,9 +417,16 @@ class ServerProcess(
                     "open-url.req",
                     "open-url.req.tmp",
                     "native-exec-error.req",
-                    "native-exec-error.req.tmp"
+                    "native-exec-error.req.tmp",
+                    "missing-dep.req",
+                    "missing-dep.req.tmp"
                 ).forEach { name -> File(dirs.ipcDir, name).delete() }
             } catch (_: Exception) {}
+        }
+
+        private fun prependPathValue(existing: String?, prefix: String): String {
+            val parts = existing.orEmpty().split(File.pathSeparator).filter { it.isNotBlank() && it != prefix }
+            return (listOf(prefix) + parts).joinToString(File.pathSeparator)
         }
     }
 

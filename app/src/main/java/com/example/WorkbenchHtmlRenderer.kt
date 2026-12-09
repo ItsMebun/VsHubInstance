@@ -1,23 +1,176 @@
 package com.example
 
 import android.content.Context
+import android.view.KeyEvent
+import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputConnectionWrapper
 import android.webkit.WebView
 
 import androidx.compose.ui.graphics.toArgb
 
 /**
  * Custom WebView ensuring Android software keyboard doesn't take over full-screen
- * extract UI in landscape orientation, maintaining smooth code editing flow.
+ * extract UI in landscape orientation, trapping DPAD focus during active editing,
+ * and routing IME context actions (Select All, Copy, Cut, Paste, Delete, Arrows) cleanly.
  */
-class EditorWebView(context: Context) : WebView(context) {
+open class EditorWebView(context: Context) : WebView(context) {
+    var keyInjector: WebKeyInjector? = null
+
+    override fun focusSearch(direction: Int): View? {
+        if (keyInjector?.isEditableOrTerminalFocused == true) {
+            return this
+        }
+        return super.focusSearch(direction)
+    }
+
+    override fun focusSearch(focused: View?, direction: Int): View? {
+        if (keyInjector?.isEditableOrTerminalFocused == true) {
+            return this
+        }
+        return super.focusSearch(focused, direction)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (handleImeKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    internal fun handleImeKeyEvent(event: KeyEvent): Boolean {
+        val injector = keyInjector ?: return false
+        val kind = injector.focusKind
+        if (kind != WebKeyInjector.FocusKind.MONACO && kind != WebKeyInjector.FocusKind.TERMINAL) {
+            return false
+        }
+
+        val ctrl = event.isCtrlPressed
+        val alt = event.isAltPressed
+        val shift = event.isShiftPressed
+
+        if (ctrl && !alt) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_A -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) injector.dispatchEditAction(this, "selectAll")
+                    return true
+                }
+                KeyEvent.KEYCODE_C -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) injector.dispatchEditAction(this, "copy")
+                    return true
+                }
+                KeyEvent.KEYCODE_X -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) injector.dispatchEditAction(this, "cut")
+                    return true
+                }
+                KeyEvent.KEYCODE_V -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) injector.dispatchEditAction(this, "paste")
+                    return true
+                }
+            }
+        }
+
+        val mapped = when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT -> Triple("ArrowLeft", "ArrowLeft", 37)
+            KeyEvent.KEYCODE_DPAD_UP -> Triple("ArrowUp", "ArrowUp", 38)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> Triple("ArrowRight", "ArrowRight", 39)
+            KeyEvent.KEYCODE_DPAD_DOWN -> Triple("ArrowDown", "ArrowDown", 40)
+            KeyEvent.KEYCODE_MOVE_HOME -> Triple("Home", "Home", 36)
+            KeyEvent.KEYCODE_MOVE_END -> Triple("End", "End", 35)
+            KeyEvent.KEYCODE_PAGE_UP -> Triple("PageUp", "PageUp", 33)
+            KeyEvent.KEYCODE_PAGE_DOWN -> Triple("PageDown", "PageDown", 34)
+            KeyEvent.KEYCODE_DEL -> Triple("Backspace", "Backspace", 8)
+            KeyEvent.KEYCODE_FORWARD_DEL -> Triple("Delete", "Delete", 46)
+            else -> null
+        } ?: return false
+
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            if (event.keyCode == KeyEvent.KEYCODE_DEL && injector.hasEditorSelection) {
+                injector.dispatchEditAction(this, "deleteSelection")
+            } else {
+                injector.dispatchRawKey(
+                    webView = this,
+                    key = mapped.first,
+                    domCode = mapped.second,
+                    keyCode = mapped.third,
+                    ctrl = ctrl,
+                    alt = alt,
+                    shift = shift
+                )
+            }
+        }
+        return true
+    }
+
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         val ic = super.onCreateInputConnection(outAttrs)
         outAttrs.imeOptions = outAttrs.imeOptions or
             EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN
-        return ic
+        if (ic == null) return null
+
+        return object : InputConnectionWrapper(ic, true) {
+            override fun performContextMenuAction(id: Int): Boolean {
+                val injector = keyInjector
+                if (injector != null) {
+                    val action = when (id) {
+                        android.R.id.selectAll -> "selectAll"
+                        android.R.id.copy -> "copy"
+                        android.R.id.cut -> "cut"
+                        android.R.id.paste -> "paste"
+                        android.R.id.pasteAsPlainText -> "pasteAsPlainText"
+                        else -> null
+                    }
+                    if (action != null) {
+                        injector.dispatchEditAction(this@EditorWebView, action)
+                        return true
+                    }
+                }
+                return super.performContextMenuAction(id)
+            }
+
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (handleImeKeyEvent(event)) {
+                    return true
+                }
+                return super.sendKeyEvent(event)
+            }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                if (interceptDeleteSurrounding(beforeLength, afterLength)) {
+                    return true
+                }
+                return super.deleteSurroundingText(beforeLength, afterLength)
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                if (interceptDeleteSurrounding(beforeLength, afterLength)) {
+                    return true
+                }
+                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+            }
+
+            private fun interceptDeleteSurrounding(beforeLength: Int, afterLength: Int): Boolean {
+                val injector = keyInjector ?: return false
+                val kind = injector.focusKind
+                if (kind != WebKeyInjector.FocusKind.MONACO && kind != WebKeyInjector.FocusKind.TERMINAL) {
+                    return false
+                }
+                if (injector.hasEditorSelection && (beforeLength > 0 || afterLength > 0)) {
+                    injector.dispatchEditAction(this@EditorWebView, "deleteSelection")
+                    return true
+                }
+                if (beforeLength > 0 && afterLength == 0) {
+                    val textBefore = try { ic.getTextBeforeCursor(1, 0) } catch (_: Exception) { null }
+                    if (kind == WebKeyInjector.FocusKind.TERMINAL || textBefore.isNullOrEmpty()) {
+                        injector.dispatchRawKey(this@EditorWebView, "Backspace", "Backspace", 8)
+                        return true
+                    }
+                }
+                return false
+            }
+        }
     }
 }
 

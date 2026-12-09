@@ -253,6 +253,9 @@
     'VSCODIUM_NATIVE_LIB_DIR',
     'VSCODIUM_TOOLS_DIR',
     'VSCODIUM_TOOLS_BIN',
+    'VSCODIUM_DEPS_DIR',
+    'NODE_PATH',
+    'PYTHONPATH',
     'VSCODIUM_GLIBC_LIB_DIR',
     'VSCODIUM_GLIBC_LD',
     'VSCODIUM_FALLBACK_FUNCS',
@@ -291,9 +294,16 @@
     'ENV'
   ];
 
+  function prependEnvPathEntries(existingValue, extraEntries) {
+    const currentParts = String(existingValue || '').split(path.delimiter).filter(Boolean);
+    const missing = extraEntries.filter((p) => p && !currentParts.includes(p));
+    if (missing.length === 0) return existingValue || '';
+    return missing.concat(currentParts).join(path.delimiter);
+  }
+
   function enrichChildEnv(optsEnv) {
     // Preserve caller-supplied env (never re-injecting stripped NODE_OPTIONS into children/pty shells),
-    // while ensuring Android runtime PATH, TLS, DNS, glibc, and Python/uv environment variables survive.
+    // while ensuring Android runtime PATH, TLS, DNS, glibc, deps, and Python/uv environment variables survive.
     const nextEnv = (optsEnv && typeof optsEnv === 'object')
       ? Object.assign({}, optsEnv)
       : Object.assign({}, process.env);
@@ -310,11 +320,24 @@
     if (homeDir) prefixEntries.push(path.join(homeDir, '.local', 'bin'));
     if (toolsBin) prefixEntries.push(toolsBin);
     if (prefixEntries.length > 0) {
-      const currentParts = (nextEnv.PATH || '').split(path.delimiter).filter(Boolean);
-      const missing = prefixEntries.filter((p) => p && !currentParts.includes(p));
-      if (missing.length > 0) {
-        nextEnv.PATH = missing.concat(currentParts).join(path.delimiter);
-      }
+      nextEnv.PATH = prependEnvPathEntries(nextEnv.PATH, prefixEntries);
+    }
+
+    const depsRoot = nextEnv.VSCODIUM_DEPS_DIR ||
+      (homeDir ? path.join(homeDir, '.local', 'share', 'vscodium-deps') : '');
+    if (depsRoot) {
+      const nodeDepsDir = path.join(depsRoot, 'node', 'node_modules');
+      const pyDepsDir = path.join(depsRoot, 'python');
+      try {
+        if (fs.existsSync(nodeDepsDir)) {
+          nextEnv.NODE_PATH = prependEnvPathEntries(nextEnv.NODE_PATH, [nodeDepsDir]);
+        }
+      } catch (_) {}
+      try {
+        if (fs.existsSync(pyDepsDir)) {
+          nextEnv.PYTHONPATH = prependEnvPathEntries(nextEnv.PYTHONPATH, [pyDepsDir]);
+        }
+      } catch (_) {}
     }
 
     const resolvedShell = resolveAndroidShell(nextEnv.SHELL);
@@ -1058,6 +1081,86 @@
         return true;
       } catch (_) {
         return false;
+      }
+    }
+
+    const recentMissingDepIpc = new Map();
+    const KNOWN_PURE_CLI_TOOLS = new Set([
+      'eslint', 'prettier', 'tsc', 'typescript', 'pyright', 'ruff', 'black',
+      'isort', 'flake8', 'pylint', 'autopep8', 'mypy', 'live-server',
+      'http-server', 'nodemon', 'tsx', 'ts-node', 'yaml-language-server',
+      'bash-language-server', 'vscode-json-languageserver', 'stylelint', 'svgo'
+    ]);
+
+    function normalizeNodePackageName(rawSpec) {
+      if (typeof rawSpec !== 'string') return null;
+      const spec = rawSpec.trim();
+      if (!spec || spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../') ||
+          spec.startsWith('/') || spec.startsWith('node:') || spec === 'vscode' || spec.includes('\0')) {
+        return null;
+      }
+      if (spec.startsWith('@')) {
+        const parts = spec.split('/');
+        return (parts.length >= 2 && parts[1]) ? (parts[0] + '/' + parts[1]) : null;
+      }
+      return spec.split('/')[0] || null;
+    }
+
+    function emitMissingDepIpc(kind, moduleName, extra, envObj) {
+      if (!moduleName || typeof moduleName !== 'string') return false;
+      const cleanName = moduleName.trim();
+      if (!cleanName) return false;
+      const ipcDir = (envObj && envObj.VSCODIUM_IPC_DIR) || process.env.VSCODIUM_IPC_DIR;
+      if (!ipcDir) return false;
+      const cleanKind = String(kind || 'node').trim().toLowerCase();
+      const dedupeKey = cleanKind + ':' + cleanName.toLowerCase();
+      const now = Date.now();
+      const prevAt = recentMissingDepIpc.get(dedupeKey) || 0;
+      if (now - prevAt < 15000) return false;
+      recentMissingDepIpc.set(dedupeKey, now);
+      if (recentMissingDepIpc.size > 64) {
+        recentMissingDepIpc.clear();
+        recentMissingDepIpc.set(dedupeKey, now);
+      }
+      try {
+        if (!fs.existsSync(ipcDir)) fs.mkdirSync(ipcDir, { recursive: true });
+        const reqPath = path.join(ipcDir, 'missing-dep.req');
+        const tmpPath = path.join(ipcDir, 'missing-dep.req.tmp');
+        const payload = JSON.stringify({
+          id: now + '_' + Math.random().toString(16).slice(2, 10),
+          action: 'missingDep',
+          kind: cleanKind,
+          module: cleanName,
+          extensionId: (extra && extra.extensionId) || '',
+          command: (extra && extra.command) || '',
+          detail: (extra && extra.detail) || ''
+        });
+        fs.writeFileSync(tmpPath, payload, 'utf8');
+        fs.renameSync(tmpPath, reqPath);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function inspectCommandMissingDep(err, file, args, stderrStr, envObj) {
+      const cmdStr = typeof file === 'string' ? file : '';
+      const base = path.basename(cmdStr);
+      if (err && err.code === 'ENOENT' && cmdStr && !cmdStr.includes('/') && KNOWN_PURE_CLI_TOOLS.has(base)) {
+        emitMissingDepIpc('cli', base, { command: cmdStr, detail: String(err.message || '') }, envObj);
+      }
+      if (typeof stderrStr === 'string' && stderrStr) {
+        const pyMatch = stderrStr.match(/No module named ['"]([A-Za-z0-9_.\-]+)['"]/);
+        if (pyMatch && pyMatch[1]) {
+          emitMissingDepIpc('python', pyMatch[1].split('.')[0], { command: cmdStr, detail: stderrStr.slice(0, 200) }, envObj);
+        }
+        const jsMatch = stderrStr.match(/Cannot find module ['"]([^'"]+)['"]/);
+        if (jsMatch && jsMatch[1]) {
+          const pkg = normalizeNodePackageName(jsMatch[1]);
+          if (pkg) {
+            emitMissingDepIpc('node', pkg, { command: cmdStr, detail: stderrStr.slice(0, 200) }, envObj);
+          }
+        }
       }
     }
 
@@ -1824,6 +1927,19 @@
           return createBlockedChildEmitter(blockErr, null);
         }
         const child = origSpawn.call(this, res.file, res.args, res.options);
+        if (child && typeof child.on === 'function') {
+          child.on('error', function(err) {
+            inspectCommandMissingDep(err, file, resolvedArgs, '', res.options && res.options.env);
+          });
+          if (child.stderr && typeof child.stderr.on === 'function') {
+            child.stderr.on('data', function(chunk) {
+              const s = chunk ? chunk.toString('utf8') : '';
+              if (s.includes('No module named') || s.includes('Cannot find module')) {
+                inspectCommandMissingDep(null, file, resolvedArgs, s, res.options && res.options.env);
+              }
+            });
+          }
+        }
         return attachTrampolineDiagnostics(child, res.diag, file);
       };
 
@@ -1855,6 +1971,9 @@
         const wrappedCb = typeof cb === 'function'
           ? function(err, stdout, stderr) {
               if (err && res.diag) err = enrichSpawnError(err, res.diag, file);
+              if (err || stderr) {
+                inspectCommandMissingDep(err, file, a, stderr ? String(stderr) : '', res.options && res.options.env);
+              }
               return cb.call(this, err, stdout, stderr);
             }
           : undefined;
@@ -1892,6 +2011,15 @@
         if (out && out.error && res.diag) {
           out.error = enrichSpawnError(out.error, res.diag, file);
         }
+        if (out && (out.error || (out.stderr && out.stderr.length > 0))) {
+          inspectCommandMissingDep(
+            out.error,
+            file,
+            a,
+            out.stderr ? out.stderr.toString('utf8') : '',
+            res.options && res.options.env
+          );
+        }
         return out;
       };
 
@@ -1915,6 +2043,13 @@
           return origExecFileSync.call(this, res.file, res.args, res.options);
         } catch (err) {
           if (res.diag) enrichSpawnError(err, res.diag, file);
+          inspectCommandMissingDep(
+            err,
+            file,
+            a,
+            err && err.stderr ? err.stderr.toString('utf8') : '',
+            res.options && res.options.env
+          );
           throw err;
         }
       };
@@ -1950,6 +2085,9 @@
           classifyNativeBinaryCompat,
           buildNativeBlockError,
           emitNativeExecErrorIpc,
+          emitMissingDepIpc,
+          inspectCommandMissingDep,
+          normalizeNodePackageName,
           compareDottedVersions,
           resolveSpawnInvocation,
           enrichSpawnError,
@@ -2027,7 +2165,20 @@
           }
         }
 
-        const exports = origLoad.apply(this, arguments);
+        let exports;
+        try {
+          exports = origLoad.apply(this, arguments);
+        } catch (loadErr) {
+          if (loadErr && (loadErr.code === 'MODULE_NOT_FOUND' || loadErr.code === 'ERR_MODULE_NOT_FOUND') &&
+              parent && typeof parent.filename === 'string' && isAppDataPath(parent.filename)) {
+            const extId = extractExtensionIdFromPath(parent.filename);
+            const pkgName = normalizeNodePackageName(request);
+            if (extId && pkgName && !(Module.builtinModules && Module.builtinModules.includes(pkgName))) {
+              emitMissingDepIpc('node', pkgName, { extensionId: extId, detail: String(loadErr.message || '') });
+            }
+          }
+          throw loadErr;
+        }
 
         if (typeof request === 'string' &&
             (request === 'node-pty' || request.endsWith('/node-pty') || request.endsWith('/node-pty/lib/index.js')) &&
@@ -2379,10 +2530,13 @@
           '  max-height: none !important;',
           '  overflow: visible !important;',
           '  row-gap: 4px !important;',
-          '  column-gap: 4px !important;',
+          '  column-gap: 6px !important;',
+          '  max-width: 100% !important;',
+          '  min-width: 0 !important;',
           '}',
           '@media (max-width: 640px) {',
           '  body { padding-left: 12px !important; padding-right: 12px !important; }',
+          '  html[data-vsc-has-stack="true"] body { padding-left: 4px !important; padding-right: 4px !important; }',
           '  input, select, textarea, button { max-width: 100%; box-sizing: border-box; }',
           '  [data-vsc-webview-split="true"] {',
           '    display: flex !important; flex-direction: column !important;',
@@ -2406,6 +2560,37 @@
           '    min-width: 0 !important; flex: 1 1 auto !important;',
           '    overflow-y: auto !important; overflow-x: hidden !important;',
           '    height: auto !important; min-height: 0 !important;',
+          '  }',
+          '  [data-vsc-webview-stack="true"] {',
+          '    display: flex !important; flex-direction: column !important;',
+          '    width: 100% !important; max-width: 100% !important;',
+          '    min-width: 0 !important; min-height: 0 !important;',
+          '    align-items: stretch !important; justify-content: flex-start !important;',
+          '    overflow-y: auto !important; overflow-x: hidden !important;',
+          '  }',
+          '  [data-vsc-webview-splitter="true"] {',
+          '    display: none !important; width: 0 !important; height: 0 !important; flex: 0 0 0 !important;',
+          '  }',
+          '  [data-vsc-webview-sidepane="true"] {',
+          '    width: 100% !important; max-width: 100% !important; min-width: 0 !important;',
+          '    flex: 0 0 auto !important; height: auto !important; max-height: 36vh !important;',
+          '    overflow-y: auto !important; overflow-x: hidden !important;',
+          '    border-right: none !important;',
+          '    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.25)) !important;',
+          '  }',
+          '  [data-vsc-webview-mainpane="true"] {',
+          '    width: 100% !important; max-width: 100% !important; min-width: 0 !important;',
+          '    flex: 1 1 auto !important; height: auto !important; min-height: 200px !important;',
+          '    overflow-y: auto !important; overflow-x: hidden !important;',
+          '  }',
+          '  html[data-vsc-has-stack="true"] [data-vsc-webview-mainpane="true"] p,',
+          '  html[data-vsc-has-stack="true"] [data-vsc-webview-mainpane="true"] li,',
+          '  html[data-vsc-has-stack="true"] [data-vsc-webview-mainpane="true"] blockquote {',
+          '    min-width: 0 !important; max-width: 100% !important;',
+          '    overflow-wrap: anywhere !important; word-break: break-word !important;',
+          '  }',
+          '  html[data-vsc-has-stack="true"] [data-vsc-webview-mainpane="true"] textarea {',
+          '    width: 100% !important; min-width: 0 !important;',
           '  }',
           '  [data-vsc-compact-btn="true"] { white-space: nowrap !important; flex-shrink: 0 !important; }',
           '}',
@@ -2591,61 +2776,147 @@ function __vscodiumAdaptMobileWebview(doc, win) {
         }
       } catch (_) {}
     };
+    var isSplitterChild = function(el, rect) {
+      if (!el || !rect) return false;
+      var role = el.getAttribute ? (el.getAttribute('role') || '') : '';
+      var cls = String(el.className || '');
+      if (role === 'separator' && rect.width <= 24) return true;
+      if (rect.width > 0 && rect.width <= 16 && rect.height >= 40) return true;
+      if (/resiz|sash|divider|splitter/i.test(cls) && rect.width <= 20 && rect.height >= 24) return true;
+      return false;
+    };
+    var scorePrimaryPane = function(el) {
+      if (!el || !el.querySelectorAll) return 0;
+      var s = 0;
+      if (el.querySelector('textarea')) s += 80;
+      if (el.querySelector('[contenteditable="true"]')) s += 40;
+      var inputs = el.querySelectorAll('input[type="text"], input:not([type])');
+      if (inputs.length > 0) s += 15;
+      var txt = (el.textContent || '').trim();
+      if (el.tagName === 'ASIDE' || el.tagName === 'NAV') s -= 30;
+      if (/^PROJECTS\\b/i.test(txt)) s -= 25;
+      if (el.querySelector('diffs-container, [data-diffs], [data-diff]')) s -= 10;
+      var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (r && r.height > 200) s += Math.min(20, Math.round(r.height / 40));
+      return s;
+    };
+    var isPureCompactNavPane = function(el) {
+      if (!el || !el.querySelectorAll) return false;
+      if (el.querySelector('textarea, pre, diffs-container, [data-diff]')) return false;
+      var navControls = el.querySelectorAll('[role="tab"], [role="tablist"], nav, a, [class*="nav" i], [class*="tab" i]');
+      if (navControls.length < 2) return false;
+      var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (r && r.height > 320 && el.querySelectorAll('button, a, div').length > 24) return false;
+      return true;
+    };
     var runLayoutAdapt = function() {
       try {
         var vw = (win && win.innerWidth) || (doc.documentElement && doc.documentElement.clientWidth) || 0;
-        var prevNav = doc.querySelectorAll('[data-vsc-webview-split],[data-vsc-webview-nav],[data-vsc-webview-main],[data-vsc-webview-wrap-bar]');
+        var prevNav = doc.querySelectorAll('[data-vsc-webview-split],[data-vsc-webview-nav],[data-vsc-webview-main],[data-vsc-webview-stack],[data-vsc-webview-sidepane],[data-vsc-webview-mainpane],[data-vsc-webview-splitter],[data-vsc-webview-wrap-bar],[data-vsc-compact-btn]');
         for (var k = 0; k < prevNav.length; k++) {
           prevNav[k].removeAttribute('data-vsc-webview-split');
           prevNav[k].removeAttribute('data-vsc-webview-nav');
           prevNav[k].removeAttribute('data-vsc-webview-main');
+          prevNav[k].removeAttribute('data-vsc-webview-stack');
+          prevNav[k].removeAttribute('data-vsc-webview-sidepane');
+          prevNav[k].removeAttribute('data-vsc-webview-mainpane');
+          prevNav[k].removeAttribute('data-vsc-webview-splitter');
           prevNav[k].removeAttribute('data-vsc-webview-wrap-bar');
+          prevNav[k].removeAttribute('data-vsc-compact-btn');
         }
+        doc.documentElement.removeAttribute('data-vsc-has-stack');
         if (vw > 0 && vw <= 640 && doc.body) {
-          var candidates = doc.querySelectorAll('div, section, main');
-          var bestSplit = null;
-          var bestScore = -1;
+          var candidates = doc.querySelectorAll('div, section, main, article');
+          var bestNavSplit = null;
+          var bestNavScore = -1;
+          var stackedCount = 0;
+
           for (var i = 0; i < candidates.length; i++) {
             var parent = candidates[i];
             if (isDiffOrCollapsibleEl(parent)) continue;
-            if (!parent.children || parent.children.length < 2 || parent.children.length > 3) continue;
+            if (!parent.children || parent.children.length < 2 || parent.children.length > 6) continue;
             var cs = win ? win.getComputedStyle(parent) : null;
-            if (!cs || (cs.display !== 'flex' && cs.display !== 'grid')) continue;
-            if (cs.display === 'flex' && cs.flexDirection && cs.flexDirection.indexOf('column') === 0) continue;
-            var c0 = parent.children[0];
-            var c1 = parent.children[1];
-            var r0 = c0.getBoundingClientRect();
-            var r1 = c1.getBoundingClientRect();
-            if (r0.height > 60 && r0.width >= 32 && r0.width < vw * 0.85 &&
-                r1.width >= 40 && Math.abs(r0.top - r1.top) < 60 && r1.left >= r0.right - 8) {
-              var navControls = c0.querySelectorAll('[role="tab"], [role="tablist"], button, a, nav, [class*="nav" i], [class*="tab" i], [class*="sidebar" i], [class*="menu" i]');
-              var hasNavSignal = !!(navControls.length > 0 || c0.tagName === 'ASIDE' || c0.tagName === 'NAV');
-              if (hasNavSignal) {
-                var depth = 0;
-                for (var p = parent; p && p !== doc.body; p = p.parentElement) depth++;
-                var score = (navControls.length >= 2 ? 20 : 0) + (r1.width >= r0.width * 0.6 ? 10 : 0) + depth;
-                if (score > bestScore) {
-                  bestScore = score;
-                  bestSplit = { parent: parent, nav: c0, main: c1 };
-                }
+            if (!cs || (cs.display !== 'flex' && cs.display !== 'inline-flex' && cs.display !== 'grid' && cs.display !== 'inline-grid')) continue;
+            if ((cs.display === 'flex' || cs.display === 'inline-flex') && cs.flexDirection && cs.flexDirection.indexOf('column') === 0) continue;
+
+            var panes = [];
+            var splitters = [];
+            for (var cIdx = 0; cIdx < parent.children.length; cIdx++) {
+              var ch = parent.children[cIdx];
+              var cCs = win ? win.getComputedStyle(ch) : null;
+              if (cCs && (cCs.display === 'none' || cCs.visibility === 'hidden')) continue;
+              var chRect = ch.getBoundingClientRect ? ch.getBoundingClientRect() : null;
+              if (!chRect || chRect.width <= 0 || chRect.height <= 0) continue;
+              if (isSplitterChild(ch, chRect)) {
+                splitters.push(ch);
+              } else if (chRect.width >= 32 && chRect.height >= 90) {
+                panes.push({ el: ch, rect: chRect });
               }
             }
+            if (panes.length < 2 || panes.length > 4) continue;
+            var p0 = panes[0].rect;
+            var p1 = panes[1].rect;
+            if (Math.abs(p0.top - p1.top) >= 80 || p1.left < p0.right - 20) continue;
+            if (Math.max(p0.height, p1.height) < 130) continue;
+            if (p0.width >= vw * 0.88 && p1.width < 32) continue;
+
+            // Distinguish compact horizontal nav strip vs full multi-pane workspace/session/diff split
+            if (panes.length === 2 && !bestNavSplit && isPureCompactNavPane(panes[0].el) && !panes[1].el.querySelector('[data-vsc-webview-stack]')) {
+              var navControls = panes[0].el.querySelectorAll('[role="tab"], [role="tablist"], button, a, nav');
+              var depth = 0;
+              for (var p = parent; p && p !== doc.body; p = p.parentElement) depth++;
+              var navScore = (navControls.length >= 2 ? 20 : 0) + (p1.width >= p0.width * 0.6 ? 10 : 0) + depth;
+              if (navScore > bestNavScore) {
+                bestNavScore = navScore;
+                bestNavSplit = { parent: parent, nav: panes[0].el, main: panes[1].el, splitters: splitters };
+              }
+            }
+
+            parent.setAttribute('data-vsc-webview-stack', 'true');
+            stackedCount++;
+            for (var spIdx = 0; spIdx < splitters.length; spIdx++) {
+              splitters[spIdx].setAttribute('data-vsc-webview-splitter', 'true');
+            }
+            var primaryPaneIdx = 0;
+            var bestPaneScore = -999;
+            for (var pIdx = 0; pIdx < panes.length; pIdx++) {
+              var sc = scorePrimaryPane(panes[pIdx].el);
+              if (sc > bestPaneScore) {
+                bestPaneScore = sc;
+                primaryPaneIdx = pIdx;
+              }
+            }
+            for (var aIdx = 0; aIdx < panes.length; aIdx++) {
+              panes[aIdx].el.setAttribute(
+                aIdx === primaryPaneIdx ? 'data-vsc-webview-mainpane' : 'data-vsc-webview-sidepane',
+                'true'
+              );
+            }
           }
-          if (bestSplit) {
-            bestSplit.parent.setAttribute('data-vsc-webview-split', 'true');
-            bestSplit.nav.setAttribute('data-vsc-webview-nav', 'true');
-            bestSplit.main.setAttribute('data-vsc-webview-main', 'true');
+
+          if (stackedCount > 0) {
+            doc.documentElement.setAttribute('data-vsc-has-stack', 'true');
+          } else if (bestNavSplit) {
+            bestNavSplit.parent.setAttribute('data-vsc-webview-split', 'true');
+            bestNavSplit.nav.setAttribute('data-vsc-webview-nav', 'true');
+            bestNavSplit.main.setAttribute('data-vsc-webview-main', 'true');
+            for (var nspIdx = 0; nspIdx < bestNavSplit.splitters.length; nspIdx++) {
+              bestNavSplit.splitters[nspIdx].setAttribute('data-vsc-webview-splitter', 'true');
+            }
           }
-          var barCandidates = doc.querySelectorAll('div, header, nav, section, [role="toolbar"]');
+
+          var barCandidates = doc.querySelectorAll('div, header, nav, section, footer, [role="toolbar"]');
           for (var tbIdx = 0; tbIdx < barCandidates.length; tbIdx++) {
             var barEl = barCandidates[tbIdx];
             if (isDiffOrCollapsibleEl(barEl)) continue;
-            if (barEl.hasAttribute('data-vsc-webview-nav') || barEl.hasAttribute('data-vsc-webview-split')) continue;
+            if (barEl.hasAttribute('data-vsc-webview-nav') ||
+                barEl.hasAttribute('data-vsc-webview-split') ||
+                barEl.hasAttribute('data-vsc-webview-stack')) continue;
             var barCs = win ? win.getComputedStyle(barEl) : null;
             if (!barCs || (barCs.display !== 'flex' && barCs.display !== 'inline-flex')) continue;
             if (barCs.flexDirection && barCs.flexDirection.indexOf('row') !== 0) continue;
             var barRect = barEl.getBoundingClientRect ? barEl.getBoundingClientRect() : null;
-            if (!barRect || barRect.height < 18 || barRect.height > 64 || barRect.top < -4 || barRect.top > 160) continue;
+            if (!barRect || barRect.height < 16 || barRect.height > 88) continue;
             if (barEl.scrollWidth <= barEl.clientWidth + 2) continue;
             var barControls = barEl.querySelectorAll('button, [role="button"], [role="tab"], a, select');
             if (barControls.length >= 2) {
@@ -2655,7 +2926,7 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           var btns = doc.querySelectorAll('button');
           for (var b = 0; b < btns.length; b++) {
             var txt = (btns[b].textContent || '').trim();
-            if (txt.length > 0 && txt.length <= 14) {
+            if (txt.length > 0 && txt.length <= 16) {
               btns[b].setAttribute('data-vsc-compact-btn', 'true');
             }
           }
@@ -3298,6 +3569,47 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           });
         }
 
+        function getExpectedServerPort() {
+          try {
+            if (process.env.VSCODIUM_SERVER_PORT) {
+              const envPort = parseInt(process.env.VSCODIUM_SERVER_PORT, 10);
+              if (envPort > 0) return envPort;
+            }
+            for (let i = 0; i < process.argv.length; i++) {
+              const arg = process.argv[i];
+              if (typeof arg !== 'string') continue;
+              if (arg.startsWith('--port=')) {
+                const p = parseInt(arg.slice('--port='.length), 10);
+                if (p > 0) return p;
+              }
+              if (arg === '--port' && i + 1 < process.argv.length) {
+                const p = parseInt(String(process.argv[i + 1]), 10);
+                if (p > 0) return p;
+              }
+            }
+          } catch (_) {}
+          return 0;
+        }
+
+        function isWorkbenchMainProcess(argv, envObj) {
+          try {
+            const env = envObj || process.env;
+            if (env && env.VSCODIUM_SKIP_HTTP_PATCH === '1') return false;
+            const entry = String((env && env.VSCODE_ESM_ENTRYPOINT) || '');
+            if (entry.includes('extensionHost') || entry.includes('ptyHost') || entry.includes('fileWatcher')) {
+              return false;
+            }
+            const argsArr = Array.isArray(argv) ? argv : process.argv;
+            const argsStr = Array.isArray(argsArr) ? argsArr.join(' ') : '';
+            if (argsStr.includes('bootstrap-fork') || argsStr.includes('extensionHost')) {
+              return false;
+            }
+            return !entry || argsStr.includes('server-main') || entry.includes('server-main');
+          } catch (_) {
+            return false;
+          }
+        }
+
         function wrapRequestListener(listener) {
           if (typeof listener !== 'function') return listener;
           return function patchedHttpListener(req, res) {
@@ -3305,6 +3617,13 @@ function __vscodiumAdaptMobileWebview(doc, win) {
             const qIdx = rawUrl.indexOf('?');
             const pathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
             const host = (req && req.headers && req.headers.host) || '';
+
+            const expectedPort = getExpectedServerPort();
+            const socketPort = (req && req.socket && req.socket.localPort) || 0;
+            // Never intercept extension/user HTTP servers (e.g., Live Server on port 5500)
+            if (expectedPort > 0 && socketPort > 0 && socketPort !== expectedPort) {
+              return listener.call(this, req, res);
+            }
 
             if (pathname === '/__vscodium_import' || pathname.endsWith('/__vscodium_import')) {
               return handleWorkspaceImportRequest(req, res);
@@ -3340,9 +3659,13 @@ function __vscodiumAdaptMobileWebview(doc, win) {
               return listener.call(this, req, res);
             }
 
+            // Defense-in-depth: if neither expectedPort nor server-main process applies, never rewrite non-workbench HTML
+            if (!isWorkbenchMainProcess()) {
+              return listener.call(this, req, res);
+            }
+
             if (req.headers) delete req.headers['accept-encoding'];
-            const port = (req.socket && req.socket.localPort) ||
-              parseInt(process.env.VSCODIUM_SERVER_PORT || '0', 10) || 0;
+            const port = socketPort || expectedPort || 0;
             if (port > 0) {
               bufferAndPatchHtmlResponse(res, function(html) {
                 return patchWorkbenchHtml(html, port);
@@ -3373,25 +3696,27 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           };
         }
 
-        const origCreateServer = http.createServer;
-        http.createServer = function patchedCreateServer(options, requestListener) {
-          if (typeof options === 'function') {
-            return origCreateServer.call(this, wrapRequestListener(options));
-          }
-          if (typeof requestListener === 'function') {
-            return origCreateServer.call(this, options, wrapRequestListener(requestListener));
-          }
-          const server = origCreateServer.apply(this, arguments);
-          const origOn = server.on.bind(server);
-          server.on = function(ev, fn) {
-            if (ev === 'request' && typeof fn === 'function') {
-              return origOn(ev, wrapRequestListener(fn));
+        if (isWorkbenchMainProcess()) {
+          const origCreateServer = http.createServer;
+          http.createServer = function patchedCreateServer(options, requestListener) {
+            if (typeof options === 'function') {
+              return origCreateServer.call(this, wrapRequestListener(options));
             }
-            return origOn(ev, fn);
+            if (typeof requestListener === 'function') {
+              return origCreateServer.call(this, options, wrapRequestListener(requestListener));
+            }
+            const server = origCreateServer.apply(this, arguments);
+            const origOn = server.on.bind(server);
+            server.on = function(ev, fn) {
+              if (ev === 'request' && typeof fn === 'function') {
+                return origOn(ev, wrapRequestListener(fn));
+              }
+              return origOn(ev, fn);
+            };
+            return server;
           };
-          return server;
-        };
-        Object.defineProperty(http, '__vscodiumWebviewPatched', { value: true });
+          Object.defineProperty(http, '__vscodiumWebviewPatched', { value: true });
+        }
         if (typeof globalThis !== 'undefined') {
           globalThis.__vscodiumPatchWebviewPreIndexHtml = patchWebviewPreIndexHtml;
           globalThis.__vscodiumPatchWebviewServiceWorkerJs = patchWebviewServiceWorkerJs;
@@ -3400,6 +3725,8 @@ function __vscodiumAdaptMobileWebview(doc, win) {
           globalThis.__vscodiumResolveActiveWorkspaceRoot = resolveActiveWorkspaceRoot;
           globalThis.__vscodiumWriteImportedFilesToWorkspace = writeImportedFilesToWorkspace;
           globalThis.__vscodiumWrapRequestListener = wrapRequestListener;
+          globalThis.__vscodiumIsWorkbenchMainProcess = isWorkbenchMainProcess;
+          globalThis.__vscodiumGetExpectedServerPort = getExpectedServerPort;
         }
       }
     } catch (err) {

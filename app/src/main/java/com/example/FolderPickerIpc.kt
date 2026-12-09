@@ -26,18 +26,19 @@ class FolderPickerIpc(
     private val onReturnToHub: (() -> Unit)?,
     private val onActiveFolderReport: ((report: ActiveFolderReport) -> Unit)? = null,
     private val onOpenExternalUrl: ((url: String) -> Unit)? = null,
-    private val onNativeExecError: ((report: NativeExecErrorReport) -> Unit)? = null
+    private val onNativeExecError: ((report: NativeExecErrorReport) -> Unit)? = null,
+    private val onMissingDep: ((report: MissingDepReport) -> Unit)? = null
 ) {
     constructor(
         ipcDir: File,
         onRequest: (requestId: String) -> Unit,
         onReturnToHub: (() -> Unit)?
-    ) : this(ipcDir, onRequest, onReturnToHub, null, null, null)
+    ) : this(ipcDir, onRequest, onReturnToHub, null, null, null, null)
 
     constructor(
         ipcDir: File,
         onRequest: (requestId: String) -> Unit
-    ) : this(ipcDir, onRequest, null, null, null, null)
+    ) : this(ipcDir, onRequest, null, null, null, null, null)
 
     data class ActiveFolderReport(
         val folder: ActiveFolder?,
@@ -57,6 +58,15 @@ class FolderPickerIpc(
         val message: String
     )
 
+    data class MissingDepReport(
+        val id: String,
+        val kind: String,
+        val module: String,
+        val extensionId: String,
+        val command: String,
+        val detail: String
+    )
+
     companion object {
         private const val TAG = "FolderPickerIpc"
         private const val REQ_FILE = "pick-folder.req"
@@ -64,6 +74,7 @@ class FolderPickerIpc(
         private const val RES_TMP_FILE = "pick-folder.res.tmp"
         const val OPEN_URL_REQ_FILE = "open-url.req"
         const val NATIVE_EXEC_ERROR_REQ_FILE = "native-exec-error.req"
+        const val MISSING_DEP_REQ_FILE = "missing-dep.req"
 
         const val ACTIVE_FOLDER_FILE = "active-folder.json"
         const val SESSION_EPOCH_FILE = "session-epoch.txt"
@@ -75,6 +86,7 @@ class FolderPickerIpc(
         const val ACTION_RETURN_TO_HUB = "returnToHub"
         const val ACTION_OPEN_URL = "openUrl"
         const val ACTION_NATIVE_EXEC_ERROR = "nativeExecError"
+        const val ACTION_MISSING_DEP = "missingDep"
 
         fun writeAtomicText(target: File, content: String) {
             target.parentFile?.mkdirs()
@@ -197,6 +209,7 @@ class FolderPickerIpc(
         val targetFile = File(ipcDir, REQ_FILE)
         val openUrlReqFile = File(ipcDir, OPEN_URL_REQ_FILE)
         val nativeExecErrReqFile = File(ipcDir, NATIVE_EXEC_ERROR_REQ_FILE)
+        val missingDepReqFile = File(ipcDir, MISSING_DEP_REQ_FILE)
         val activeFolderFile = File(ipcDir, ACTIVE_FOLDER_FILE)
         val eventMask = FileObserver.CREATE or FileObserver.MOVED_TO or FileObserver.CLOSE_WRITE
 
@@ -215,6 +228,9 @@ class FolderPickerIpc(
                 if (nativeExecErrReqFile.exists()) {
                     checkAndProcessNativeExecErrorRequest()
                 }
+                if (missingDepReqFile.exists()) {
+                    checkAndProcessMissingDepRequest()
+                }
                 if (activeFolderFile.exists()) {
                     checkActiveFolderReport()
                 }
@@ -226,6 +242,7 @@ class FolderPickerIpc(
             checkAndProcessRequest()
             checkAndProcessOpenUrlRequest()
             checkAndProcessNativeExecErrorRequest()
+            checkAndProcessMissingDepRequest()
             checkActiveFolderReport()
         }
     }
@@ -256,6 +273,8 @@ class FolderPickerIpc(
             checkAndProcessOpenUrlRequest()
         } else if (path == NATIVE_EXEC_ERROR_REQ_FILE) {
             checkAndProcessNativeExecErrorRequest()
+        } else if (path == MISSING_DEP_REQ_FILE) {
+            checkAndProcessMissingDepRequest()
         } else if (path == ACTIVE_FOLDER_FILE) {
             checkActiveFolderReport()
         }
@@ -486,6 +505,53 @@ class FolderPickerIpc(
                 supported = json.optString("supported", ExtensionBinaryCompatibility.SUPPORTED_SUMMARY).trim(),
                 extensionId = json.optString("extensionId", "").trim(),
                 message = message
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun checkAndProcessMissingDepRequest() {
+        val parsedReport: MissingDepReport? = synchronized(lock) {
+            val reqFile = File(ipcDir, MISSING_DEP_REQ_FILE)
+            if (!reqFile.exists()) return
+            val content = try {
+                reqFile.readText(Charsets.UTF_8)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to read missing-dep IPC file", e)
+                return
+            }
+            val parsed = parseMissingDepRequest(content)
+            if (parsed == null) {
+                val ageMs = System.currentTimeMillis() - reqFile.lastModified()
+                if (ageMs in 0L..250L) {
+                    return
+                }
+                try { reqFile.delete() } catch (_: Exception) {}
+                Log.w(TAG, "Ignored malformed missing-dep IPC request: $content")
+                return
+            }
+            try { reqFile.delete() } catch (_: Exception) {}
+            parsed
+        }
+        if (parsedReport != null) {
+            Log.i(TAG, "Received missing-dep IPC request: kind=${parsedReport.kind} module=${parsedReport.module}")
+            onMissingDep?.invoke(parsedReport)
+        }
+    }
+
+    internal fun parseMissingDepRequest(jsonStr: String): MissingDepReport? {
+        return try {
+            val json = JSONObject(jsonStr)
+            val module = json.optString("module", "").trim()
+            if (module.isEmpty()) return null
+            MissingDepReport(
+                id = json.optString("id", "").trim(),
+                kind = json.optString("kind", "node").trim().ifEmpty { "node" },
+                module = module,
+                extensionId = json.optString("extensionId", "").trim(),
+                command = json.optString("command", "").trim(),
+                detail = json.optString("detail", "").trim()
             )
         } catch (_: Exception) {
             null

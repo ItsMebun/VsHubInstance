@@ -2613,3 +2613,141 @@ body,
     animation: none !important;
   }
 }
+
+/* ===================================================================== */
+/* Editor Long-Press Floating Context Menu                               */
+/* ===================================================================== */
+[data-vsc-role="editor-touch-menu"],
+[data-vsc-role="term-touch-menu"] {
+  position: fixed !important;
+  z-index: 950 !important;
+  display: inline-flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  flex-wrap: nowrap !important;
+  gap: 4px !important;
+  padding: 4px 6px !important;
+  border-radius: 10px !important;
+  background: var(--vscode-menu-background, var(--vscode-editorWidget-background, #22262E)) !important;
+  color: var(--vscode-menu-foreground, var(--vscode-foreground, #E8EAED)) !important;
+  border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border, rgba(136, 146, 164, 0.35))) !important;
+  box-shadow: none !important;
+  max-width: calc(100vw - 16px) !important;
+  overflow-x: auto !important;
+  touch-action: manipulation !important;
+  user-select: none !important;
+}
+
+[data-vsc-role="editor-touch-btn"],
+[data-vsc-role="term-touch-btn"] {
+  appearance: none !important;
+  background: transparent !important;
+  color: var(--vscode-menu-foreground, var(--vscode-foreground, #E8EAED)) !important;
+  border: 1px solid transparent !important;
+  border-radius: 7px !important;
+  padding: 6px 10px !important;
+  min-height: 36px !important;
+  min-width: 44px !important;
+  font-size: 13px !important;
+  font-weight: 500 !important;
+  line-height: 1.2 !important;
+  white-space: nowrap !important;
+  cursor: pointer !important;
+  box-shadow: none !important;
+}
+
+[data-vsc-role="editor-touch-btn"]:active,
+[data-vsc-role="term-touch-btn"]:active {
+  background: var(--vscode-menu-selectionBackground, var(--vscode-list-activeSelectionBackground, rgba(91, 157, 255, 0.25))) !important;
+  color: var(--vscode-menu-selectionForeground, var(--vscode-foreground, #FFFFFF)) !important;
+}
+
+/* ===================================================================== */
+/* Termux-Style Terminal Selection Handles, Cursor Block, and Mode HUD   */
+/* ===================================================================== */
+[data-vsc-role="term-handle-start"],
+[data-vsc-role="term-handle-end"] {
+  position: fixed !important;
+  z-index: 940 !important;
+  width: 28px !important;
+  height: 36px !important;
+  background: var(--vscode-focusBorder, #5B9DFF) !important;
+  border: 2px solid var(--vscode-editor-background, #14171D) !important;
+  box-sizing: border-box !important;
+  box-shadow: none !important;
+  touch-action: none !important;
+  user-select: none !important;
+  opacity: 0.92 !important;
+}
+
+[data-vsc-role="term-handle-start"] {
+  border-radius: 50% 0 50% 50% !important;
+}
+
+[data-vsc-role="term-handle-end"] {
+  border-radius: 0 50% 50% 50% !important;
+}
+
+[data-vsc-role="term-sel-cursor"] {
+  position: fixed !important;
+  z-index: 930 !important;
+  background: rgba(91, 157, 255, 0.35) !important;
+  border: 2px solid var(--vscode-focusBorder, #5B9DFF) !important;
+  box-sizing: border-box !important;
+  box-shadow: none !important;
+  pointer-events: none !important;
+}
+
+[data-vsc-role="term-sel-badge"] {
+  position: fixed !important;
+  top: max(8px, env(safe-area-inset-top, 8px)) !important;
+  left: 50% !important;
+  transform: translateX(-50%) !important;
+  z-index: 960 !important;
+  display: inline-flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  flex-wrap: nowrap !important;
+  gap: 4px !important;
+  padding: 4px 8px !important;
+  border-radius: 999px !important;
+  background: var(--vscode-editorWidget-background, #1E222A) !important;
+  color: var(--vscode-foreground, #E8EAED) !important;
+  border: 1px solid var(--vscode-focusBorder, #5B9DFF) !important;
+  box-shadow: none !important;
+  max-width: calc(100vw - 16px) !important;
+  overflow-x: auto !important;
+  touch-action: manipulation !important;
+  user-select: none !important;
+}
+
+[data-vsc-role="term-sel-status"] {
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.04em !important;
+  color: var(--vscode-focusBorder, #5B9DFF) !important;
+  padding: 0 6px 0 2px !important;
+  white-space: nowrap !important;
+}
+
+[data-vsc-role="term-sel-badge-btn"] {
+  appearance: none !important;
+  background: var(--vscode-button-secondaryBackground, rgba(136, 146, 164, 0.2)) !important;
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground, #E8EAED)) !important;
+  border: 1px solid var(--vscode-widget-border, transparent) !important;
+  border-radius: 999px !important;
+  padding: 4px 10px !important;
+  min-height: 30px !important;
+  min-width: 40px !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  white-space: nowrap !important;
+  cursor: pointer !important;
+  box-shadow: none !important;
+}
+
+[data-vsc-role="term-sel-badge-btn"]:active {
+  background: var(--vscode-button-background, #5B9DFF) !important;
+  color: var(--vscode-button-foreground, #FFFFFF) !important;
+}
+
