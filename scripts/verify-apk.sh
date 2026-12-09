@@ -23,9 +23,27 @@ echo "=== Verifying APK: ${APK_PATH} ==="
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
-# 1. Unzip list for arm64-v8a
+# 1. ZIP archive integrity and foreign desktop binary check
+echo "--- Verifying ZIP archive CRCs and excluding desktop binaries ---"
+unzip -tq "${APK_PATH}"
+FOREIGN_BINS=$(unzip -Z1 "${APK_PATH}" | grep -E '^(win|darwin|linux|freebsd|aix)/|\.(dll|dylib|exe)$' || true)
+if [[ -n "${FOREIGN_BINS}" ]]; then
+    echo "FAIL: Found foreign desktop binaries packaged in APK:" >&2
+    echo "${FOREIGN_BINS}" >&2
+    exit 1
+fi
+
+# 2. Unzip list for arm64-v8a
 echo "--- unzip -l app-debug.apk | grep 'lib/arm64-v8a' ---"
 unzip -l "${APK_PATH}" | grep 'lib/arm64-v8a' || true
+
+# Check for non-arm64 ABIs
+OTHER_ABIS=$(unzip -Z1 "${APK_PATH}" | grep -E '^lib/' | grep -v '^lib/arm64-v8a/' || true)
+if [[ -n "${OTHER_ABIS}" ]]; then
+    echo "FAIL: Found non-arm64 native libraries in APK:" >&2
+    echo "${OTHER_ABIS}" >&2
+    exit 1
+fi
 
 # Extract native libs
 unzip -q "${APK_PATH}" "lib/arm64-v8a/*" -d "${WORK_DIR}" 2>/dev/null || true
@@ -148,14 +166,36 @@ else
     exit 1
 fi
 
-# 2. Check zipalign
-ZIPALIGN_BIN=$(command -v zipalign || find "${ANDROID_SDK_ROOT:-/opt/android/sdk}/build-tools" -name zipalign -type f 2>/dev/null | sort -V | tail -n 1 || true)
+SDK_BUILD_TOOLS="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/opt/android/sdk}}/build-tools"
+
+# 3. Check AndroidManifest.xml with aapt2
+AAPT2_BIN=$(command -v aapt2 || find "${SDK_BUILD_TOOLS}" -name aapt2 -type f 2>/dev/null | sort -V | tail -n 1 || true)
+if [[ -n "${AAPT2_BIN}" && -x "${AAPT2_BIN}" ]]; then
+    echo "Checking AndroidManifest.xml with aapt2..."
+    "${AAPT2_BIN}" dump xmltree "${APK_PATH}" --file AndroidManifest.xml >/dev/null
+    echo "PASS: AndroidManifest.xml parsed cleanly by aapt2."
+else
+    echo "WARN: 'aapt2' not found, skipping manifest check."
+fi
+
+# 4. Check zipalign
+ZIPALIGN_BIN=$(command -v zipalign || find "${SDK_BUILD_TOOLS}" -name zipalign -type f 2>/dev/null | sort -V | tail -n 1 || true)
 if [[ -n "${ZIPALIGN_BIN}" && -x "${ZIPALIGN_BIN}" ]]; then
-    echo "Checking 4-byte zipalign..."
-    "${ZIPALIGN_BIN}" -c 4 "${APK_PATH}"
-    echo "PASS: APK is 4-byte zipaligned."
+    echo "Checking 4-byte and page zipalign..."
+    "${ZIPALIGN_BIN}" -c -p 4 "${APK_PATH}"
+    echo "PASS: APK is 4-byte/page zipaligned."
 else
     echo "WARN: 'zipalign' not found, skipping zipalign check."
+fi
+
+# 5. Check APK signature with apksigner
+APKSIGNER_BIN=$(command -v apksigner || find "${SDK_BUILD_TOOLS}" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)
+if [[ -n "${APKSIGNER_BIN}" && -x "${APKSIGNER_BIN}" ]]; then
+    echo "Checking APK signature with apksigner..."
+    "${APKSIGNER_BIN}" verify --verbose --min-sdk-version 29 "${APK_PATH}"
+    echo "PASS: APK signature verified."
+else
+    echo "WARN: 'apksigner' not found, skipping signature check."
 fi
 
 echo "=== All APK verifications PASSED ==="

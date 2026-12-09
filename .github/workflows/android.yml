@@ -208,6 +208,7 @@ jobs:
 
           ./gradlew --no-daemon assembleRelease
           rm -f "${KEYSTORE_FILE}"
+          ./scripts/verify-apk.sh app/build/outputs/apk/release/app-release.apk
 
       - name: Publish Signed Release APK to Prerelease (latest-debug)
         if: env.HAS_SIGNING == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)

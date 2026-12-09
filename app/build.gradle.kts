@@ -26,6 +26,11 @@ android {
   packaging {
     jniLibs {
       useLegacyPackaging = true
+      // Preserve pre-patched glibc/Termux ELF layouts from NDK llvm-strip in CI builds.
+      keepDebugSymbols += "**/*.so"
+    }
+    resources {
+      excludes += listOf("win/**", "darwin/**", "linux/**", "freebsd/**", "aix/**")
     }
   }
 
