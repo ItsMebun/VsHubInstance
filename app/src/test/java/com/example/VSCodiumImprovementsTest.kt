@@ -2133,5 +2133,24 @@ class VSCodiumImprovementsTest {
         assertTrue(mobileCss.contains("max-width: 100vw !important;"))
         assertFalse("Fixed 176px min-width must not override 51% width", mobileCss.contains("min(176px, calc(100vw - 48px))"))
     }
+
+    @Test
+    fun testPatchWorkbenchHtmlEscapesDollarReplacementPatterns() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val preloadShim = context.assets.open("shim/preload-platform-shim.js").bufferedReader().use { it.readText() }
+        val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
+
+        // workbench-mobile.js contains e.key === '$', forming "$'" which String.prototype.replace
+        // expands to post-match HTML if passed as a string replacement instead of a function.
+        assertTrue(mobileJs.contains("e.key === '\$'"))
+        assertTrue(
+            "patchWorkbenchHtml must use a replacer function for </head> injection",
+            preloadShim.contains("patched.replace(/<\\/head>/i, function()")
+        )
+        assertFalse(
+            "String replacement for </head> must not be used directly",
+            preloadShim.contains("patched.replace('</head>', injection")
+        )
+    }
 }
 

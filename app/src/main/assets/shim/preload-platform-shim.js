@@ -2433,18 +2433,20 @@
           );
 
           const assets = getMobileAssets();
-          if (assets && patched.indexOf('vscodium-mobile-css') === -1 && patched.indexOf('</head>') !== -1) {
+          if (assets && patched.indexOf('vscodium-mobile-css') === -1 && /<\/head>/i.test(patched)) {
             const nonceMatch = patched.match(/<script\s+[^>]*nonce=["']([^"']+)["']/i);
             const nonceAttr = nonceMatch ? ' nonce="' + escapeHtmlAttr(nonceMatch[1]) + '"' : '';
-            const safeCss = assets.css.replace(/<\/style/gi, '<\\/style');
-            const safeJs = assets.js.replace(/<\/script/gi, '<\\/script');
+            const safeCss = assets.css.replace(/<\/style/gi, function() { return '<\\/style'; });
+            const safeJs = assets.js.replace(/<\/script/gi, function() { return '<\\/script'; });
             const injection =
               (safeCss ? '\n<style id="vscodium-mobile-css">' + safeCss + '</style>' : '') +
               (safeJs
                 ? '\n<script id="vscodium-mobile-js"' + nonceAttr + '>window.__vscodiumMobileUiHash=' +
                   JSON.stringify(assets.hash) + ';\n' + safeJs + '\n</script>'
                 : '');
-            patched = patched.replace('</head>', injection + '\n</head>');
+            patched = patched.replace(/<\/head>/i, function() {
+              return injection + '\n</head>';
+            });
           }
 
           return patched;
