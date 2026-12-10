@@ -1,94 +1,126 @@
-Third Party Software Notices and Information
+Third-Party Software Notices and Information
 --------------------------------------------------
 
-This application incorporates or adapts components from the following open source projects:
+VSCodium Android is an independent, unofficial Android port and APK wrapper, not
+affiliated with or maintained by the upstream VSCodium desktop project or
+Microsoft Corporation.
 
-1. VSCodium (MIT License)
+This application incorporates or bundles third-party open-source components, icons,
+libraries, and standalone runtime tools. Full license texts are bundled under
+assets/licenses/ inside this APK and LICENSES/ in the source repository.
+
+Android Client Libraries & Adapted Components
+---------------------------------------------
+1. VSCodroid (MIT License)
+   Source: https://github.com/rmyndharis/VSCodroid
+   Copyright (c) VSCodroid contributors.
+   Adapted components: edge-to-edge WindowInsets & cutout handling, WebView
+   focus/clipboard fallback bridge, responsive layout rules, touch modifier
+   accessory bar & beforeinput chord injection, WebView version guard,
+   theme-color contrast sync, per-upgrade WebView cache reset, Pty Host
+   worker-thread adaptation, webview service-worker patch, and NDK node-pty
+   build scripts.
+
+2. AndroidX & Jetpack Compose (Apache-2.0)
+   Copyright (c) The Android Open Source Project.
+
+3. Kotlin & kotlinx.coroutines (Apache-2.0)
+   Copyright (c) JetBrains s.r.o. and contributors.
+
+4. Apache Commons Compress (Apache-2.0)
+   Copyright (c) The Apache Software Foundation.
+
+5. Zstandard JNI (BSD-2-Clause / BSD-3-Clause)
+   Copyright (c) Luben Karavelov.
+
+6. Lucide Icons (ISC License / Feather portions MIT License)
+   Source: https://lucide.dev / https://github.com/lucide-icons/lucide
+   Copyright (c) Lucide Contributors.
+   Bundled vector icons: folder-cog, sliders-horizontal, gauge, puzzle.
+
+7. Mozilla CA Certificate Store (MPL-2.0)
+   Source: https://curl.se/docs/caextract.html
+
+Core Workbench & Server Runtime
+-------------------------------
+8. VSCodium (MIT License)
    Source: https://github.com/VSCodium/vscodium
-   Copyright (c) The VSCodium contributors.
+   Copyright (c) The VSCodium contributors / Peter Squicciarini.
 
-2. Visual Studio Code - Code-OSS (MIT License)
+9. Visual Studio Code - Code-OSS (MIT License)
    Source: https://github.com/microsoft/vscode
    Copyright (c) Microsoft Corporation.
 
-3. VSCodroid (MIT License)
-   Source: https://github.com/rmyndharis/VSCodroid
-   Copyright (c) VSCodroid contributors.
-   Adapted components: edge-to-edge WindowInsets & cutout handling, hardware-accelerated
-   WebView focus/clipboard fallback bridge, responsive status bar / dialog rules,
-   touch modifier accessory bar & beforeinput chord injection concept, WebView version guard,
-   dynamic theme-color contrast sync, per-upgrade WebView cache reset,
-   Pty Host worker-thread adaptation, webview service-worker patch, and NDK node-pty build script.
+10. Node.js LTS (MIT and BSD-style Licenses)
+    Source: https://github.com/nodejs/node
+    Copyright Node.js contributors.
 
-4. Node.js (MIT and BSD-style Licenses)
-   Source: https://github.com/nodejs/node
-   Copyright Node.js contributors.
+11. node-pty & node-addon-api (MIT License)
+    Source: https://github.com/microsoft/node-pty
+    Copyright (c) Microsoft Corporation / Node.js contributors.
 
-5. node-pty (MIT License)
-   Source: https://github.com/microsoft/node-pty
-   Copyright (c) Microsoft Corporation.
+12. ICU (Unicode-3.0), OpenSSL (Apache-2.0), SQLite (Public Domain),
+    zlib (Zlib), c-ares (MIT), libc++ / libandroid-support (Apache-2.0),
+    PCRE2 (BSD-3-Clause WITH PCRE2-exception, University of Cambridge /
+    Philip Hazel / Zoltan Herczeg).
 
-6. Termux Packages (Apache-2.0 / GPLv3)
-   Source: https://github.com/termux/termux-packages
-   Copyright (c) Termux contributors.
-
-7. Ripgrep (MIT / UNLICENSE)
-   Source: https://github.com/BurntSushi/ripgrep
-   Copyright (c) Andrew Gallant.
-
-8. PCRE2 (BSD-3-Clause License)
-   Source: https://github.com/PCRE2Project/pcre2
-   Copyright (c) University of Cambridge.
-
-9. AndroidX WebKit, Core, and Jetpack libraries (Apache-2.0)
-   Copyright (c) The Android Open Source Project.
-
-10. Apache Commons Compress (Apache-2.0)
-    Copyright (c) The Apache Software Foundation.
-
-11. Zstandard JNI (BSD-2-Clause License)
-    Copyright (c) Luben Karavelov.
-
-12. GNU Bash 5.3.20 & GNU Readline 8.3.6 (GPL-3.0-or-later)
+Bundled Native CLI Tools & Compatibility Runtime (tools-manifest.lock)
+----------------------------------------------------------------------
+13. GNU Bash 5.3.20 & GNU Readline 8.3.6 (GPL-3.0-or-later)
     Source: https://www.gnu.org/software/bash/
 
-13. GNU libiconv 1.19.1 (LGPL-2.1-or-later)
+14. GNU libiconv 1.19.1 (LGPL-2.1-or-later)
     Source: https://www.gnu.org/software/libiconv/
 
-14. BusyBox 1.38.0 (GPL-2.0-only)
+15. BusyBox 1.38.0-1 (GPL-2.0-only)
     Source: https://busybox.net/
 
-15. ncurses 6.5 (MIT)
+16. ncurses & ncurses-ui-libs (MIT)
     Source: https://invisible-island.net/ncurses/
 
-16. Git 2.56.1 (GPL-2.0-only)
+17. Git 2.56.1-1 (GPL-2.0-only)
     Source: https://git-scm.com/
 
-17. Less 710 (GPL-3.0-or-later OR BSD-2-Clause)
+18. Less 710 (GPL-3.0-or-later OR BSD-2-Clause)
     Source: https://www.greenwoodsoftware.com/less/
 
-18. curl / libcurl 8.23.0 (curl License)
+19. curl / libcurl (curl License)
     Source: https://curl.se/
 
-19. nghttp2 1.71.0, nghttp3 1.19.0, ngtcp2 1.26.0 (MIT)
-    Source: https://nghttp2.org/
+20. nghttp2, nghttp3, ngtcp2 (MIT) & MIT Kerberos krb5 (MIT)
 
-20. libssh2 1.11.1 (BSD-3-Clause)
-    Source: https://www.libssh2.org/
+21. libssh2, ldns, libedit, libandroid-glob, libresolv-wrapper, libuuid (BSD-3-Clause)
+    & libandroid-posix-semaphore (BSD-2-Clause)
 
-21. OpenSSL 3.6.5 (Apache-2.0) & zlib 1.4 (Zlib)
-    Source: https://www.openssl.org/ / https://zlib.net/
-
-22. Mozilla CA Certificate Store via Termux ca-certificates (MPL-2.0)
-    Source: https://curl.se/docs/caextract.html
-
-23. OpenSSH Portable 10.6p2 (BSD-2-Clause AND BSD-3-Clause AND ISC)
+22. OpenSSH Portable 10.6p2 (BSD-2-Clause AND BSD-3-Clause AND ISC)
     Source: https://www.openssh.com/
 
-24. ldns 1.9.2, libedit, libandroid-glob, libresolv-wrapper (BSD-3-Clause)
-    & MIT Kerberos krb5 1.22.3 (MIT) & libandroid-selinux / libandroid-support (Apache-2.0)
+23. ripgrep 16.0.0 (MIT OR Unlicense, Copyright (c) Andrew Gallant)
+    & libandroid-selinux (Apache-2.0)
 
-25. Lucide Icons (ISC License / Feather portions MIT License)
-    Source: https://lucide.dev / https://github.com/lucide-icons/lucide
-    Copyright (c) Lucide Contributors (ISC License).
-    Bundled vector icons: folder-cog, sliders-horizontal, gauge, puzzle.
+24. Python 3.14 (Python-2.0, https://www.python.org/) & pip (MIT)
+
+25. uv / uvx (Apache-2.0 OR MIT, https://docs.astral.sh/uv/)
+
+26. bzip2 (bzip2-1.0.6), libexpat (MIT), libffi (MIT),
+    xz / liblzma (0BSD AND LGPL-2.1-or-later),
+    gdbm 1.26-1 (GPL-3.0-or-later),
+    zstd 1.6.0 (BSD-3-Clause OR GPL-2.0-only)
+
+27. GNU C Library via termux-glibc 2.44 (LGPL-2.1-or-later AND GPL-2.0-or-later)
+    Source: https://github.com/termux-pacman/glibc-packages
+
+Modifications & GPL/LGPL Source Availability
+--------------------------------------------
+ELF metadata (PT_INTERP, SONAME, RPATH, 16 KB page alignment) and Termux prefix
+strings in bundled Termux binaries/scripts are adapted for Android execution by
+scripts/fetch-tools.sh and scripts/patch-elf-bionic.py without altering
+upstream program logic.
+
+Written Offer for Source Code (GPL-2.0 §3(b), GPL-3.0 §6(b), LGPL-2.1 §4(b)):
+Valid for at least three (3) years from distribution of any prebuilt APK, the
+distributors will provide to any third party upon request via the repository's
+Issues page a complete machine-readable copy of the corresponding source code
+and build/patching scripts for all GPL- and LGPL-licensed components bundled in
+that APK (including Termux recipes from https://github.com/termux/termux-packages
+and https://github.com/termux-pacman/glibc-packages).

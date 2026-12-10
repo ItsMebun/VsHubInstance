@@ -152,3 +152,50 @@ tasks.named("preBuild") {
 tasks.withType<Test> {
     maxHeapSize = "2g"
 }
+
+val appVersionNameForApk = android.defaultConfig.versionName ?: "1.0"
+val apkOutputsDir = layout.buildDirectory.dir("outputs/apk")
+
+val stageNamedDebugApk = tasks.register("stageNamedDebugApk") {
+  description = "Copies debug APK to vscodium-android-v<version>-debug.apk"
+  group = "build"
+  val version = appVersionNameForApk
+  val baseDir = apkOutputsDir
+  doLast {
+    val debugDir = baseDir.get().dir("debug").asFile
+    val src = File(debugDir, "app-debug.apk")
+    if (src.exists()) {
+      src.copyTo(File(debugDir, "vscodium-android-v${version}-debug.apk"), overwrite = true)
+    }
+  }
+}
+
+val stageNamedReleaseApk = tasks.register("stageNamedReleaseApk") {
+  description = "Copies release APK to vscodium-android-v<version>.apk"
+  group = "build"
+  val version = appVersionNameForApk
+  val baseDir = apkOutputsDir
+  doLast {
+    val releaseDir = baseDir.get().dir("release").asFile
+    val signed = File(releaseDir, "app-release.apk")
+    val unsigned = File(releaseDir, "app-release-unsigned.apk")
+    val src = when {
+      signed.exists() -> signed
+      unsigned.exists() -> unsigned
+      else -> null
+    }
+    if (src != null) {
+      val suffix = if (src.name.contains("unsigned")) "-unsigned" else ""
+      src.copyTo(File(releaseDir, "vscodium-android-v${version}${suffix}.apk"), overwrite = true)
+    }
+  }
+}
+
+tasks.matching { it.name == "assembleDebug" }.configureEach {
+  finalizedBy(stageNamedDebugApk)
+}
+
+tasks.matching { it.name == "assembleRelease" }.configureEach {
+  finalizedBy(stageNamedReleaseApk)
+}
+

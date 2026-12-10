@@ -22,7 +22,7 @@ class ExampleRobolectricTest {
     fun testAppName() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val appName = context.getString(R.string.app_name)
-        assertEquals("VSCodium", appName)
+        assertEquals("VSCodium Android", appName)
     }
 
     @Test

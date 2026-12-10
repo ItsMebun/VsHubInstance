@@ -1,4 +1,4 @@
-name: Build VSCodium Server (Workflow 1)
+name: Build VSCodium Android Server (Workflow 1)
 
 on:
   workflow_dispatch:
@@ -103,5 +103,5 @@ jobs:
             dist/vscodium-reh-web-linux-arm64-*.tar.gz \
             dist/server-manifest.json \
             dist/*.sha256 \
-            --title "VSCodium Server Distribution ${{ github.ref_name }}" \
-            --notes "Reproducible bionic arm64-v8a server distribution for Android with NDK-compiled node-pty"
+            --title "VSCodium Android Server Distribution ${{ github.ref_name }}" \
+            --notes "Reproducible bionic arm64-v8a server distribution for the unofficial VSCodium for Android app (not an official VSCodium desktop release)."

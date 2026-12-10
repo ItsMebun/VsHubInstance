@@ -1,6 +1,6 @@
 {
-  "name": "VSCodium",
-  "description": "arm64-v8a Android client and runtime service for VSCodium web workbench with Open VSX extension support",
+  "name": "VSCodium Android",
+  "description": "Unofficial Android app (arm64-v8a APK) for running VSCodium locally on Android devices with Open VSX extension support",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

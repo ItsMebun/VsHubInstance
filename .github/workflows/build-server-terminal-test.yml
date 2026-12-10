@@ -1,4 +1,4 @@
-name: Build Terminal Test Server & Side-by-Side APK
+name: Build VSCodium Android Terminal Test Server & Side-by-Side APK
 
 # Separate workflow_dispatch-only pipeline for testing the NDK-rebuilt Bionic server
 # (with NDK node-pty + /system/bin/sh) alongside the untouched main release pipeline.
@@ -224,17 +224,17 @@ jobs:
             -PAPPLICATION_ID="${{ inputs.side_by_side_app_id }}" \
             lintDebug testDebugUnitTest assembleDebug
           mkdir -p dist-apk
-          cp -f app/build/outputs/apk/debug/app-debug.apk dist-apk/vscodium-terminal-test-debug.apk
-          ./scripts/verify-apk.sh dist-apk/vscodium-terminal-test-debug.apk
+          cp -f app/build/outputs/apk/debug/app-debug.apk dist-apk/vscodium-android-terminal-test-debug.apk
+          ./scripts/verify-apk.sh dist-apk/vscodium-android-terminal-test-debug.apk
 
       - name: Append APK Summary
         run: |
           set -euo pipefail
-          APK_SIZE=$(stat -c%s dist-apk/vscodium-terminal-test-debug.apk)
+          APK_SIZE=$(stat -c%s dist-apk/vscodium-android-terminal-test-debug.apk)
           APK_MIB=$(python3 -c "print(f'{${APK_SIZE}/1048576:.2f}')")
           {
             echo "## Side-by-Side Test APK"
-            echo "- **Artifact**: \`vscodium-terminal-test-debug.apk\` (\`${APK_MIB}\` MiB)"
+            echo "- **Artifact**: \`vscodium-android-terminal-test-debug.apk\` (\`${APK_MIB}\` MiB)"
             echo "- **Application ID**: \`${{ inputs.side_by_side_app_id }}\` (installs alongside main \`com.example.vscodium\`)"
             echo "- **Note**: Original \`server-manifest.lock\` on \`main\` was NOT modified."
           } >> "$GITHUB_STEP_SUMMARY"
@@ -248,15 +248,15 @@ jobs:
             if ! gh release create latest-terminal-test \
               --repo "${GITHUB_REPOSITORY}" \
               --prerelease \
-              --title "Latest Terminal Test Debug APK" \
-              --notes "Side-by-side terminal test APK and candidate manifest (release assets do not count toward Actions artifact storage)." 2>/tmp/gh_term_release_err.log; then
+              --title "Unofficial VSCodium for Android — Terminal Test APK" \
+              --notes "Unofficial VSCodium for Android side-by-side terminal test APK and candidate manifest (not affiliated with official desktop VSCodium)." 2>/tmp/gh_term_release_err.log; then
               echo "::warning::Skipping terminal-test release creation (insufficient permissions or fork context)."
               cat /tmp/gh_term_release_err.log || true
               exit 0
             fi
           fi
           if ! gh release upload latest-terminal-test \
-            dist-apk/vscodium-terminal-test-debug.apk \
+            dist-apk/vscodium-android-terminal-test-debug.apk \
             rebuilt-dist/server-manifest.lock.candidate \
             --repo "${GITHUB_REPOSITORY}" \
             --clobber 2>/tmp/gh_term_upload_err.log; then

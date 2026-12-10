@@ -1,10 +1,10 @@
 <resources>
-    <string name="app_name">VSCodium</string>
-    <string name="server_service_notification_title">VSCodium Server</string>
+    <string name="app_name">VSCodium Android</string>
+    <string name="server_service_notification_title">VSCodium Android Server</string>
     <string name="server_service_notification_desc">Running VS Code web server and extension host on 127.0.0.1</string>
-    <string name="server_service_notification_multi_desc">Running %1$d active VSCodium server instances on 127.0.0.1</string>
+    <string name="server_service_notification_multi_desc">Running %1$d active VSCodium Android server instances on 127.0.0.1</string>
     <string name="webview_outdated_title">Update Android System WebView</string>
-    <string name="webview_outdated_message">Detected Chromium WebView %1$s (Chrome %2$d). Version %3$d+ is recommended so VSCodium renders panes and menus without blank screens.</string>
+    <string name="webview_outdated_message">Detected Chromium WebView %1$s (Chrome %2$d). Version %3$d+ is recommended so VSCodium Android renders panes and menus without blank screens.</string>
     <string name="action_continue">Continue</string>
     <string name="before_unload_title">Leave Editor?</string>
     <string name="before_unload_message">Unsaved changes in open editors may be lost if you navigate away.</string>

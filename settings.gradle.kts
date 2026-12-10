@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "VSCodium"
+rootProject.name = "VSCodium Android"
 
 include(":app")
