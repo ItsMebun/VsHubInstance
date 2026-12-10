@@ -423,13 +423,27 @@ private fun InstalledExtensionsTab(
             val compat = disk?.compatibility
             val isUnsupported = (compat?.hasUnsupportedNativeBinary == true) ||
                 OpenVsxClient.isUnsupportedTargetPlatform(disk?.targetPlatform ?: ext.targetPlatform)
+            val isReinstalling = baseLower in state.reinstallingExtensionIds
+            val reinstallError = state.reinstallErrors[baseLower]
+            val isSuppressed = baseLower in state.suppressedReinstallKeys
             val reinstallCandidate = state.reinstallCandidates[baseLower]
-            val statusSuffix = if ((ext.isInstalled || disk != null) && !ext.forceReinstall) "" else " \u00B7 Queued"
+            val statusSuffix = when {
+                isReinstalling -> " \u00B7 Reinstalling"
+                (ext.isInstalled || disk != null) && !ext.forceReinstall -> ""
+                else -> " \u00B7 Queued"
+            }
 
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = colors.surface,
-                border = BorderStroke(1.dp, if (isUnsupported && !ext.forceReinstall) colors.danger.copy(alpha = 0.55f) else colors.outline),
+                border = BorderStroke(
+                    1.dp,
+                    if (isUnsupported && !ext.forceReinstall && !isReinstalling) {
+                        colors.danger.copy(alpha = 0.55f)
+                    } else {
+                        colors.outline
+                    }
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable { onOpenDetail(ext.id) }
@@ -491,6 +505,7 @@ private fun InstalledExtensionsTab(
                         Switch(
                             checked = ext.enabled,
                             onCheckedChange = { checked -> onToggleEnabled(ext.id, checked) },
+                            enabled = !isReinstalling,
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = colors.onAccent,
                                 checkedTrackColor = colors.accent,
@@ -502,6 +517,7 @@ private fun InstalledExtensionsTab(
 
                         IconButton(
                             onClick = { onRequestDelete(ext) },
+                            enabled = !isReinstalling,
                             modifier = Modifier
                                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .testTag("ext_mgr_delete_$baseTagId")
@@ -514,12 +530,12 @@ private fun InstalledExtensionsTab(
                         }
                     }
 
-                    if (isUnsupported || ext.forceReinstall) {
+                    if (isUnsupported || ext.forceReinstall || isReinstalling || reinstallError != null) {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            if (isUnsupported && !ext.forceReinstall) {
+                            if (isUnsupported && !ext.forceReinstall && !isReinstalling) {
                                 Surface(
                                     shape = RoundedCornerShape(6.dp),
                                     color = colors.danger.copy(alpha = 0.14f),
@@ -544,7 +560,24 @@ private fun InstalledExtensionsTab(
                                     )
                                 }
                             }
-                            if (ext.forceReinstall) {
+                            if (isReinstalling) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.testTag("ext_mgr_reinstalling_$baseTagId")
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.accent
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.ext_compat_reinstalling),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colors.accent
+                                    )
+                                }
+                            } else if (ext.forceReinstall) {
                                 Text(
                                     text = stringResource(
                                         R.string.ext_compat_reinstall_queued,
@@ -554,7 +587,7 @@ private fun InstalledExtensionsTab(
                                     color = colors.accent,
                                     modifier = Modifier.testTag("ext_mgr_reinstall_queued_$baseTagId")
                                 )
-                            } else if (isUnsupported && reinstallCandidate != null) {
+                            } else if (isUnsupported && !isSuppressed && reinstallCandidate != null) {
                                 FilledTonalButton(
                                     onClick = { onReinstallCompatible(ext.id) },
                                     shape = RoundedCornerShape(20.dp),
@@ -568,6 +601,14 @@ private fun InstalledExtensionsTab(
                                 ) {
                                     Text(stringResource(R.string.ext_compat_reinstall_button))
                                 }
+                            }
+                            if (reinstallError != null) {
+                                Text(
+                                    text = reinstallError,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.danger,
+                                    modifier = Modifier.testTag("ext_mgr_reinstall_error_$baseTagId")
+                                )
                             }
                         }
                     }
@@ -1018,6 +1059,9 @@ private fun ExtensionDetailScreen(
         disk?.targetPlatform ?: selectedMatch?.targetPlatform ?: meta?.targetPlatform
     )
     val reinstallCandidate = state.reinstallCandidates[baseLower]
+    val isReinstalling = baseLower in state.reinstallingExtensionIds
+    val reinstallError = state.reinstallErrors[baseLower]
+    val isSuppressed = baseLower in state.suppressedReinstallKeys
 
     Scaffold(
         containerColor = colors.background,
@@ -1183,6 +1227,7 @@ private fun ExtensionDetailScreen(
                                 Switch(
                                     checked = selectedMatch.enabled,
                                     onCheckedChange = onToggleEnabled,
+                                    enabled = !isReinstalling,
                                     modifier = Modifier.testTag("ext_detail_enable_switch")
                                 )
                             }
@@ -1272,7 +1317,7 @@ private fun ExtensionDetailScreen(
                         color = colors.surface,
                         border = BorderStroke(
                             1.dp,
-                            if (isUnsupported && selectedMatch?.forceReinstall != true) {
+                            if (isUnsupported && !isReinstalling && selectedMatch?.forceReinstall != true) {
                                 colors.danger.copy(alpha = 0.55f)
                             } else {
                                 colors.outline
@@ -1296,7 +1341,7 @@ private fun ExtensionDetailScreen(
                                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                                     color = colors.text
                                 )
-                                if (isUnsupported && selectedMatch?.forceReinstall != true) {
+                                if (isUnsupported && !isReinstalling && selectedMatch?.forceReinstall != true) {
                                     Surface(
                                         shape = RoundedCornerShape(6.dp),
                                         color = colors.danger.copy(alpha = 0.14f),
@@ -1354,7 +1399,24 @@ private fun ExtensionDetailScreen(
                                     }
                                 }
                             }
-                            if (selectedMatch?.forceReinstall == true) {
+                            if (isReinstalling) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.testTag("ext_detail_reinstalling")
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.accent
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.ext_compat_reinstalling),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.accent
+                                    )
+                                }
+                            } else if (selectedMatch?.forceReinstall == true) {
                                 Text(
                                     text = stringResource(
                                         R.string.ext_compat_reinstall_queued,
@@ -1364,7 +1426,7 @@ private fun ExtensionDetailScreen(
                                     color = colors.accent,
                                     modifier = Modifier.testTag("ext_detail_reinstall_queued")
                                 )
-                            } else if (isUnsupported && reinstallCandidate != null) {
+                            } else if (isUnsupported && !isSuppressed && reinstallCandidate != null) {
                                 Text(
                                     text = stringResource(
                                         R.string.ext_compat_migration_available,
@@ -1387,6 +1449,14 @@ private fun ExtensionDetailScreen(
                                 ) {
                                     Text(stringResource(R.string.ext_compat_reinstall_button))
                                 }
+                            }
+                            if (reinstallError != null) {
+                                Text(
+                                    text = reinstallError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.danger,
+                                    modifier = Modifier.testTag("ext_detail_reinstall_error")
+                                )
                             }
                             Text(
                                 text = stringResource(R.string.ext_compat_supported_targets),

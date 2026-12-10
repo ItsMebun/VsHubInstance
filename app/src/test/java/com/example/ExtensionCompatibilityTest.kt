@@ -3,11 +3,15 @@ package com.example
 import android.content.Context
 import android.os.Looper
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.runBlocking
@@ -823,5 +827,307 @@ class ExtensionCompatibilityTest {
         assertEquals("x86_64", parsed.arch)
         assertEquals("foo.bar-1.0.0", parsed.extensionId)
         assertEquals("/lib64/ld-linux-x86-64.so.2", parsed.interp)
+    }
+
+    @Test
+    fun testImmediateReinstallUpdatesDiskStoreAndNavigatingBack() {
+        val saved = InstanceRecord(
+            id = java.util.UUID.randomUUID().toString(),
+            name = "ReinstallNow",
+            extensionsManifest = listOf(
+                ManagedExtension(
+                    id = "kilocode.kilo-code",
+                    version = "7.8.40",
+                    enabled = true,
+                    name = "Kilo Code",
+                    targetPlatform = "alpine-arm64"
+                )
+            )
+        )
+        InstanceStore.saveInstance(context, saved)
+        val paths = InstanceStore.resolvePaths(context, saved)
+
+        val brokenVsixFile = File(workDir, "broken-kilo.vsix").apply {
+            writeBytes(
+                buildTestVsix(
+                    id = "kilocode.kilo-code",
+                    version = "7.8.40",
+                    extraFiles = mapOf(
+                        "bin/kilo" to buildSyntheticElf64(interp = "/lib/ld-musl-aarch64.so.1")
+                    )
+                )
+            )
+        }
+        ExtensionInstaller.installVsixFromFile(
+            vsixFile = brokenVsixFile,
+            extensionsDir = paths.extensionsDir,
+            fallbackId = "kilocode.kilo-code",
+            fallbackVersion = "7.8.40",
+            targetPlatform = "alpine-arm64"
+        )
+
+        val compatibleVsixBytes = buildTestVsix(
+            id = "kilocode.kilo-code",
+            version = "7.8.41",
+            extraFiles = mapOf(
+                "bin/kilo" to buildSyntheticElf64(interp = "/system/bin/linker64")
+            )
+        )
+        val transport = FakeTransport(
+            routes = mapOf(
+                "https://open-vsx.org/api/kilocode/kilo-code/linux-arm64" to (200 to openVsxDetailJson(
+                    "kilocode", "kilo-code", "7.8.41", "linux-arm64",
+                    "https://cdn.test/kilo-7.8.41-linux.vsix"
+                )),
+                "https://open-vsx.org/api/kilocode/kilo-code" to (200 to openVsxDetailJson(
+                    "kilocode", "kilo-code", "7.8.41", "linux-arm64",
+                    "https://cdn.test/kilo-7.8.41-linux.vsix"
+                ))
+            ),
+            binaries = mapOf("https://cdn.test/kilo-7.8.41-linux.vsix" to compatibleVsixBytes)
+        )
+        val vm = HubViewModel(openVsxClient = OpenVsxClient(transport), searchDebounceMs = 0L)
+        vm.openEditEditor(context, saved)
+        vm.openExtensionsManager(context)
+
+        val probeDeadline = System.currentTimeMillis() + 5000L
+        while (!vm.editorState.value!!.reinstallCandidates.containsKey("kilocode.kilo-code") &&
+            System.currentTimeMillis() < probeDeadline
+        ) {
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(20, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(10L)
+        }
+        assertTrue(vm.editorState.value!!.reinstallCandidates.containsKey("kilocode.kilo-code"))
+
+        vm.openExtensionDetail("kilocode.kilo-code")
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(50, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+        ActivityScenario.launch(HubActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    HubTheme(darkTheme = true) {
+                        val uiState by vm.editorState.collectAsState()
+                        uiState?.let { activeState ->
+                            ExtensionsManagerScreen(
+                                state = activeState,
+                                onBack = vm::closeExtensionsManager,
+                                onSelectTab = vm::selectExtensionsManagerTab,
+                                onSearchQueryChanged = {},
+                                onRetryBrowse = {},
+                                onLoadMoreBrowse = {},
+                                onInstallSearchResult = {},
+                                onAddManualExtension = {},
+                                onToggleExtensionEnabled = { _, _ -> },
+                                onRequestDeleteExtension = {},
+                                onConfirmDeleteExtension = {},
+                                onDismissDeleteExtension = {},
+                                onOpenDetail = vm::openExtensionDetail,
+                                onCloseDetail = vm::closeExtensionDetail,
+                                onRetryDetail = {},
+                                onCheckForUpdate = {},
+                                onApplyUpdate = {},
+                                onLoadIcon = { _, cb -> cb(null) },
+                                onReinstallCompatible = { extId -> vm.reinstallCompatibleExtension(extId, context) }
+                            )
+                        }
+                    }
+                }
+            }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("ext_detail_unsupported_badge", useUnmergedTree = true)
+                .assertIsDisplayed()
+            composeRule.onNodeWithTag("ext_detail_reinstall_button", useUnmergedTree = true)
+                .performScrollTo()
+                .assertIsDisplayed()
+                .performClick()
+
+            val installDeadline = System.currentTimeMillis() + 5000L
+            while ((vm.editorState.value?.reinstallingExtensionIds?.contains("kilocode.kilo-code") == true ||
+                    vm.editorState.value?.detailDiskExtension?.version != "7.8.41") &&
+                System.currentTimeMillis() < installDeadline
+            ) {
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(20, java.util.concurrent.TimeUnit.MILLISECONDS)
+                Thread.sleep(10L)
+            }
+            composeRule.waitForIdle()
+
+            val afterDetail = vm.editorState.value!!
+            assertEquals("7.8.41", afterDetail.detailDiskExtension?.version)
+            assertEquals("linux-arm64", afterDetail.detailDiskExtension?.targetPlatform)
+            assertFalse(afterDetail.detailDiskExtension?.compatibility?.hasUnsupportedNativeBinary == true)
+            assertFalse(afterDetail.reinstallCandidates.containsKey("kilocode.kilo-code"))
+            assertNull(afterDetail.reinstallErrors["kilocode.kilo-code"])
+
+            val entry = afterDetail.selectedExtensions.first {
+                ExtensionSyncManager.baseIdLower(it.id) == "kilocode.kilo-code"
+            }
+            assertFalse(entry.forceReinstall)
+            assertTrue(entry.isInstalled)
+            assertEquals("7.8.41", entry.version)
+            assertEquals("linux-arm64", entry.targetPlatform)
+            assertFalse("Immediate reinstall persisted changes; discard dialog should not appear", afterDetail.hasUnsavedChanges())
+
+            val persisted = InstanceStore.findById(context, saved.id)!!
+            val persistedExt = persisted.effectiveManifest().first { it.baseIdLower() == "kilocode.kilo-code" }
+            assertEquals("7.8.41", persistedExt.version)
+            assertEquals("linux-arm64", persistedExt.targetPlatform)
+            assertFalse(persistedExt.forceReinstall)
+
+            // Navigate back to the Installed tab and confirm stale badge/button do not reappear
+            composeRule.onNodeWithTag("ext_detail_back_button", useUnmergedTree = true)
+                .performClick()
+            composeRule.waitForIdle()
+
+            assertNull(vm.editorState.value?.detailExtensionId)
+            assertEquals(
+                0,
+                composeRule.onAllNodesWithTag("ext_mgr_unsupported_badge_kilocode.kilo-code", useUnmergedTree = true)
+                    .fetchSemanticsNodes().size
+            )
+            assertEquals(
+                0,
+                composeRule.onAllNodesWithTag("ext_mgr_reinstall_queued_kilocode.kilo-code", useUnmergedTree = true)
+                    .fetchSemanticsNodes().size
+            )
+            assertEquals(
+                0,
+                composeRule.onAllNodesWithTag("ext_mgr_reinstall_button_kilocode.kilo-code", useUnmergedTree = true)
+                    .fetchSemanticsNodes().size
+            )
+        }
+    }
+
+    @Test
+    fun testReinstallStillIncompatibleSuppressesLoopAndShowsError() {
+        val saved = InstanceRecord(
+            id = java.util.UUID.randomUUID().toString(),
+            name = "ReinstallStillBroken",
+            extensionsManifest = listOf(
+                ManagedExtension(
+                    id = "acme.native",
+                    version = "1.0.0",
+                    enabled = true,
+                    name = "Acme Native",
+                    targetPlatform = "alpine-arm64"
+                )
+            )
+        )
+        InstanceStore.saveInstance(context, saved)
+        val paths = InstanceStore.resolvePaths(context, saved)
+
+        val brokenVsixBytes = buildTestVsix(
+            id = "acme.native",
+            version = "1.0.0",
+            extraFiles = mapOf(
+                "bin/helper" to buildSyntheticElf64(interp = "/lib/ld-musl-aarch64.so.1")
+            )
+        )
+        val brokenFile = File(workDir, "acme-broken.vsix").apply { writeBytes(brokenVsixBytes) }
+        ExtensionInstaller.installVsixFromFile(
+            vsixFile = brokenFile,
+            extensionsDir = paths.extensionsDir,
+            fallbackId = "acme.native",
+            fallbackVersion = "1.0.0",
+            targetPlatform = "alpine-arm64"
+        )
+
+        val transport = FakeTransport(
+            routes = mapOf(
+                "https://open-vsx.org/api/acme/native/linux-arm64" to (200 to openVsxDetailJson(
+                    "acme", "native", "1.0.0", "linux-arm64",
+                    "https://cdn.test/acme-linux.vsix"
+                ))
+            ),
+            binaries = mapOf("https://cdn.test/acme-linux.vsix" to brokenVsixBytes)
+        )
+        val vm = HubViewModel(openVsxClient = OpenVsxClient(transport), searchDebounceMs = 0L)
+        vm.openEditEditor(context, saved)
+
+        val probeDeadline = System.currentTimeMillis() + 5000L
+        while (!vm.editorState.value!!.reinstallCandidates.containsKey("acme.native") &&
+            System.currentTimeMillis() < probeDeadline
+        ) {
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(20, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(10L)
+        }
+        assertTrue(vm.editorState.value!!.reinstallCandidates.containsKey("acme.native"))
+
+        vm.reinstallCompatibleExtension("acme.native", context)
+        val reinstallDeadline = System.currentTimeMillis() + 5000L
+        while (vm.editorState.value!!.reinstallingExtensionIds.contains("acme.native") &&
+            System.currentTimeMillis() < reinstallDeadline
+        ) {
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(20, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(10L)
+        }
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+        val state = vm.editorState.value!!
+        assertTrue("Still-broken build must suppress repeat candidate offers", "acme.native" in state.suppressedReinstallKeys)
+        assertFalse("Candidate must be cleared after broken reinstall", "acme.native" in state.reinstallCandidates)
+        assertNotNull("User should see why reinstall remained incompatible", state.reinstallErrors["acme.native"])
+
+        // Triggering another disk refresh must not re-add the suppressed candidate
+        vm.refreshDiskExtensions(context)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(200, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertFalse("acme.native" in vm.editorState.value!!.reinstallCandidates)
+    }
+
+    @Test
+    fun testProbeSkipsSameVersionAndPlatformWhenNativeBinaryBroken() {
+        val saved = InstanceRecord(
+            id = java.util.UUID.randomUUID().toString(),
+            name = "SamePlatformBroken",
+            extensionsManifest = listOf(
+                ManagedExtension(
+                    id = "acme.same",
+                    version = "2.0.0",
+                    enabled = true,
+                    name = "Acme Same",
+                    targetPlatform = "linux-arm64"
+                )
+            )
+        )
+        InstanceStore.saveInstance(context, saved)
+        val paths = InstanceStore.resolvePaths(context, saved)
+
+        val brokenFile = File(workDir, "acme-same.vsix").apply {
+            writeBytes(
+                buildTestVsix(
+                    id = "acme.same",
+                    version = "2.0.0",
+                    extraFiles = mapOf(
+                        "bin/tool" to buildSyntheticElf64(interp = "/lib/ld-musl-aarch64.so.1")
+                    )
+                )
+            )
+        }
+        ExtensionInstaller.installVsixFromFile(
+            vsixFile = brokenFile,
+            extensionsDir = paths.extensionsDir,
+            fallbackId = "acme.same",
+            fallbackVersion = "2.0.0",
+            targetPlatform = "linux-arm64"
+        )
+
+        val transport = FakeTransport(
+            routes = mapOf(
+                "https://open-vsx.org/api/acme/same/linux-arm64" to (200 to openVsxDetailJson(
+                    "acme", "same", "2.0.0", "linux-arm64",
+                    "https://cdn.test/acme-same-2.0.0-linux.vsix"
+                ))
+            )
+        )
+        val vm = HubViewModel(openVsxClient = OpenVsxClient(transport), searchDebounceMs = 0L)
+        vm.openEditEditor(context, saved)
+        val deadline = System.currentTimeMillis() + 500L
+        while (System.currentTimeMillis() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(20, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(10L)
+        }
+        assertFalse(
+            "Same version + same targetPlatform must not be suggested for reinstall",
+            vm.editorState.value!!.reinstallCandidates.containsKey("acme.same")
+        )
     }
 }

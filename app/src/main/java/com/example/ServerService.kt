@@ -26,6 +26,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -124,6 +125,9 @@ class ServerService : Service() {
 
     private val _serverState = MutableStateFlow<ServerState>(ServerState.Idle)
     val serverState: StateFlow<ServerState> = _serverState.asStateFlow()
+
+    private val _instanceStoreRevision = MutableStateFlow(0L)
+    val instanceStoreRevision: StateFlow<Long> = _instanceStoreRevision.asStateFlow()
 
     internal var openVsxClient: OpenVsxClient = OpenVsxClient()
 
@@ -381,7 +385,10 @@ class ServerService : Service() {
                     if (managed.generation.get() != gen) return@launch
 
                     val updatedRecord = when (reconcileResult) {
-                        is ExtensionInstaller.ReconcileResult.Success -> reconcileResult.updatedRecord
+                        is ExtensionInstaller.ReconcileResult.Success -> {
+                            _instanceStoreRevision.update { it + 1L }
+                            reconcileResult.updatedRecord
+                        }
                         ExtensionInstaller.ReconcileResult.Cancelled -> {
                             updateInstanceState(instanceId, gen, ServerState.Stopped)
                             return@launch
@@ -622,6 +629,9 @@ class ServerService : Service() {
                 instance = syncedRecord,
                 userDataDir = dirs.userDataDir
             )
+            if (reconcileResult is ExtensionInstaller.ReconcileResult.Success) {
+                _instanceStoreRevision.update { it + 1L }
+            }
         }
         synchronized(stateLock) {
             val m = managedInstances[instanceId]

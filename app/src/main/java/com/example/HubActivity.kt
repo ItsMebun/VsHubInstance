@@ -129,6 +129,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -146,6 +147,7 @@ class HubActivity : ComponentActivity() {
     private var serverService: ServerService? = null
     private var isBound: Boolean = false
     private var serviceStateJob: Job? = null
+    private var storeRevisionJob: Job? = null
     private var skipNextOnResumeReload: Boolean = false
 
     private val serviceConnection = object : ServiceConnection {
@@ -159,6 +161,13 @@ class HubActivity : ComponentActivity() {
                     viewModel.updateServiceStates(states)
                 }
             }
+            storeRevisionJob?.cancel()
+            storeRevisionJob = lifecycleScope.launch {
+                bound.instanceStoreRevision.drop(1).collectLatest {
+                    viewModel.reloadInstancesAsync(this@HubActivity)
+                    viewModel.refreshDiskExtensions(this@HubActivity)
+                }
+            }
             lifecycleScope.launch {
                 bound.refreshRunningStates()
             }
@@ -167,6 +176,8 @@ class HubActivity : ComponentActivity() {
         override fun onServiceDisconnected(name: ComponentName?) {
             serviceStateJob?.cancel()
             serviceStateJob = null
+            storeRevisionJob?.cancel()
+            storeRevisionJob = null
             serverService = null
             isBound = false
         }
@@ -273,6 +284,7 @@ class HubActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         serviceStateJob?.cancel()
+        storeRevisionJob?.cancel()
         if (isBound) {
             unbindService(serviceConnection)
             isBound = false
@@ -349,7 +361,7 @@ fun HubRootScreen(
                 onCheckForUpdate = viewModel::checkForExtensionUpdate,
                 onApplyUpdate = viewModel::applyExtensionUpdate,
                 onLoadIcon = viewModel::loadExtensionIconBytes,
-                onReinstallCompatible = viewModel::reinstallCompatibleExtension,
+                onReinstallCompatible = { extId -> viewModel.reinstallCompatibleExtension(extId, context) },
                 rootWidthPx = rootWidthPx,
                 rootHeightPx = rootHeightPx,
                 unshrunkRootHeightByWidth = unshrunkRootHeightByWidth

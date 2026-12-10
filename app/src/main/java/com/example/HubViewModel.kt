@@ -3,6 +3,7 @@ package com.example
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 
 /**
@@ -97,7 +99,10 @@ class HubViewModel @JvmOverloads constructor(
         val detailUpdateResult: OpenVsxSearchResult? = null,
         val detailUpdateError: String? = null,
         val pendingDeleteExtension: SelectedExtension? = null,
-        val reinstallCandidates: Map<String, OpenVsxSearchResult> = emptyMap()
+        val reinstallCandidates: Map<String, OpenVsxSearchResult> = emptyMap(),
+        val reinstallingExtensionIds: Set<String> = emptySet(),
+        val reinstallErrors: Map<String, String> = emptyMap(),
+        val suppressedReinstallKeys: Set<String> = emptySet()
     ) {
         fun computeMemoryPresets(): MemoryPresets {
             val min = InstanceRecord.MIN_NODE_MEMORY_MB
@@ -185,6 +190,7 @@ class HubViewModel @JvmOverloads constructor(
     private var searchGeneration: Long = 0L
     private val metadataJobs = mutableMapOf<String, Job>()
     private val reinstallProbeJobs = mutableMapOf<String, Job>()
+    private val reinstallJobs = mutableMapOf<String, Job>()
     private var syncHandle: ExtensionSyncManager.SyncHandle? = null
     private val dismissedInstalledLowerIds = mutableSetOf<String>()
 
@@ -419,20 +425,40 @@ class HubViewModel @JvmOverloads constructor(
             val key = ExtensionSyncManager.baseIdLower(ext.id)
             val diskMatch = diskByLower[key]
             val overrideEnabled = current.pendingEnablementOverrides[key]
-            val preserveQueuedReinstall = ext.forceReinstall
+            val isActivelyReinstalling = key in current.reinstallingExtensionIds
+            val diskHasUnsupportedIssue = diskMatch == null ||
+                diskMatch.compatibility?.hasUnsupportedNativeBinary == true ||
+                OpenVsxClient.isUnsupportedTargetPlatform(diskMatch.targetPlatform)
+            val expectedTp = OpenVsxClient.normalizeTargetPlatform(ext.targetPlatform)
+            val actualTp = diskMatch?.let { OpenVsxClient.normalizeTargetPlatform(it.targetPlatform) }
+            val matchesTargetBuildOnDisk = diskMatch != null &&
+                !diskHasUnsupportedIssue &&
+                (ext.version.isBlank() || diskMatch.version.equals(ext.version, ignoreCase = true)) &&
+                (expectedTp == null || actualTp == null || expectedTp == actualTp)
+            val preserveQueuedReinstall = ext.forceReinstall &&
+                (isActivelyReinstalling || !matchesTargetBuildOnDisk)
             ext.copy(
                 name = if (diskMatch != null && (ext.name == ext.id || ext.name.isBlank())) diskMatch.displayName else ext.name,
                 version = ext.version.ifBlank { diskMatch?.version.orEmpty() },
                 sizeBytes = diskMatch?.sizeBytes ?: ext.sizeBytes,
-                isInstalled = if (preserveQueuedReinstall) false else ext.isInstalled,
+                isInstalled = if (preserveQueuedReinstall || isActivelyReinstalling) false else ext.isInstalled,
                 enabled = overrideEnabled ?: ext.enabled,
-                targetPlatform = ext.targetPlatform ?: diskMatch?.targetPlatform,
+                targetPlatform = if (matchesTargetBuildOnDisk) {
+                    actualTp ?: ext.targetPlatform
+                } else {
+                    ext.targetPlatform ?: diskMatch?.targetPlatform
+                },
                 forceReinstall = preserveQueuedReinstall
             )
         }
         val activeDetailDisk = current.detailExtensionId?.let { detId ->
             diskByLower[ExtensionSyncManager.baseIdLower(detId)]
         }
+        val compatibleDiskKeys = disk.filter { d ->
+            d.compatibility?.hasUnsupportedNativeBinary != true &&
+                !OpenVsxClient.isUnsupportedTargetPlatform(d.targetPlatform)
+        }.map { ExtensionSyncManager.baseIdLower(it.id) }.toSet()
+        val nextReinstallCandidates = current.reinstallCandidates.filterKeys { it !in compatibleDiskKeys }
 
         // Keep initial snapshot in sync when auto-discovering disk extensions before any user edits
         val mergedSignature = merged
@@ -447,8 +473,13 @@ class HubViewModel @JvmOverloads constructor(
         _editorState.value = current.copy(
             selectedExtensions = merged,
             diskExtensions = disk,
-            detailDiskExtension = activeDetailDisk ?: current.detailDiskExtension,
-            initialManifestSignature = nextInitialSig
+            detailDiskExtension = if (current.detailExtensionId != null) {
+                activeDetailDisk ?: current.detailDiskExtension
+            } else {
+                null
+            },
+            initialManifestSignature = nextInitialSig,
+            reinstallCandidates = nextReinstallCandidates
         )
         hydrateMetadataForExtensions(merged.filter { it.sizeBytes == null })
         probeReinstallCandidatesForDisk(disk)
@@ -715,9 +746,14 @@ class HubViewModel @JvmOverloads constructor(
     }
 
     fun reinstallCompatibleExtension(extensionId: String) {
+        reinstallCompatibleExtension(extensionId, null)
+    }
+
+    fun reinstallCompatibleExtension(extensionId: String, context: Context?) {
         val current = _editorState.value ?: return
         val key = ExtensionSyncManager.baseIdLower(extensionId)
         val candidate = current.reinstallCandidates[key] ?: return
+        if (key in current.reinstallingExtensionIds) return
         val existingIdx = current.selectedExtensions.indexOfFirst {
             ExtensionSyncManager.baseIdLower(it.id) == key
         }
@@ -726,9 +762,52 @@ class HubViewModel @JvmOverloads constructor(
         } else {
             true
         }
-        val updatedList = current.selectedExtensions.toMutableList()
         val candidateVersion = candidate.version.trim()
         val fullId = if (candidateVersion.isNotBlank()) "${candidate.id}@$candidateVersion" else candidate.id
+        val editId = current.editingId
+
+        if (context == null || editId == null) {
+            val updatedList = current.selectedExtensions.toMutableList()
+            if (existingIdx >= 0) {
+                val prev = updatedList[existingIdx]
+                updatedList[existingIdx] = prev.copy(
+                    id = fullId,
+                    name = candidate.displayName.ifBlank { prev.name },
+                    version = candidateVersion,
+                    sizeBytes = candidate.sizeBytes ?: prev.sizeBytes,
+                    isInstalled = false,
+                    inDesiredSet = true,
+                    enabled = preservedEnabled,
+                    targetPlatform = candidate.targetPlatform,
+                    forceReinstall = true
+                )
+            } else {
+                updatedList.add(
+                    SelectedExtension(
+                        id = fullId,
+                        name = candidate.displayName.ifBlank { candidate.id },
+                        sizeBytes = candidate.sizeBytes,
+                        isInstalled = false,
+                        inDesiredSet = true,
+                        version = candidateVersion,
+                        enabled = preservedEnabled,
+                        targetPlatform = candidate.targetPlatform,
+                        forceReinstall = true
+                    )
+                )
+            }
+            _editorState.value = current.copy(
+                selectedExtensions = updatedList,
+                deletedExtensionIds = current.deletedExtensionIds.filterNot {
+                    ExtensionSyncManager.baseIdLower(it) == key
+                },
+                pendingEnablementOverrides = current.pendingEnablementOverrides + (key to preservedEnabled)
+            )
+            return
+        }
+
+        val appContext = context.applicationContext
+        val updatedList = current.selectedExtensions.toMutableList()
         if (existingIdx >= 0) {
             val prev = updatedList[existingIdx]
             updatedList[existingIdx] = prev.copy(
@@ -762,9 +841,205 @@ class HubViewModel @JvmOverloads constructor(
             deletedExtensionIds = current.deletedExtensionIds.filterNot {
                 ExtensionSyncManager.baseIdLower(it) == key
             },
-            pendingEnablementOverrides = current.pendingEnablementOverrides + (key to preservedEnabled)
+            pendingEnablementOverrides = current.pendingEnablementOverrides + (key to preservedEnabled),
+            reinstallingExtensionIds = current.reinstallingExtensionIds + key,
+            reinstallErrors = current.reinstallErrors - key
         )
+
+        reinstallJobs[key]?.cancel()
+        reinstallJobs[key] = viewModelScope.launch {
+            try {
+                val outcome = withContext(Dispatchers.IO) {
+                    val record = InstanceStore.findById(appContext, editId)
+                        ?: throw IllegalStateException("Instance not found.")
+                    val paths = InstanceStore.resolvePaths(appContext, record)
+                    paths.extensionsDir.mkdirs()
+                    paths.tmpDir.mkdirs()
+
+                    val resolvedMeta = if (!candidate.downloadUrl.isNullOrBlank()) {
+                        candidate
+                    } else {
+                        val ns = candidate.namespace.ifBlank { candidate.id.substringBefore('.') }
+                        val nm = candidate.name.ifBlank { candidate.id.substringAfter('.', "") }
+                        openVsxClient.fetchDetail(
+                            namespace = ns,
+                            name = nm,
+                            version = candidateVersion.ifBlank { null },
+                            allowUnsupportedFallback = false
+                        ).getOrThrow()
+                            ?: throw OpenVsxException("Compatible build metadata unavailable for ${candidate.id}")
+                    }
+                    val downloadUrl = resolvedMeta.downloadUrl?.takeIf { it.isNotBlank() }
+                        ?: throw OpenVsxException("Download URL missing for ${resolvedMeta.id}")
+
+                    val tempVsix = File(
+                        paths.tmpDir,
+                        "reinstall-${key.replace('.', '_')}-${UUID.randomUUID()}.vsix"
+                    )
+                    val installed = try {
+                        openVsxClient.downloadVsix(downloadUrl, tempVsix).getOrThrow()
+                        ExtensionInstaller.installVsixFromFile(
+                            vsixFile = tempVsix,
+                            extensionsDir = paths.extensionsDir,
+                            fallbackId = resolvedMeta.id,
+                            fallbackVersion = resolvedMeta.version,
+                            targetPlatform = resolvedMeta.targetPlatform
+                        )
+                    } finally {
+                        tempVsix.delete()
+                    }
+
+                    val existingManifest = record.effectiveManifest().toMutableList()
+                    val manifestIdx = existingManifest.indexOfFirst { it.baseIdLower() == key }
+                    val prevEntry = if (manifestIdx >= 0) existingManifest[manifestIdx] else null
+                    val nextEntry = ManagedExtension(
+                        id = installed.id,
+                        version = installed.version,
+                        enabled = preservedEnabled,
+                        name = resolvedMeta.displayName.ifBlank { prevEntry?.name ?: installed.id },
+                        sizeBytes = installed.sizeBytes,
+                        downloadUrl = resolvedMeta.downloadUrl,
+                        iconUrl = resolvedMeta.iconUrl ?: prevEntry?.iconUrl,
+                        targetPlatform = installed.targetPlatform,
+                        forceReinstall = false
+                    )
+                    if (manifestIdx >= 0) {
+                        existingManifest[manifestIdx] = nextEntry
+                    } else {
+                        existingManifest.add(nextEntry)
+                    }
+                    val nextDeleted = record.deletedExtensionIds.filterNot {
+                        ExtensionSyncManager.baseIdLower(it) == key
+                    }
+                    val nextPending = record.pendingEnablementOverrides + (key to preservedEnabled)
+                    InstanceStore.updateExtensionState(
+                        context = appContext,
+                        id = editId,
+                        manifest = existingManifest,
+                        deletedExtensionIds = nextDeleted,
+                        pendingEnablementOverrides = nextPending
+                    )
+                    val reloadedInstances = InstanceStore.loadAll(appContext)
+                    val freshDisk = ExtensionSyncManager.scanExtensionsFolder(paths.extensionsDir)
+                    val freshIpc = ExtensionSyncManager.readInstalledExtensions(
+                        ipcDir = paths.ipcDir,
+                        extensionsDir = paths.extensionsDir,
+                        preScannedDisk = freshDisk
+                    )
+                    ReinstallOutcome(
+                        resolvedMeta = resolvedMeta,
+                        installed = installed,
+                        reloadedInstances = reloadedInstances,
+                        freshDisk = freshDisk,
+                        freshIpc = freshIpc
+                    )
+                }
+
+                _instances.value = outcome.reloadedInstances
+                val latest = _editorState.value ?: return@launch
+                if (latest.editingId != editId) return@launch
+
+                val installed = outcome.installed
+                val stillIncompatible = installed.compatibility.hasUnsupportedNativeBinary ||
+                    OpenVsxClient.isUnsupportedTargetPlatform(installed.targetPlatform)
+                val errorNote = if (stillIncompatible) {
+                    val issue = installed.compatibility.primaryIssue
+                    if (issue != null) {
+                        "Installed v${installed.version} (${installed.targetPlatform}), but ${issue.relativePath} is still incompatible (${issue.reason ?: "unsupported native binary"})."
+                    } else {
+                        "Installed v${installed.version} (${installed.targetPlatform}), which is still unsupported on this device."
+                    }
+                } else {
+                    null
+                }
+
+                val installedSpec = if (installed.version.isNotBlank()) {
+                    "${installed.id}@${installed.version}"
+                } else {
+                    installed.id
+                }
+                val nextSelected = latest.selectedExtensions.map { ext ->
+                    if (ExtensionSyncManager.baseIdLower(ext.id) == key) {
+                        ext.copy(
+                            id = installedSpec,
+                            name = outcome.resolvedMeta.displayName.ifBlank { ext.name },
+                            version = installed.version,
+                            sizeBytes = installed.sizeBytes,
+                            isInstalled = true,
+                            inDesiredSet = true,
+                            enabled = preservedEnabled,
+                            targetPlatform = installed.targetPlatform,
+                            forceReinstall = false
+                        )
+                    } else {
+                        ext
+                    }
+                }
+                val updatedSigEntry = Triple(key, installed.version.trim(), preservedEnabled)
+                val nextInitialSig = if (latest.initialManifestSignature.any { it.first == key }) {
+                    latest.initialManifestSignature.map { if (it.first == key) updatedSigEntry else it }
+                } else {
+                    latest.initialManifestSignature + updatedSigEntry
+                }
+                val isDetailTarget = latest.detailExtensionId != null &&
+                    ExtensionSyncManager.baseIdLower(latest.detailExtensionId) == key
+
+                _editorState.value = latest.copy(
+                    selectedExtensions = nextSelected,
+                    initialManifestSignature = nextInitialSig,
+                    detailMetadata = if (isDetailTarget) outcome.resolvedMeta else latest.detailMetadata,
+                    reinstallingExtensionIds = latest.reinstallingExtensionIds - key,
+                    reinstallCandidates = latest.reinstallCandidates - key,
+                    suppressedReinstallKeys = if (stillIncompatible) {
+                        latest.suppressedReinstallKeys + key
+                    } else {
+                        latest.suppressedReinstallKeys - key
+                    },
+                    reinstallErrors = if (errorNote != null) {
+                        latest.reinstallErrors + (key to errorNote)
+                    } else {
+                        latest.reinstallErrors - key
+                    }
+                )
+                applyDiskAndIpcSnapshot(editId, outcome.freshDisk, outcome.freshIpc)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val latest = _editorState.value ?: return@launch
+                if (latest.editingId != editId) return@launch
+                val diskMatch = latest.diskExtensions.firstOrNull {
+                    ExtensionSyncManager.baseIdLower(it.id) == key
+                }
+                val reverted = latest.selectedExtensions.map { ext ->
+                    if (ExtensionSyncManager.baseIdLower(ext.id) == key) {
+                        ext.copy(
+                            isInstalled = diskMatch != null,
+                            forceReinstall = false,
+                            version = diskMatch?.version?.ifBlank { ext.version } ?: ext.version,
+                            targetPlatform = diskMatch?.targetPlatform ?: ext.targetPlatform
+                        )
+                    } else {
+                        ext
+                    }
+                }
+                _editorState.value = latest.copy(
+                    selectedExtensions = reverted,
+                    reinstallingExtensionIds = latest.reinstallingExtensionIds - key,
+                    reinstallErrors = latest.reinstallErrors + (
+                        key to (e.message ?: "Failed to reinstall compatible build.")
+                    )
+                )
+            }
+        }
     }
+
+    private data class ReinstallOutcome(
+        val resolvedMeta: OpenVsxSearchResult,
+        val installed: ExtensionInstaller.InstalledVsixResult,
+        val reloadedInstances: List<InstanceRecord>,
+        val freshDisk: List<ExtensionSyncManager.DiskInstalledExtension>,
+        val freshIpc: List<ExtensionSyncManager.InstalledExtensionInfo>
+    )
 
     fun onAddManualExtension(): Boolean {
         val current = _editorState.value ?: return false
@@ -1146,7 +1421,15 @@ class HubViewModel @JvmOverloads constructor(
             val needsCompatibleBuild = (d.compatibility?.hasUnsupportedNativeBinary == true) ||
                 OpenVsxClient.isUnsupportedTargetPlatform(d.targetPlatform)
             if (!needsCompatibleBuild) continue
-            if (_editorState.value?.reinstallCandidates?.containsKey(key) == true) continue
+            val currentSnapshot = _editorState.value
+            if (currentSnapshot != null && (
+                    key in currentSnapshot.suppressedReinstallKeys ||
+                    key in currentSnapshot.reinstallingExtensionIds ||
+                    currentSnapshot.reinstallCandidates.containsKey(key)
+                )
+            ) {
+                continue
+            }
             val ns = baseId.substringBefore('.')
             val name = baseId.substringAfter('.', "")
             if (ns.isBlank() || name.isBlank()) continue
@@ -1162,14 +1445,17 @@ class HubViewModel @JvmOverloads constructor(
 
                 val resolvedTp = OpenVsxClient.normalizeTargetPlatform(candidate.targetPlatform)
                 val diskTp = OpenVsxClient.normalizeTargetPlatform(d.targetPlatform)
-                val isIdenticalBrokenUniversal = d.compatibility?.hasUnsupportedNativeBinary == true &&
+                val isIdenticalBrokenBuild = d.compatibility?.hasUnsupportedNativeBinary == true &&
                     candidate.version.equals(d.version, ignoreCase = true) &&
-                    resolvedTp == OpenVsxClient.TARGET_PLATFORM_UNIVERSAL &&
-                    diskTp == OpenVsxClient.TARGET_PLATFORM_UNIVERSAL
-                if (isIdenticalBrokenUniversal) return@launch
+                    resolvedTp != null &&
+                    resolvedTp == diskTp
+                if (isIdenticalBrokenBuild) return@launch
 
                 val current = _editorState.value ?: return@launch
-                if (!current.reinstallCandidates.containsKey(key)) {
+                if (key !in current.suppressedReinstallKeys &&
+                    key !in current.reinstallingExtensionIds &&
+                    !current.reinstallCandidates.containsKey(key)
+                ) {
                     _editorState.value = current.copy(
                         reinstallCandidates = current.reinstallCandidates + (key to candidate)
                     )
@@ -1197,6 +1483,8 @@ class HubViewModel @JvmOverloads constructor(
         metadataJobs.clear()
         reinstallProbeJobs.values.forEach { it.cancel() }
         reinstallProbeJobs.clear()
+        reinstallJobs.values.forEach { it.cancel() }
+        reinstallJobs.clear()
         syncHandle?.stop()
         syncHandle = null
         dismissedInstalledLowerIds.clear()
