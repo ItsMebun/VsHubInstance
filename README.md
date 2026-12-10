@@ -1,6 +1,8 @@
 # VSCodium for Android (Unofficial Android APK)
 
-An unofficial Android app (`.apk`) that runs the VSCodium code editor locally on your Android phone or tablet, with no laptop or internet connection required.
+A personal, silly project that runs the VSCodium code editor locally on your Android phone or tablet as an unofficial Android app (`.apk`), with no laptop or internet connection required.
+
+> **Note:** This is a personal, silly project built just for fun and experimentation.
 
 **Android only:** This release is built exclusively for 64-bit Android devices (Android 10 or newer)—not for Windows, macOS, or Linux desktop computers.
 
