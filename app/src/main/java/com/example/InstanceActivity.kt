@@ -322,6 +322,7 @@ class InstanceActivity : ComponentActivity(),
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLogger.installDefaultHandler(applicationContext)
 
         val requestedId = intent.getStringExtra(EXTRA_INSTANCE_ID)
         val loaded = requestedId?.let { InstanceStore.findById(this, it) }
@@ -341,10 +342,18 @@ class InstanceActivity : ComponentActivity(),
         keyInjector = WebKeyInjector(
             bridgeToken = sessionBridgeToken,
             onModifiersClearedFromPage = {
-                runOnUiThread { touchAccessoryBar?.updateModifierHighlight(keyInjector.modifierState) }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        touchAccessoryBar?.updateModifierHighlight(keyInjector.modifierState)
+                    }
+                }
             },
             onEditableFocusChanged = {
-                runOnUiThread { updateTouchAccessoryBarVisibility() }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        updateTouchAccessoryBarVisibility()
+                    }
+                }
             }
         )
 
@@ -401,7 +410,8 @@ class InstanceActivity : ComponentActivity(),
         container?.addView(promptOverlay)
         setContentView(container)
 
-        ViewCompat.setOnApplyWindowInsetsListener(container!!) { view, insets ->
+        val rootContainer = container ?: return
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
             val barsAndCutout = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
@@ -1144,15 +1154,20 @@ class InstanceActivity : ComponentActivity(),
         val webViewVer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WebView.getCurrentWebViewPackage()?.let { "${it.packageName} ${it.versionName}" } ?: "unknown"
         } else "pre-O"
-        val logTail = serverService?.getLogTail(instanceRecord.id, 40) ?: ""
+        val serverTail = serverService?.getLogTail(instanceRecord.id, 40) ?: ""
+        val crashTail = CrashLogger.readTail(this, 40)
         val diagnostics = buildString {
             appendLine("App: ${BuildConfig.APPLICATION_ID} ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             appendLine("Instance: ${instanceRecord.name} (${instanceRecord.id})")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} / Android SDK ${Build.VERSION.SDK_INT}")
             appendLine("WebView: $webViewVer")
             appendLine("ActivePort: $activePort")
-            appendLine("--- Log Tail ---")
-            append(logTail)
+            if (crashTail.isNotBlank()) {
+                appendLine("--- Crash / WebView Log Tail ---")
+                appendLine(crashTail)
+            }
+            appendLine("--- Server Log Tail ---")
+            append(serverTail)
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText("VSCodium Diagnostics", diagnostics))
@@ -1163,6 +1178,7 @@ class InstanceActivity : ComponentActivity(),
         val parsedColor = ThemeColorHelper.parseCssColor(cssColor) ?: return
         val isDark = !ThemeColorHelper.isLightColor(parsedColor)
         runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
             ThemeColorHelper.saveLastPageColor(this, parsedColor)
             window.decorView.setBackgroundColor(parsedColor)
             container?.setBackgroundColor(parsedColor)
@@ -1178,7 +1194,9 @@ class InstanceActivity : ComponentActivity(),
 
     override fun onIdeDisabledExtensionsChanged(disabledBaseIdsLower: Set<String>) {
         if (!::instanceRecord.isInitialized) return
-        InstanceStore.applyIdeDisabledExtensions(this, instanceRecord.id, disabledBaseIdsLower)?.let { updated ->
+        val updated = InstanceStore.applyIdeDisabledExtensions(applicationContext, instanceRecord.id, disabledBaseIdsLower) ?: return
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
             instanceRecord = updated
             cachedPendingOverridesJson = WebViewConfigurator.buildPendingOverridesJson(updated.pendingEnablementOverrides)
             cachedTrustSettingsJson = ServerInstaller.buildTrustSettingsOverlay(updated).toString()
@@ -1194,8 +1212,10 @@ class InstanceActivity : ComponentActivity(),
 
     override fun onPendingEnablementSynced() {
         if (!::instanceRecord.isInitialized) return
-        InstanceStore.markPendingEnablementSynced(this, instanceRecord.id)
-        InstanceStore.findById(this, instanceRecord.id)?.let { updated ->
+        InstanceStore.markPendingEnablementSynced(applicationContext, instanceRecord.id)
+        val updated = InstanceStore.findById(applicationContext, instanceRecord.id) ?: return
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
             instanceRecord = updated
             cachedPendingOverridesJson = WebViewConfigurator.buildPendingOverridesJson(updated.pendingEnablementOverrides)
         }
@@ -1286,8 +1306,33 @@ class InstanceActivity : ComponentActivity(),
                     showReconcileErrorPage(state)
                 }
             }
-            is ServerService.ServerState.Idle, ServerService.ServerState.Stopped -> Unit
+            is ServerService.ServerState.Idle -> Unit
+            ServerService.ServerState.Stopped -> {
+                if (!exitActionInFlight && currentLoadedUrl != null) {
+                    currentLoadedUrl = null
+                    CrashLogger.log(
+                        this,
+                        "SERVER_STOPPED",
+                        "Server unexpectedly entered Stopped state while workbench was open (instance=${instanceRecord.id})"
+                    )
+                    val combinedTail = buildCombinedDiagnosticTail()
+                    showErrorPage(
+                        title = "Server Stopped",
+                        message = "The VSCodium backend server exited unexpectedly. Tap Retry Server to restart without losing your session.",
+                        logTail = combinedTail
+                    )
+                }
+            }
         }
+    }
+
+    private fun buildCombinedDiagnosticTail(): String {
+        val serverTail = serverService?.getLogTail(instanceRecord.id, 25).orEmpty()
+        val crashTail = CrashLogger.readTail(this, 25)
+        return listOfNotNull(
+            crashTail.takeIf { it.isNotBlank() }?.let { "--- App / WebView Log ---\n$it" },
+            serverTail.takeIf { it.isNotBlank() }?.let { "--- Server Log ---\n$it" }
+        ).joinToString("\n\n")
     }
 
     private fun bindAndStartServerService() {
@@ -1534,25 +1579,49 @@ class InstanceActivity : ComponentActivity(),
         return Uri.fromFile(cacheFile)
     }
 
-    override fun onRenderProcessGone() {
+    override fun onRenderProcessGone(didCrash: Boolean, rendererPriorityAtExit: Int?) {
+        if (isFinishing || isDestroyed) return
+        CrashLogger.log(
+            this,
+            "RENDERER_GONE",
+            "Recovering WebView in InstanceActivity didCrash=$didCrash priority=$rendererPriorityAtExit instance=${instanceRecord.id}"
+        )
         val shouldReload = crashGuard.recordCrashAndShouldAutoReload(System.currentTimeMillis())
         val reloadUrl = currentLoadedUrl
         currentLoadedUrl = null
-        webView?.destroy()
-        webView = null
+        bridgesInstalledForPort = 0
+        isShowingLoadingHtml = false
+        keyInjector.resetFocusState()
+        teardownWebViewSafely()
         setupWebView()
 
         if (!shouldReload) {
             showErrorPage(
                 title = "Editor Renderer Crashed",
                 message = "The Android WebView renderer stopped multiple times in a row (often due to low memory). Close heavy tabs or tap Retry Server to recover.",
-                logTail = serverService?.getLogTail(instanceRecord.id) ?: ""
+                logTail = buildCombinedDiagnosticTail()
             )
             return
         }
         if (!reloadUrl.isNullOrBlank()) {
             currentLoadedUrl = reloadUrl
             loadWorkbenchIntoWebView(reloadUrl)
+        } else {
+            val state = serverService?.getState(instanceRecord.id)
+            if (state is ServerService.ServerState.Ready) {
+                val targetUrl = buildWorkbenchUrl(
+                    port = state.port,
+                    token = state.token,
+                    openTarget = instanceRecord.resolveOpenTarget()
+                )
+                currentLoadedUrl = targetUrl
+                webView?.let { wv ->
+                    installPortDocumentScripts(wv, state.port)
+                    loadWorkbenchIntoWebView(targetUrl)
+                }
+            } else {
+                onRetryServer()
+            }
         }
     }
 

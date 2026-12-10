@@ -3627,6 +3627,11 @@
         entry.sbDrag.slider.dispatchEvent(makeSyntheticPointerEvent('pointermove', entry.sbDrag.anchorX, curY));
       } catch (_) {}
       updateTouchScrollbarGeometry(entry);
+      if (scrollable.classList && scrollable.classList.contains('xterm-scrollable-element')) {
+        syncTermJumpBottomButton(scrollable.closest ? scrollable.closest('.terminal-wrapper') : null);
+      } else if (editorSelState.editorEl && scrollable.closest && scrollable.closest('.monaco-editor') === editorSelState.editorEl) {
+        syncEditorSelectionOverlays(editorSelState.editorEl);
+      }
     };
 
     var endDrag = function(clientY) {
@@ -3733,6 +3738,10 @@
     wireContextViewBlocks();
     syncFloatingBackdrops();
     attachAllTouchScrollbars();
+    syncTermJumpBottomButton();
+    if (editorSelState.editorEl) {
+      syncEditorSelectionOverlays(editorSelState.editorEl);
+    }
 
     if (lastReportedDrawerOpen !== drawerOpen) {
       var prevDrawerOpen = lastReportedDrawerOpen;
@@ -4317,12 +4326,21 @@
   window.addEventListener('touchcancel', endTouch, { capture: false, passive: true });
 
   // =====================================================================
-  // Editor Long-Press Floating Context Menu (keeps soft keyboard open)
+  // Editor Long-Press Selection, Handles, & Floating Toolbar (keeps keyboard open)
   // =====================================================================
   var editorMenuEl = null;
   var editorLongPressTimer = 0;
   var editorTouchStart = null;
   var editorMenuJustOpenedAt = 0;
+  var editorHoldTriggeredThisTouch = false;
+  var editorSelState = {
+    editorEl: null,
+    targetZone: null,
+    handleStartEl: null,
+    handleEndEl: null,
+    dragRole: null,
+    syncTimer: 0
+  };
 
   function dismissEditorTouchMenu() {
     if (editorLongPressTimer) {
@@ -4335,7 +4353,99 @@
     editorMenuEl = null;
   }
 
-  function showEditorTouchMenu(x, y, targetEl) {
+  function clearEditorSelectionOverlays() {
+    dismissEditorTouchMenu();
+    if (editorSelState.syncTimer) {
+      clearTimeout(editorSelState.syncTimer);
+      editorSelState.syncTimer = 0;
+    }
+    var els = [editorSelState.handleStartEl, editorSelState.handleEndEl];
+    for (var i = 0; i < els.length; i++) {
+      if (els[i] && els[i].parentNode) els[i].parentNode.removeChild(els[i]);
+    }
+    editorSelState.handleStartEl = null;
+    editorSelState.handleEndEl = null;
+    editorSelState.dragRole = null;
+    editorSelState.editorEl = null;
+    editorSelState.targetZone = null;
+  }
+
+  function focusEditorInputSafely(editorEl, fallbackTarget) {
+    var focusEl = null;
+    if (editorEl) {
+      focusEl = editorEl.querySelector('.native-edit-context, .inputarea');
+    }
+    if (!focusEl) focusEl = fallbackTarget;
+    if (focusEl && typeof focusEl.focus === 'function') {
+      try { focusEl.focus({ preventScroll: true }); } catch (_) { try { focusEl.focus(); } catch (_) {} }
+    }
+  }
+
+  function pickMonacoMouseTarget(editorEl, clientX, clientY) {
+    if (!editorEl) return null;
+    var viewLines = editorEl.querySelector('.view-lines');
+    var hit = null;
+    try { hit = document.elementFromPoint(clientX, clientY); } catch (_) {}
+    if (hit && editorEl.contains(hit) && (!viewLines || viewLines.contains(hit)) &&
+        !(hit.classList && (hit.classList.contains('inputarea') || hit.classList.contains('native-edit-context')))) {
+      return hit;
+    }
+    if (viewLines) {
+      var lines = viewLines.querySelectorAll('.view-line');
+      for (var i = 0; i < lines.length; i++) {
+        var lr = lines[i].getBoundingClientRect();
+        if (lr && lr.height > 0 && clientY >= lr.top && clientY <= lr.bottom) {
+          return lines[i];
+        }
+      }
+      return viewLines;
+    }
+    return editorEl;
+  }
+
+  function dispatchMonacoMouse(type, target, clientX, clientY, detail, shiftKey) {
+    if (!target) return;
+    try {
+      target.dispatchEvent(new MouseEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        button: 0,
+        buttons: type === 'mouseup' ? 0 : 1,
+        clientX: clientX,
+        clientY: clientY,
+        detail: detail || 1,
+        shiftKey: !!shiftKey
+      }));
+    } catch (_) {}
+  }
+
+  function getMonacoSelectionRects(editorEl) {
+    if (!editorEl || !editorEl.isConnected) return [];
+    var edRect = editorEl.getBoundingClientRect();
+    if (!edRect || edRect.width < 20 || edRect.height < 20) return [];
+    var nodes = editorEl.querySelectorAll('.view-overlays .selected-text, .selected-text');
+    var rects = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var r = nodes[i].getBoundingClientRect();
+      if (!r || r.width < 1 || r.height < 4) continue;
+      if (r.bottom <= edRect.top || r.top >= edRect.bottom) continue;
+      if (r.right <= edRect.left || r.left >= edRect.right) continue;
+      rects.push({
+        left: Math.max(edRect.left, r.left),
+        top: Math.max(edRect.top, r.top),
+        right: Math.min(edRect.right, r.right),
+        bottom: Math.min(edRect.bottom, r.bottom)
+      });
+    }
+    rects.sort(function(a, b) {
+      var dy = Math.round(a.top) - Math.round(b.top);
+      return dy !== 0 ? dy : (a.left - b.left);
+    });
+    return rects;
+  }
+
+  function buildEditorTouchMenuBar(x, y, targetEl) {
     dismissEditorTouchMenu();
     editorMenuJustOpenedAt = Date.now();
     var bar = document.createElement('div');
@@ -4344,11 +4454,11 @@
     bar.setAttribute('aria-label', 'Editor clipboard actions');
 
     var actions = [
-      { id: 'cut', label: 'Cut' },
       { id: 'copy', label: 'Copy' },
+      { id: 'cut', label: 'Cut' },
       { id: 'paste', label: 'Paste' },
       { id: 'selectAll', label: 'Select All' },
-      { id: 'contextMenu', label: 'More' }
+      { id: 'undo', label: 'Undo' }
     ];
 
     for (var i = 0; i < actions.length; i++) {
@@ -4381,51 +4491,240 @@
 
     document.body.appendChild(bar);
     editorMenuEl = bar;
+    positionEditorTouchMenu(x, y);
+  }
 
+  function positionEditorTouchMenu(x, y, optBottomY) {
+    if (!editorMenuEl || !editorMenuEl.isConnected) return;
+    editorMenuEl.style.display = 'inline-flex';
     var vvW = (window.visualViewport && window.visualViewport.width) || window.innerWidth || 360;
     var vvH = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 640;
     var vvLeft = (window.visualViewport && window.visualViewport.offsetLeft) || 0;
     var vvTop = (window.visualViewport && window.visualViewport.offsetTop) || 0;
-    var rect = bar.getBoundingClientRect();
+    var rect = editorMenuEl.getBoundingClientRect();
     var left = Math.round(x - rect.width / 2);
     left = Math.max(vvLeft + 8, Math.min(vvLeft + vvW - rect.width - 8, left));
     var top = Math.round(y - rect.height - 16);
     if (top < vvTop + 8) {
-      top = Math.min(vvTop + vvH - rect.height - 8, Math.round(y + 18));
+      var belowBase = (typeof optBottomY === 'number' ? optBottomY : y) + 42;
+      top = Math.min(vvTop + vvH - rect.height - 8, Math.round(belowBase));
     }
-    bar.style.left = left + 'px';
-    bar.style.top = top + 'px';
+    editorMenuEl.style.left = left + 'px';
+    editorMenuEl.style.top = top + 'px';
+  }
+
+  function showEditorTouchMenu(x, y, targetEl) {
+    buildEditorTouchMenuBar(x, y, targetEl);
+  }
+
+  function createEditorHandleElement(role) {
+    var el = document.createElement('div');
+    el.setAttribute('data-vsc-role', role === 'start' ? 'editor-handle-start' : 'editor-handle-end');
+    el.setAttribute('aria-label', role === 'start' ? 'Editor selection start handle' : 'Editor selection end handle');
+
+    var startDrag = function(ev) {
+      if (ev.cancelable) ev.preventDefault();
+      ev.stopPropagation();
+      var ed = editorSelState.editorEl;
+      if (!ed || !ed.isConnected) return;
+      editorSelState.dragRole = role;
+      if (editorMenuEl) {
+        editorMenuEl.style.display = 'none';
+      }
+      focusEditorInputSafely(ed, editorSelState.targetZone);
+      var rects = getMonacoSelectionRects(ed);
+      if (rects.length > 0) {
+        var first = rects[0];
+        var last = rects[rects.length - 1];
+        var oppX = role === 'start'
+          ? Math.max(last.left + 1, last.right - 1)
+          : Math.min(first.right - 1, first.left + 1);
+        var oppY = role === 'start'
+          ? (last.top + last.bottom) / 2
+          : (first.top + first.bottom) / 2;
+        var curX = role === 'start'
+          ? Math.min(first.right - 1, first.left + 1)
+          : Math.max(last.left + 1, last.right - 1);
+        var curY = role === 'start'
+          ? (first.top + first.bottom) / 2
+          : (last.top + last.bottom) / 2;
+        var oppTarget = pickMonacoMouseTarget(ed, oppX, oppY);
+        var curTarget = pickMonacoMouseTarget(ed, curX, curY);
+        dispatchMonacoMouse('mousedown', oppTarget, oppX, oppY, 1, false);
+        dispatchMonacoMouse('mouseup', oppTarget, oppX, oppY, 1, false);
+        dispatchMonacoMouse('mousedown', curTarget, curX, curY, 1, true);
+        dispatchMonacoMouse('mouseup', curTarget, curX, curY, 1, true);
+      }
+    };
+
+    var moveDrag = function(ev) {
+      if (editorSelState.dragRole !== role || !ev.touches || ev.touches.length !== 1) return;
+      if (ev.cancelable) ev.preventDefault();
+      ev.stopPropagation();
+      var ed = editorSelState.editorEl;
+      if (!ed || !ed.isConnected) return;
+      var t = ev.touches[0];
+      var edRect = ed.getBoundingClientRect();
+      var linesEl = ed.querySelector('.view-lines') || ed;
+      var lRect = linesEl.getBoundingClientRect();
+      var sampleX = Math.max(lRect.left + 2, Math.min(lRect.right - 2, t.clientX));
+      var sampleY = Math.max(edRect.top + 4, Math.min(edRect.bottom - 4, t.clientY - 22));
+      var target = pickMonacoMouseTarget(ed, sampleX, sampleY);
+      dispatchMonacoMouse('mousedown', target, sampleX, sampleY, 1, true);
+      dispatchMonacoMouse('mousemove', target, sampleX, sampleY, 1, true);
+      dispatchMonacoMouse('mouseup', target, sampleX, sampleY, 1, true);
+      if (t.clientY < edRect.top + 30 || t.clientY > edRect.bottom - 30) {
+        var scrollTarget = ed.querySelector('.monaco-scrollable-element') || target;
+        if (scrollTarget) {
+          try {
+            scrollTarget.dispatchEvent(new WheelEvent('wheel', {
+              deltaY: t.clientY < edRect.top + 30 ? -24 : 24,
+              deltaMode: 0,
+              bubbles: true,
+              cancelable: true
+            }));
+          } catch (_) {}
+        }
+      }
+      if (editorSelState.syncTimer) clearTimeout(editorSelState.syncTimer);
+      editorSelState.syncTimer = setTimeout(function() {
+        editorSelState.syncTimer = 0;
+        syncEditorSelectionOverlays(ed);
+      }, 12);
+    };
+
+    var endDrag = function(ev) {
+      if (editorSelState.dragRole !== role) return;
+      if (ev.cancelable) ev.preventDefault();
+      ev.stopPropagation();
+      editorSelState.dragRole = null;
+      var ed = editorSelState.editorEl;
+      setTimeout(function() {
+        syncEditorSelectionOverlays(ed, { showMenu: true });
+      }, 24);
+    };
+
+    el.addEventListener('touchstart', startDrag, { capture: true, passive: false });
+    el.addEventListener('touchmove', moveDrag, { capture: true, passive: false });
+    el.addEventListener('touchend', endDrag, { capture: true, passive: false });
+    el.addEventListener('touchcancel', endDrag, { capture: true, passive: false });
+    el.addEventListener('mousedown', startDrag, true);
+    return el;
+  }
+
+  function syncEditorSelectionOverlays(preferredEditor, opts) {
+    var ed = (preferredEditor && preferredEditor.isConnected) ? preferredEditor : editorSelState.editorEl;
+    if (!ed || !ed.isConnected) {
+      clearEditorSelectionOverlays();
+      return false;
+    }
+    editorSelState.editorEl = ed;
+    var rects = getMonacoSelectionRects(ed);
+    if (rects.length === 0) {
+      if (editorSelState.handleStartEl && editorSelState.handleStartEl.parentNode) {
+        editorSelState.handleStartEl.parentNode.removeChild(editorSelState.handleStartEl);
+      }
+      if (editorSelState.handleEndEl && editorSelState.handleEndEl.parentNode) {
+        editorSelState.handleEndEl.parentNode.removeChild(editorSelState.handleEndEl);
+      }
+      editorSelState.handleStartEl = null;
+      editorSelState.handleEndEl = null;
+      if (opts && opts.showMenu && opts.menuAnchor) {
+        buildEditorTouchMenuBar(opts.menuAnchor.x, opts.menuAnchor.y, opts.menuAnchor.zone || editorSelState.targetZone);
+      } else if (!(opts && opts.keepMenuIfEmpty)) {
+        dismissEditorTouchMenu();
+      }
+      if (window.__vscodiumKeys && typeof window.__vscodiumKeys.syncSelectionState === 'function') {
+        try { window.__vscodiumKeys.syncSelectionState(false); } catch (_) {}
+      }
+      return false;
+    }
+
+    var first = rects[0];
+    var last = rects[rects.length - 1];
+    var vvW = (window.visualViewport && window.visualViewport.width) || window.innerWidth || 360;
+    var vvH = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 640;
+
+    if (!editorSelState.handleStartEl) {
+      editorSelState.handleStartEl = createEditorHandleElement('start');
+      document.body.appendChild(editorSelState.handleStartEl);
+    }
+    if (!editorSelState.handleEndEl) {
+      editorSelState.handleEndEl = createEditorHandleElement('end');
+      document.body.appendChild(editorSelState.handleEndEl);
+    }
+
+    editorSelState.handleStartEl.style.left = Math.max(2, Math.min(vvW - 30, Math.round(first.left - 24))) + 'px';
+    editorSelState.handleStartEl.style.top = Math.max(2, Math.min(vvH - 38, Math.round(first.bottom))) + 'px';
+
+    editorSelState.handleEndEl.style.left = Math.max(2, Math.min(vvW - 30, Math.round(last.right - 4))) + 'px';
+    editorSelState.handleEndEl.style.top = Math.max(2, Math.min(vvH - 38, Math.round(last.bottom))) + 'px';
+
+    if ((opts && opts.showMenu || (editorMenuEl && editorMenuEl.isConnected)) && !editorSelState.dragRole) {
+      var centerX = Math.round((first.left + last.right) / 2);
+      var anchorTop = Math.round(first.top);
+      var anchorBottom = Math.round(Math.max(first.bottom, last.bottom));
+      if (!editorMenuEl || !editorMenuEl.isConnected) {
+        buildEditorTouchMenuBar(centerX, anchorTop, editorSelState.targetZone || ed);
+      } else {
+        positionEditorTouchMenu(centerX, anchorTop, anchorBottom);
+      }
+    }
+
+    if (window.__vscodiumKeys && typeof window.__vscodiumKeys.syncSelectionState === 'function') {
+      try { window.__vscodiumKeys.syncSelectionState(true); } catch (_) {}
+    }
+    return true;
   }
 
   function runEditorMenuAction(actionId, x, y, targetEl) {
-    dismissEditorTouchMenu();
-    if (actionId === 'contextMenu') {
-      var ctxTarget = targetEl || document.activeElement || document.querySelector('.monaco-editor .view-lines');
-      if (ctxTarget) {
-        try {
-          var gEv = new CustomEvent('-monaco-gesturecontextmenu', {
-            bubbles: true,
-            cancelable: true,
-            detail: { initialTarget: ctxTarget, pageX: x, pageY: y, clientX: x, clientY: y }
+    var activeEd = editorSelState.editorEl || (targetEl && targetEl.closest ? targetEl.closest('.monaco-editor') : null);
+    if (actionId === 'selectAll') {
+      if (window.__vscodiumKeys && typeof window.__vscodiumKeys.performEditAction === 'function') {
+        window.__vscodiumKeys.performEditAction('selectAll');
+      }
+      if (activeEd) {
+        editorSelState.editorEl = activeEd;
+        setTimeout(function() {
+          syncEditorSelectionOverlays(activeEd, {
+            showMenu: true,
+            keepMenuIfEmpty: true,
+            menuAnchor: { x: x, y: y, zone: targetEl }
           });
-          ctxTarget.dispatchEvent(gEv);
-        } catch (_) {}
-        try {
-          ctxTarget.dispatchEvent(new MouseEvent('contextmenu', {
-            bubbles: true,
-            cancelable: true,
-            clientX: x,
-            clientY: y,
-            button: 2
-          }));
-        } catch (_) {}
+        }, 25);
+        setTimeout(function() {
+          syncEditorSelectionOverlays(activeEd, {
+            showMenu: true,
+            keepMenuIfEmpty: true,
+            menuAnchor: { x: x, y: y, zone: targetEl }
+          });
+        }, 90);
       }
       return;
     }
+
     if (window.__vscodiumKeys && typeof window.__vscodiumKeys.performEditAction === 'function') {
       window.__vscodiumKeys.performEditAction(actionId);
     }
+
+    if (actionId === 'undo') {
+      dismissEditorTouchMenu();
+      if (activeEd) {
+        setTimeout(function() {
+          syncEditorSelectionOverlays(activeEd);
+        }, 40);
+      }
+      return;
+    }
+
+    clearEditorSelectionOverlays();
   }
+
+  window.__vscodiumEditorSelection = {
+    sync: function() { return syncEditorSelectionOverlays(editorSelState.editorEl); },
+    clear: clearEditorSelectionOverlays,
+    hasHandles: function() { return !!(editorSelState.handleStartEl || editorSelState.handleEndEl); }
+  };
 
   function ensureEditorLongPressListeners() {
     if (!document.body || document.body.__vscEditorLongPressWired) return;
@@ -4433,19 +4732,27 @@
 
     document.body.addEventListener('touchstart', function(e) {
       var deepTarget = getDeepEventTarget(e);
-      if (deepTarget && deepTarget.closest && deepTarget.closest('[data-vsc-role="editor-touch-menu"]')) {
+      if (deepTarget && deepTarget.closest &&
+          (deepTarget.closest('[data-vsc-role="editor-touch-menu"]') ||
+           deepTarget.closest('[data-vsc-role="editor-handle-start"]') ||
+           deepTarget.closest('[data-vsc-role="editor-handle-end"]'))) {
         return;
       }
       dismissEditorTouchMenu();
+      editorHoldTriggeredThisTouch = false;
       if (!e.touches || e.touches.length !== 1) {
         editorTouchStart = null;
         return;
       }
-      if (!deepTarget || !deepTarget.closest) return;
+      if (!deepTarget || !deepTarget.closest) {
+        clearEditorSelectionOverlays();
+        return;
+      }
       if (deepTarget.closest('.terminal-wrapper') ||
           deepTarget.closest('[data-vsc-role="touch-scrollbar"]') ||
           deepTarget.closest('[data-vsc-role="sidebar-handle"]') ||
           deepTarget.closest('[data-vsc-role="sidebar-edge-tab"]')) {
+        clearEditorSelectionOverlays();
         return;
       }
       var monacoZone = deepTarget.closest('.monaco-editor .view-lines, .monaco-editor .lines-content, .monaco-editor .native-edit-context, .monaco-editor .inputarea');
@@ -4455,30 +4762,53 @@
       var zone = monacoZone || plainZone;
       if (!zone) {
         editorTouchStart = null;
+        clearEditorSelectionOverlays();
         return;
       }
+      var monacoEd = monacoZone ? (monacoZone.closest ? monacoZone.closest('.monaco-editor') : null) : null;
       var t = e.touches[0];
       editorTouchStart = {
         x: t.clientX,
         y: t.clientY,
         target: deepTarget,
-        zone: zone
+        zone: zone,
+        editorEl: monacoEd,
+        moved: false
       };
       if (editorLongPressTimer) clearTimeout(editorLongPressTimer);
       editorLongPressTimer = setTimeout(function() {
         editorLongPressTimer = 0;
-        if (!editorTouchStart) return;
+        if (!editorTouchStart || editorTouchStart.moved) return;
         var s = editorTouchStart;
         editorTouchStart = null;
-        showEditorTouchMenu(s.x, s.y, s.zone);
+        editorHoldTriggeredThisTouch = true;
+        if (s.editorEl) {
+          editorSelState.editorEl = s.editorEl;
+          editorSelState.targetZone = s.zone;
+          focusEditorInputSafely(s.editorEl, s.zone);
+          var wordTarget = pickMonacoMouseTarget(s.editorEl, s.x, s.y);
+          dispatchMonacoMouse('mousedown', wordTarget, s.x, s.y, 1, false);
+          dispatchMonacoMouse('mouseup', wordTarget, s.x, s.y, 1, false);
+          dispatchMonacoMouse('mousedown', wordTarget, s.x, s.y, 2, false);
+          dispatchMonacoMouse('mouseup', wordTarget, s.x, s.y, 2, false);
+          setTimeout(function() {
+            syncEditorSelectionOverlays(s.editorEl, {
+              showMenu: true,
+              keepMenuIfEmpty: true,
+              menuAnchor: { x: s.x, y: s.y, zone: s.zone }
+            });
+          }, 32);
+        } else {
+          showEditorTouchMenu(s.x, s.y, s.zone);
+        }
       }, 450);
     }, { capture: true, passive: true });
 
     document.body.addEventListener('touchmove', function(e) {
       if (!editorTouchStart || !e.touches || e.touches.length !== 1) return;
       var t = e.touches[0];
-      if (Math.abs(t.clientX - editorTouchStart.x) > 12 || Math.abs(t.clientY - editorTouchStart.y) > 12) {
-        editorTouchStart = null;
+      if (Math.abs(t.clientX - editorTouchStart.x) > 10 || Math.abs(t.clientY - editorTouchStart.y) > 10) {
+        editorTouchStart.moved = true;
         if (editorLongPressTimer) {
           clearTimeout(editorLongPressTimer);
           editorLongPressTimer = 0;
@@ -4486,18 +4816,56 @@
       }
     }, { capture: true, passive: true });
 
-    var clearEditorHold = function() {
+    var finishEditorTouch = function() {
+      var hadMoved = !!(editorTouchStart && editorTouchStart.moved);
+      var hadEd = editorTouchStart ? editorTouchStart.editorEl : null;
       editorTouchStart = null;
       if (editorLongPressTimer) {
         clearTimeout(editorLongPressTimer);
         editorLongPressTimer = 0;
       }
+      if (editorHoldTriggeredThisTouch) {
+        editorHoldTriggeredThisTouch = false;
+        return;
+      }
+      if (!editorSelState.dragRole) {
+        if (hadMoved && editorSelState.editorEl) {
+          if (editorSelState.syncTimer) clearTimeout(editorSelState.syncTimer);
+          editorSelState.syncTimer = setTimeout(function() {
+            editorSelState.syncTimer = 0;
+            syncEditorSelectionOverlays(editorSelState.editorEl);
+          }, 30);
+        } else if (!hadMoved && hadEd && (editorSelState.handleStartEl || editorSelState.handleEndEl)) {
+          setTimeout(function() {
+            if (!editorSelState.dragRole) {
+              syncEditorSelectionOverlays(hadEd);
+            }
+          }, 50);
+        }
+      }
     };
-    document.body.addEventListener('touchend', clearEditorHold, { capture: true, passive: true });
-    document.body.addEventListener('touchcancel', clearEditorHold, { capture: true, passive: true });
+    document.body.addEventListener('touchend', finishEditorTouch, { capture: true, passive: true });
+    document.body.addEventListener('touchcancel', finishEditorTouch, { capture: true, passive: true });
+
+    var handleEditorScroll = function(ev) {
+      if (!editorSelState.editorEl || editorSelState.dragRole) return;
+      var t = ev && ev.target;
+      if (t && t.closest && t.closest('.monaco-editor') === editorSelState.editorEl) {
+        if (editorSelState.syncTimer) clearTimeout(editorSelState.syncTimer);
+        editorSelState.syncTimer = setTimeout(function() {
+          editorSelState.syncTimer = 0;
+          syncEditorSelectionOverlays(editorSelState.editorEl);
+        }, 24);
+      }
+    };
+    document.addEventListener('scroll', handleEditorScroll, { capture: true, passive: true });
+    document.addEventListener('wheel', handleEditorScroll, { capture: true, passive: true });
+
     window.addEventListener('keydown', function(ev) {
-      if (editorMenuEl && ev.key !== 'Shift' && ev.key !== 'Control' && ev.key !== 'Alt') {
-        dismissEditorTouchMenu();
+      if (ev.key !== 'Shift' && ev.key !== 'Control' && ev.key !== 'Alt' && ev.key !== 'Meta') {
+        if (editorMenuEl || editorSelState.handleStartEl || editorSelState.handleEndEl) {
+          clearEditorSelectionOverlays();
+        }
       }
     }, true);
   }
@@ -5246,18 +5614,199 @@
 
   window.addEventListener('keydown', handleTerminalKeyboardShortcuts, true);
 
+  var termJumpBottomEl = null;
+  var termMomentumTimer = 0;
+  var termMomentumState = null;
+
+  function stopTermMomentum() {
+    if (termMomentumTimer) {
+      clearTimeout(termMomentumTimer);
+      termMomentumTimer = 0;
+    }
+    termMomentumState = null;
+  }
+
+  function ensureTermJumpBottomElement() {
+    if (termJumpBottomEl && termJumpBottomEl.isConnected) return termJumpBottomEl;
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('data-vsc-role', 'term-jump-bottom');
+    btn.setAttribute('data-vsc-visible', 'false');
+    btn.setAttribute('aria-label', 'Jump to bottom');
+    btn.setAttribute('title', 'Jump to bottom');
+    btn.textContent = '↓ Bottom';
+
+    var preventFocusLoss = function(ev) {
+      if (ev.cancelable) ev.preventDefault();
+      ev.stopPropagation();
+    };
+    var doJump = function(ev) {
+      if (ev.cancelable) ev.preventDefault();
+      ev.stopPropagation();
+      stopTermMomentum();
+      var resolved = resolveTerminalWrapAndInstance(termSelState.wrap);
+      if (resolved && resolved.term) {
+        try {
+          if (typeof resolved.term.scrollToBottom === 'function') {
+            resolved.term.scrollToBottom();
+          } else {
+            var buf = resolved.term.buffer && resolved.term.buffer.active;
+            if (buf && typeof resolved.term.scrollLines === 'function') {
+              resolved.term.scrollLines(Math.max(0, (buf.baseY || 0) - (buf.viewportY || 0)));
+            }
+          }
+        } catch (_) {}
+        var sbEl = resolved.wrap.querySelector('.xterm-scrollable-element');
+        if (sbEl && sbEl.__vscTouchSbEntry) {
+          showTouchScrollbarBriefly(sbEl.__vscTouchSbEntry);
+        }
+        var ta = resolved.wrap.querySelector('.xterm-helper-textarea');
+        if (ta && typeof ta.focus === 'function') {
+          try { ta.focus({ preventScroll: true }); } catch (_) {}
+        }
+      }
+      syncTermJumpBottomButton(resolved ? resolved.wrap : null, resolved ? resolved.term : null);
+      if (termSelState.handleStartEl || termSelState.handleEndEl) {
+        positionTermSelectionOverlays();
+      }
+    };
+    btn.addEventListener('touchstart', preventFocusLoss, { capture: true, passive: false });
+    btn.addEventListener('mousedown', preventFocusLoss, true);
+    btn.addEventListener('pointerdown', preventFocusLoss, true);
+    btn.addEventListener('touchend', doJump, { capture: true, passive: false });
+    btn.addEventListener('click', doJump, true);
+    document.body.appendChild(btn);
+    termJumpBottomEl = btn;
+    return btn;
+  }
+
+  function syncTermJumpBottomButton(preferredWrap, preferredTerm) {
+    var resolved = preferredTerm && preferredWrap && preferredWrap.isConnected
+      ? { wrap: preferredWrap, term: preferredTerm }
+      : resolveTerminalWrapAndInstance(preferredWrap);
+    if (!resolved || !resolved.wrap || !resolved.term) {
+      if (termJumpBottomEl) termJumpBottomEl.setAttribute('data-vsc-visible', 'false');
+      return;
+    }
+    var wrap = resolved.wrap;
+    var term = resolved.term;
+    if (!term.__vscScrollHooked && typeof term.onScroll === 'function') {
+      term.__vscScrollHooked = true;
+      try {
+        term.onScroll(function() {
+          syncTermJumpBottomButton(wrap, term);
+          if (termSelState.handleStartEl || termSelState.handleEndEl) {
+            positionTermSelectionOverlays();
+          }
+        });
+      } catch (_) {}
+    }
+    var buf = term.buffer && term.buffer.active;
+    var wrapRect = wrap.getBoundingClientRect();
+    var isHidden = !wrapRect || wrapRect.width < 40 || wrapRect.height < 40 || wrap.offsetParent === null;
+    var isScrolledUp = !isHidden && !!buf && buf.type !== 'alternate' && (buf.baseY || 0) > 0 && (buf.viewportY || 0) < (buf.baseY || 0);
+    if (!isScrolledUp) {
+      if (termJumpBottomEl) termJumpBottomEl.setAttribute('data-vsc-visible', 'false');
+      return;
+    }
+    var btn = ensureTermJumpBottomElement();
+    btn.setAttribute('data-vsc-visible', 'true');
+    var vvW = (window.visualViewport && window.visualViewport.width) || window.innerWidth || 360;
+    var vvH = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 640;
+    var btnRect = btn.getBoundingClientRect();
+    var bw = Math.max(44, Math.round((btnRect && btnRect.width) || 92));
+    var bh = Math.max(44, Math.round((btnRect && btnRect.height) || 44));
+    var left = Math.max(8, Math.min(vvW - bw - 8, Math.round(wrapRect.right - bw - 14)));
+    var top = Math.max(8, Math.min(vvH - bh - 8, Math.round(wrapRect.bottom - bh - 12)));
+    btn.style.left = left + 'px';
+    btn.style.top = top + 'px';
+  }
+
+  function scrollTerminalByPx(wrap, term, deltaPx, stateObj) {
+    if (!wrap || !wrap.isConnected) return { scrolled: false, atBoundary: true };
+    var resolvedTerm = term || wrap.xterm || null;
+    var buf = resolvedTerm && resolvedTerm.buffer && resolvedTerm.buffer.active;
+    var atBoundary = false;
+
+    if (buf && buf.type !== 'alternate' && (buf.baseY || 0) > 0 && typeof resolvedTerm.scrollLines === 'function') {
+      var m = getTermMetrics(wrap, resolvedTerm);
+      var cellH = Math.max(8, m.cellH || 18);
+      stateObj.scrollAccum = (stateObj.scrollAccum || 0) + deltaPx;
+      var lines = Math.trunc(stateObj.scrollAccum / cellH);
+      if (lines !== 0) {
+        stateObj.scrollAccum -= lines * cellH;
+        try { resolvedTerm.scrollLines(lines); } catch (_) {}
+      }
+      var curY = buf.viewportY || 0;
+      var maxY = buf.baseY || 0;
+      atBoundary = (deltaPx < 0 && curY <= 0) || (deltaPx > 0 && curY >= maxY);
+    } else {
+      var wheelTarget = wrap.querySelector('.xterm-screen') || wrap.querySelector('.xterm-scrollable-element');
+      if (wheelTarget) {
+        try {
+          wheelTarget.dispatchEvent(new WheelEvent('wheel', {
+            deltaY: deltaPx * 1.4,
+            deltaMode: 0,
+            bubbles: true,
+            cancelable: true
+          }));
+        } catch (_) {}
+      }
+    }
+
+    var sbEl = wrap.querySelector('.xterm-scrollable-element');
+    if (sbEl && sbEl.__vscTouchSbEntry) {
+      showTouchScrollbarBriefly(sbEl.__vscTouchSbEntry);
+    }
+    syncTermJumpBottomButton(wrap, resolvedTerm);
+    if (termSelState.handleStartEl || termSelState.handleEndEl) {
+      positionTermSelectionOverlays();
+    }
+    return { scrolled: true, atBoundary: atBoundary };
+  }
+
+  function startTermMomentum(wrap, initialVelocityPxPerMs, initialAccum) {
+    stopTermMomentum();
+    if (!wrap || !wrap.isConnected) return;
+    var clampedV = Math.max(-4.5, Math.min(4.5, initialVelocityPxPerMs));
+    if (Math.abs(clampedV) < 0.12) return;
+    termMomentumState = {
+      wrap: wrap,
+      v: clampedV,
+      scrollAccum: initialAccum || 0
+    };
+    var step = function() {
+      var st = termMomentumState;
+      if (!st || !st.wrap || !st.wrap.isConnected) {
+        stopTermMomentum();
+        return;
+      }
+      var deltaPx = st.v * 16;
+      st.v *= 0.92;
+      var res = scrollTerminalByPx(st.wrap, st.wrap.xterm || null, deltaPx, st);
+      if (!res.scrolled || res.atBoundary || Math.abs(st.v) < 0.04) {
+        stopTermMomentum();
+        return;
+      }
+      termMomentumTimer = setTimeout(step, 16);
+    };
+    termMomentumTimer = setTimeout(step, 16);
+  }
+
   function ensureTerminalBodyListeners() {
     ensureEditorLongPressListeners();
     if (!document.body || document.body.__vscTermTouchWired) return;
     document.body.__vscTermTouchWired = true;
 
     document.body.addEventListener('touchstart', function(e) {
+      stopTermMomentum();
       var deepTarget = getDeepEventTarget(e);
       if (deepTarget && deepTarget.closest &&
           (deepTarget.closest('[data-vsc-role="term-handle-start"]') ||
            deepTarget.closest('[data-vsc-role="term-handle-end"]') ||
            deepTarget.closest('[data-vsc-role="term-touch-menu"]') ||
-           deepTarget.closest('[data-vsc-role="term-sel-badge"]'))) {
+           deepTarget.closest('[data-vsc-role="term-sel-badge"]') ||
+           deepTarget.closest('[data-vsc-role="term-jump-bottom"]'))) {
         return;
       }
 
@@ -5303,9 +5852,13 @@
         startX: t.clientX,
         startY: t.clientY,
         lastY: t.clientY,
+        lastTime: Date.now(),
+        velocityPxPerMs: 0,
+        scrollAccum: 0,
         moved: false,
         isOnScreen: !!target.closest('.xterm-screen')
       };
+      syncTermJumpBottomButton(termWrap, termWrap.xterm || null);
 
       if (termTouchSession.isOnScreen) {
         termLongPressTimer = setTimeout(function() {
@@ -5330,40 +5883,30 @@
     }, { capture: false, passive: true });
 
     document.body.addEventListener('touchmove', function(e) {
-      if (!termTouchSession || !e.touches || e.touches.length !== 1) return;
+      if (!termTouchSession || termHoldTriggeredThisTouch || termSelState.dragRole || !e.touches || e.touches.length !== 1) return;
       var t = e.touches[0];
-      if (Math.abs(t.clientX - termTouchSession.startX) > 10 || Math.abs(t.clientY - termTouchSession.startY) > 10) {
+      if (!termTouchSession.moved && (Math.abs(t.clientX - termTouchSession.startX) > 10 || Math.abs(t.clientY - termTouchSession.startY) > 10)) {
         termTouchSession.moved = true;
         if (termLongPressTimer) {
           clearTimeout(termLongPressTimer);
           termLongPressTimer = 0;
         }
       }
-      if (!termTouchSession.isOnScreen) {
-        var stepY = termTouchSession.lastY - t.clientY;
-        termTouchSession.lastY = t.clientY;
-        if (Math.abs(stepY) >= 1) {
-          var wheelTarget = termTouchSession.wrap.querySelector('.xterm-screen') ||
-            termTouchSession.wrap.querySelector('.xterm-scrollable-element');
-          if (wheelTarget) {
-            try {
-              wheelTarget.dispatchEvent(new WheelEvent('wheel', {
-                deltaY: stepY * 1.5,
-                deltaMode: 0,
-                bubbles: true,
-                cancelable: true
-              }));
-            } catch (_) {}
-          }
-          var sbEl = termTouchSession.wrap.querySelector('.xterm-scrollable-element');
-          if (sbEl && sbEl.__vscTouchSbEntry) {
-            showTouchScrollbarBriefly(sbEl.__vscTouchSbEntry);
-          }
+      var now = Date.now();
+      var dt = Math.max(1, now - termTouchSession.lastTime);
+      var stepY = termTouchSession.lastY - t.clientY;
+      termTouchSession.lastY = t.clientY;
+      termTouchSession.lastTime = now;
+
+      if (termTouchSession.moved) {
+        if (e.cancelable) e.preventDefault();
+        var instV = stepY / dt;
+        termTouchSession.velocityPxPerMs = (termTouchSession.velocityPxPerMs * 0.45) + (instV * 0.55);
+        if (Math.abs(stepY) >= 0.5) {
+          scrollTerminalByPx(termTouchSession.wrap, termTouchSession.wrap.xterm || null, stepY, termTouchSession);
         }
-      } else if (termTouchSession.moved && (termSelState.handleStartEl || termSelState.handleEndEl)) {
-        positionTermSelectionOverlays();
       }
-    }, { capture: false, passive: true });
+    }, { capture: false, passive: false });
 
     document.body.addEventListener('touchend', function(e) {
       if (termLongPressTimer) {
@@ -5376,7 +5919,14 @@
         termHoldTriggeredThisTouch = false;
         return;
       }
-      if (!s || s.moved || dragSession || bodyHadOpenMenuAtTouchStart || hadOpenContextMenuAtTouchStart) return;
+      if (!s) return;
+      if (s.moved) {
+        if (Date.now() - s.lastTime <= 90 && Math.abs(s.velocityPxPerMs) > 0.12) {
+          startTermMomentum(s.wrap, s.velocityPxPerMs, s.scrollAccum);
+        }
+        return;
+      }
+      if (dragSession || bodyHadOpenMenuAtTouchStart || hadOpenContextMenuAtTouchStart) return;
       if (findOpenContextViews().length > 0) return;
       var t = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0] : null;
       if (t && (Math.abs(t.clientX - s.startX) > 10 || Math.abs(t.clientY - s.startY) > 10)) return;
@@ -5401,6 +5951,8 @@
       }
       termHoldTriggeredThisTouch = false;
       termTouchSession = null;
+      stopTermMomentum();
     }, { capture: false, passive: true });
   }
 })();
+

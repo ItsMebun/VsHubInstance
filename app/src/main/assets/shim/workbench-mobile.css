@@ -2751,3 +2751,64 @@ body,
   color: var(--vscode-button-foreground, #FFFFFF) !important;
 }
 
+/* ===================================================================== */
+/* Editor Text Selection Drag Handles (Monaco)                           */
+/* ===================================================================== */
+[data-vsc-role="editor-handle-start"],
+[data-vsc-role="editor-handle-end"] {
+  position: fixed !important;
+  z-index: 940 !important;
+  width: 28px !important;
+  height: 36px !important;
+  background: var(--vscode-focusBorder, #5B9DFF) !important;
+  border: 2px solid var(--vscode-editor-background, #14171D) !important;
+  box-sizing: border-box !important;
+  box-shadow: none !important;
+  touch-action: none !important;
+  user-select: none !important;
+  opacity: 0.94 !important;
+}
+
+[data-vsc-role="editor-handle-start"] {
+  border-radius: 50% 0 50% 50% !important;
+}
+
+[data-vsc-role="editor-handle-end"] {
+  border-radius: 0 50% 50% 50% !important;
+}
+
+/* ===================================================================== */
+/* Terminal Jump-to-Bottom Floating Action Button                        */
+/* ===================================================================== */
+[data-vsc-role="term-jump-bottom"] {
+  position: fixed !important;
+  z-index: 935 !important;
+  display: none !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 4px !important;
+  min-width: 44px !important;
+  min-height: 44px !important;
+  padding: 0 12px !important;
+  border-radius: 999px !important;
+  background: var(--vscode-button-background, #5B9DFF) !important;
+  color: var(--vscode-button-foreground, #0B111E) !important;
+  border: 1px solid var(--vscode-widget-border, rgba(255, 255, 255, 0.22)) !important;
+  box-shadow: none !important;
+  font-size: 13px !important;
+  font-weight: 700 !important;
+  line-height: 1 !important;
+  white-space: nowrap !important;
+  touch-action: manipulation !important;
+  cursor: pointer !important;
+  user-select: none !important;
+  box-sizing: border-box !important;
+}
+
+[data-vsc-role="term-jump-bottom"][data-vsc-visible="true"] {
+  display: inline-flex !important;
+}
+
+[data-vsc-role="term-jump-bottom"]:active {
+  opacity: 0.82 !important;
+}

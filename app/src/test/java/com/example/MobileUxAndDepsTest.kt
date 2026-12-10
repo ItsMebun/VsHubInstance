@@ -78,9 +78,10 @@ class MobileUxAndDepsTest {
     @Test
     fun testEditorWebViewFocusTrapDpadArrowsSelectAllAndDeleteHandling() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val dispatchedScripts = mutableListOf<String>()
+        val dispatchedScripts = java.util.Collections.synchronizedList(mutableListOf<String>())
         val wv = object : EditorWebView(context) {
             override fun evaluateJavascript(script: String, resultCallback: android.webkit.ValueCallback<String>?) {
+                assertEquals("evaluateJavascript must run on main thread", android.os.Looper.getMainLooper(), android.os.Looper.myLooper())
                 dispatchedScripts.add(script)
             }
         }
@@ -110,6 +111,7 @@ class MobileUxAndDepsTest {
             assertTrue(wv.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code)))
             assertTrue(wv.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code)))
         }
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
         assertTrue(dispatchedScripts.any { it.contains("ArrowLeft") })
         assertTrue(dispatchedScripts.any { it.contains("ArrowRight") })
         assertTrue(dispatchedScripts.any { it.contains("ArrowUp") })
@@ -119,6 +121,7 @@ class MobileUxAndDepsTest {
         dispatchedScripts.clear()
         injector.onEditorSelectionChanged(token, true)
         assertTrue(wv.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)))
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
         assertTrue(dispatchedScripts.any { it.contains("performEditAction") && it.contains("deleteSelection") })
 
         // InputConnection context menu SelectAll + deleteSurroundingText
@@ -128,18 +131,96 @@ class MobileUxAndDepsTest {
         assertTrue((outAttrs.imeOptions and EditorInfo.IME_FLAG_NO_EXTRACT_UI) != 0)
         dispatchedScripts.clear()
         assertTrue(ic!!.performContextMenuAction(android.R.id.selectAll))
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
         assertTrue(dispatchedScripts.any { it.contains("performEditAction") && it.contains("selectAll") })
 
         dispatchedScripts.clear()
         assertTrue(ic.deleteSurroundingText(1, 0))
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
         assertTrue(dispatchedScripts.any { it.contains("performEditAction") && it.contains("deleteSelection") })
 
-        // At col 0 without selection, deleteSurroundingText falls back to Backspace raw key
-        injector.onEditorSelectionChanged(token, false)
-        injector.onEditableFocusKindChanged(token, "terminal")
+        // Simulate Chromium ImeThread calling sendKeyEvent & deleteSurroundingText off the main thread
         dispatchedScripts.clear()
-        assertTrue(ic.deleteSurroundingText(1, 0))
+        injector.onEditorSelectionChanged(token, false)
+        injector.onEditableFocusKindChanged(token, "monaco")
+        var bgError: Throwable? = null
+        val imeThread = Thread({
+            try {
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT))
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN))
+                injector.onEditableFocusKindChanged(token, "terminal")
+                ic.deleteSurroundingText(1, 0)
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+                ic.performContextMenuAction(android.R.id.selectAll)
+            } catch (t: Throwable) {
+                bgError = t
+            }
+        }, "ImeThread")
+        imeThread.start()
+        imeThread.join(5000)
+        assertNull("ImeThread key dispatch must not throw", bgError)
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertTrue(dispatchedScripts.any { it.contains("ArrowRight") })
+        assertTrue(dispatchedScripts.any { it.contains("ArrowDown") })
         assertTrue(dispatchedScripts.any { it.contains("dispatchKey") && it.contains("Backspace") })
+        assertTrue(dispatchedScripts.any { it.contains("performEditAction") && it.contains("selectAll") })
+
+        // Destroyed WebView drops further JS dispatches without throwing
+        wv.destroy()
+        dispatchedScripts.clear()
+        injector.dispatchRawKey(wv, "ArrowUp", "ArrowUp", 38)
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertTrue("Destroyed WebView must not evaluate scripts", dispatchedScripts.isEmpty())
+    }
+
+    @Test
+    fun testCrashLoggerRenderProcessGoneAndManifestConfigChanges() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val file = CrashLogger.logFile(context)
+        if (file.exists()) file.delete()
+
+        CrashLogger.log(context, "TEST_CRASH", "Simulated bridge error", RuntimeException("boom"))
+        val tail = CrashLogger.readTail(context, maxLines = 200)
+        assertTrue(tail.contains("[TEST_CRASH]"))
+        assertTrue(tail.contains("Simulated bridge error"))
+
+        // Verify InstanceActivity declares required configChanges flags so soft/hardware keyboard toggles don't recreate it
+        val actInfo = context.packageManager.getActivityInfo(
+            android.content.ComponentName(context, InstanceActivity::class.java),
+            0
+        )
+        val cfg = actInfo.configChanges
+        val requiredFlags = android.content.pm.ActivityInfo.CONFIG_KEYBOARD or
+            android.content.pm.ActivityInfo.CONFIG_KEYBOARD_HIDDEN or
+            android.content.pm.ActivityInfo.CONFIG_ORIENTATION or
+            android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE or
+            android.content.pm.ActivityInfo.CONFIG_NAVIGATION
+        assertEquals(requiredFlags, cfg and requiredFlags)
+
+        // Verify WebViewConfigurator onRenderProcessGone notifies handler with crash metadata and logs it
+        val wv = android.webkit.WebView(context)
+        var capturedDidCrash: Boolean? = null
+        var capturedPriority: Int? = null
+        WebViewConfigurator.configure(
+            webView = wv,
+            fileChooserHandler = null,
+            renderProcessGoneHandler = object : WebViewConfigurator.RenderProcessGoneHandler {
+                override fun onRenderProcessGone(didCrash: Boolean, rendererPriorityAtExit: Int?) {
+                    capturedDidCrash = didCrash
+                    capturedPriority = rendererPriorityAtExit
+                }
+            }
+        )
+        val client = wv.webViewClient
+        val detail = object : android.webkit.RenderProcessGoneDetail() {
+            override fun didCrash(): Boolean = true
+            override fun rendererPriorityAtExit(): Int = android.webkit.WebView.RENDERER_PRIORITY_IMPORTANT
+        }
+        assertTrue(client.onRenderProcessGone(wv, detail))
+        assertEquals(true, capturedDidCrash)
+        assertEquals(android.webkit.WebView.RENDERER_PRIORITY_IMPORTANT, capturedPriority)
+        val logAfter = CrashLogger.readTail(context, maxLines = 200)
+        assertTrue(logAfter.contains("[RENDERER_GONE]"))
     }
 
     @Test
@@ -147,25 +228,40 @@ class MobileUxAndDepsTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val mobileJs = context.assets.open("shim/workbench-mobile.js").bufferedReader().use { it.readText() }
         val mobileCss = context.assets.open("shim/workbench-mobile.css").bufferedReader().use { it.readText() }
+        val defaultsJson = context.assets.open("shim/mobile-defaults.json").bufferedReader().use { it.readText() }
+        val defaultsObj = org.json.JSONObject(defaultsJson)
 
-        // Editor floating long-press menu
+        // Terminal scrollback & smooth scrolling defaults
+        assertTrue(defaultsObj.optInt("terminal.integrated.scrollback", 0) >= 5000)
+        assertTrue(defaultsObj.optBoolean("terminal.integrated.smoothScrolling", false))
+
+        // Editor floating long-press menu & draggable selection handles
         assertTrue(mobileJs.contains("editor-touch-menu"))
         assertTrue(mobileJs.contains("editor-touch-btn"))
+        assertTrue(mobileJs.contains("editor-handle-start"))
+        assertTrue(mobileJs.contains("editor-handle-end"))
+        assertTrue(mobileJs.contains("id: 'undo'"))
         assertTrue(mobileCss.contains("""[data-vsc-role="editor-touch-menu"]"""))
         assertTrue(mobileCss.contains("""[data-vsc-role="editor-touch-btn"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-role="editor-handle-start"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-role="editor-handle-end"]"""))
 
-        // Termux-style touch selection handles & keyboard selection mode
+        // Termux-style touch selection handles, keyboard selection mode, full-surface scrolling, and jump-to-bottom button
         assertTrue(mobileJs.contains("term-touch-menu"))
         assertTrue(mobileJs.contains("term-handle-start"))
         assertTrue(mobileJs.contains("term-handle-end"))
         assertTrue(mobileJs.contains("term-sel-cursor"))
         assertTrue(mobileJs.contains("term-sel-badge"))
         assertTrue(mobileJs.contains("term-sel-status"))
+        assertTrue(mobileJs.contains("term-jump-bottom"))
+        assertTrue(mobileJs.contains("startTermMomentum"))
+        assertFalse(mobileJs.contains("if (!termTouchSession.isOnScreen)"))
         assertTrue(mobileCss.contains("""[data-vsc-role="term-touch-menu"]"""))
         assertTrue(mobileCss.contains("""[data-vsc-role="term-handle-start"]"""))
         assertTrue(mobileCss.contains("""[data-vsc-role="term-handle-end"]"""))
         assertTrue(mobileCss.contains("""[data-vsc-role="term-sel-cursor"]"""))
         assertTrue(mobileCss.contains("""[data-vsc-role="term-sel-badge"]"""))
+        assertTrue(mobileCss.contains("""[data-vsc-role="term-jump-bottom"]"""))
 
         // CI guards on mobile assets
         val strippedJs = mobileJs

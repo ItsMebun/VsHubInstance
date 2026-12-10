@@ -584,6 +584,7 @@ class ServerProcess(
                 if (nodeExecutable == null || !nodeExecutable.exists() || !nodeExecutable.canExecute()) {
                     val msg = "Node.js executable not found or not executable in nativeLibraryDir ($nativeLibDir)"
                     Log.e(TAG, msg)
+                    CrashLogger.log(context, "SERVER_FATAL", msg)
                     isRunning.set(false)
                     onError(msg)
                     return
@@ -593,6 +594,7 @@ class ServerProcess(
                 if (!serverMainJs.exists()) {
                     val msg = "Server main entry file not found at: ${serverMainJs.absolutePath}"
                     Log.e(TAG, msg)
+                    CrashLogger.log(context, "SERVER_FATAL", msg)
                     isRunning.set(false)
                     onError(msg)
                     return
@@ -739,6 +741,14 @@ class ServerProcess(
                     return
                 }
 
+                if (exitCode != 0 || readinessTimedOut.get()) {
+                    CrashLogger.log(
+                        context,
+                        "SERVER_EXIT",
+                        "Server exited unexpectedly exitCode=$exitCode port=$port timedOut=${readinessTimedOut.get()} lastErr=$lastErr"
+                    )
+                }
+
                 // Reset retry counter if the server previously ran stably for >= HEALTHY_UPTIME_RESET_MS.
                 val settledReadyAt = readyAtMs.get()
                 if (ServerRetryPolicy.shouldResetCrashCounter(settledReadyAt, exitAtMs)) {
@@ -754,6 +764,7 @@ class ServerProcess(
                 )
                 if (failureKind == ServerRetryPolicy.FailureKind.PERMANENT) {
                     Log.e(TAG, "Permanent server failure detected (exit=$exitCode); aborting retries.")
+                    CrashLogger.log(context, "SERVER_FATAL", "Permanent server failure exitCode=$exitCode: $lastErrorMessage")
                     isRunning.set(false)
                     onError("Server cannot start: $lastErrorMessage")
                     return
@@ -775,6 +786,7 @@ class ServerProcess(
             } catch (e: Exception) {
                 lastErrorMessage = e.message ?: e.toString()
                 Log.e(TAG, "Error in server process execution", e)
+                CrashLogger.log(context, "SERVER_EXCEPTION", "Server execution exception: $lastErrorMessage", e)
                 if (!isStoppedExplicitly.get() && runEpoch.get() == epoch) {
                     crashCount++
                     if (crashCount < ServerRetryPolicy.MAX_RETRIES) {
@@ -792,6 +804,7 @@ class ServerProcess(
             } else {
                 "Server crashed repeatedly (${ServerRetryPolicy.MAX_RETRIES} attempts). Check Server Log for details."
             }
+            CrashLogger.log(context, "SERVER_FATAL", details)
             onError(details)
         }
     }

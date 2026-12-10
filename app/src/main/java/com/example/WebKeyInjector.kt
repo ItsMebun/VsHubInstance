@@ -1,5 +1,7 @@
 package com.example
 
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -180,6 +182,7 @@ class WebKeyInjector(
         }
     }
 
+    @Volatile
     var modifierState: ModifierState = ModifierState()
         private set
 
@@ -195,14 +198,40 @@ class WebKeyInjector(
     var hasEditorSelection: Boolean = false
         private set
 
+    private val modifierLock = Any()
     private val lastTapTimesMs = mutableMapOf<String, Long>()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-    fun toggleModifier(keyId: String): ModifierState {
+    fun resetFocusState() {
+        isEditableOrTerminalFocused = false
+        focusKind = FocusKind.NONE
+        hasEditorSelection = false
+    }
+
+    internal fun evaluateJsSafely(webView: WebView?, js: String) {
+        if (webView == null) return
+        if ((webView as? EditorWebView)?.isWebViewDestroyed == true) return
+        val runner = Runnable {
+            try {
+                if ((webView as? EditorWebView)?.isWebViewDestroyed == true) return@Runnable
+                webView.evaluateJavascript(js, null)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Ignored WebView JS dispatch error: ${t.message}")
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runner.run()
+        } else {
+            mainHandler.post(runner)
+        }
+    }
+
+    fun toggleModifier(keyId: String): ModifierState = synchronized(modifierLock) {
         val nextLatch = when (modifierState.latchOf(keyId)) {
             ModifierLatch.OFF -> ModifierLatch.ARMED
             ModifierLatch.ARMED, ModifierLatch.LOCKED -> ModifierLatch.OFF
         }
-        return setModifierLatch(keyId, nextLatch)
+        setModifierLatchLocked(keyId, nextLatch)
     }
 
     /**
@@ -214,7 +243,7 @@ class WebKeyInjector(
     fun tapModifier(
         keyId: String,
         nowMs: Long = android.os.SystemClock.uptimeMillis()
-    ): ModifierState {
+    ): ModifierState = synchronized(modifierLock) {
         val prevTap = lastTapTimesMs[keyId] ?: -1L
         val currentLatch = modifierState.latchOf(keyId)
         val nextLatch = when (currentLatch) {
@@ -236,10 +265,10 @@ class WebKeyInjector(
                 ModifierLatch.OFF
             }
         }
-        return setModifierLatch(keyId, nextLatch)
+        setModifierLatchLocked(keyId, nextLatch)
     }
 
-    private fun setModifierLatch(keyId: String, latch: ModifierLatch): ModifierState {
+    private fun setModifierLatchLocked(keyId: String, latch: ModifierLatch): ModifierState {
         val active = latch != ModifierLatch.OFF
         modifierState = when (keyId) {
             "ctrl" -> modifierState.copy(ctrl = active, ctrlLatch = latch)
@@ -250,7 +279,7 @@ class WebKeyInjector(
         return modifierState
     }
 
-    fun consumeOneShotModifiers(): ModifierState {
+    fun consumeOneShotModifiers(): ModifierState = synchronized(modifierLock) {
         val nextCtrlLatch = if (modifierState.ctrlLatch == ModifierLatch.LOCKED) ModifierLatch.LOCKED else ModifierLatch.OFF
         val nextAltLatch = if (modifierState.altLatch == ModifierLatch.LOCKED) ModifierLatch.LOCKED else ModifierLatch.OFF
         val nextShiftLatch = if (modifierState.shiftLatch == ModifierLatch.LOCKED) ModifierLatch.LOCKED else ModifierLatch.OFF
@@ -262,13 +291,23 @@ class WebKeyInjector(
             altLatch = nextAltLatch,
             shiftLatch = nextShiftLatch
         )
-        return modifierState
+        modifierState
     }
 
-    fun clearModifiers(): ModifierState {
+    fun consumeOneShotAndSync(webView: WebView?) {
+        val hadArmed = modifierState.anyArmed
+        if (!hadArmed) return
+        consumeOneShotModifiers()
+        if (webView != null) {
+            syncModifiersToWebView(webView)
+        }
+        onModifiersClearedFromPage()
+    }
+
+    fun clearModifiers(): ModifierState = synchronized(modifierLock) {
         lastTapTimesMs.clear()
         modifierState = ModifierState()
-        return modifierState
+        modifierState
     }
 
     @JavascriptInterface
@@ -312,7 +351,7 @@ class WebKeyInjector(
         webView ?: return
         val actionJson = JSONObject.quote(action)
         val js = "window.__vscodiumKeys && window.__vscodiumKeys.performEditAction && window.__vscodiumKeys.performEditAction($actionJson);"
-        webView.evaluateJavascript(js, null)
+        evaluateJsSafely(webView, js)
     }
 
     fun dispatchRawKey(
@@ -329,7 +368,7 @@ class WebKeyInjector(
         val keyJson = JSONObject.quote(key)
         val codeJson = JSONObject.quote(domCode)
         val js = "window.__vscodiumKeys && window.__vscodiumKeys.dispatchKey($keyJson, $codeJson, $keyCode, $ctrl, $alt, $shift, $toWorkbench);"
-        webView.evaluateJavascript(js, null)
+        evaluateJsSafely(webView, js)
     }
 
     fun syncModifiersToWebView(webView: WebView?) {
@@ -339,7 +378,7 @@ class WebKeyInjector(
         val altLocked = m.altLatch == ModifierLatch.LOCKED
         val shiftLocked = m.shiftLatch == ModifierLatch.LOCKED
         val js = "window.__vscodiumKeys && window.__vscodiumKeys.setModifiers(${m.ctrl}, ${m.alt}, ${m.shift}, $ctrlLocked, $altLocked, $shiftLocked);"
-        webView.evaluateJavascript(js, null)
+        evaluateJsSafely(webView, js)
     }
 
     internal fun resolveDispatch(spec: KeySpec): ResolvedDispatch {
@@ -365,7 +404,7 @@ class WebKeyInjector(
             val keyJson = JSONObject.quote(resolved.key)
             val codeJson = JSONObject.quote(resolved.domCode)
             val js = "window.__vscodiumKeys && window.__vscodiumKeys.dispatchKey($keyJson, $codeJson, ${resolved.keyCode}, ${resolved.ctrl}, ${resolved.alt}, ${resolved.shift}, ${spec.toWorkbench});"
-            webView.evaluateJavascript(js, null)
+            evaluateJsSafely(webView, js)
         }
 
         if (resolved.shouldConsumeLatchedModifiers) {
@@ -532,6 +571,9 @@ class WebKeyInjector(
 
                 function fireKey(key, code, keyCode, ctrlKey, altKey, shiftKey, toWorkbench) {
                     var target = document.activeElement;
+                    if (!toWorkbench && (!target || target === document.body || target === document.documentElement) && editableKind && editableKind !== 'none') {
+                        target = resolveEditableTarget();
+                    }
                     if (!target || target === document.documentElement) {
                         target = document.body || document.documentElement;
                     }
@@ -857,6 +899,19 @@ class WebKeyInjector(
                             try { document.execCommand('insertText', false, text); } catch (_) {}
                             syncSelectionState(false);
                         }).catch(function() {});
+                        return true;
+                    }
+
+                    if (action === 'undo' || action === 'redo') {
+                        window.__vscAllSelected = false;
+                        var isRedo = action === 'redo';
+                        if (kind === 'monaco') {
+                            fireKey(isRedo ? 'Z' : 'z', 'KeyZ', 90, true, false, isRedo, false);
+                            setTimeout(syncSelectionState, 20);
+                            return true;
+                        }
+                        try { document.execCommand(action); } catch (_) {}
+                        syncSelectionState();
                         return true;
                     }
 

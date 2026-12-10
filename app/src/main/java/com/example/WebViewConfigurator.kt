@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -50,7 +51,7 @@ object WebViewConfigurator {
     }
 
     interface RenderProcessGoneHandler {
-        fun onRenderProcessGone()
+        fun onRenderProcessGone(didCrash: Boolean = true, rendererPriorityAtExit: Int? = null)
     }
 
     interface RetryHandler {
@@ -367,6 +368,7 @@ object WebViewConfigurator {
                 }
             }
 
+            @Deprecated("Deprecated in Java")
             override fun onReceivedError(
                 view: WebView?,
                 errorCode: Int,
@@ -375,6 +377,11 @@ object WebViewConfigurator {
             ) {
                 Log.e(TAG, "WebView error [$errorCode]: $description. URL: $failingUrl")
                 if (WebViewCrashGuard.isLoopbackUriString(failingUrl)) {
+                    CrashLogger.log(
+                        context,
+                        "WEBVIEW_ERROR",
+                        "Main frame error code=$errorCode desc=${description.orEmpty()} url=${failingUrl.orEmpty()}"
+                    )
                     errorHandler?.onMainFrameLoadError(errorCode, description ?: "Error loading page", failingUrl ?: "")
                 }
             }
@@ -389,13 +396,28 @@ object WebViewConfigurator {
                 val failingUrl = failingUri?.toString() ?: ""
                 Log.e(TAG, "WebView error [${error?.errorCode}]: ${error?.description}. URL: $failingUrl, isMainFrame=$isMainFrame")
                 if (isMainFrame && WebViewCrashGuard.isLoopbackUri(failingUri)) {
+                    CrashLogger.log(
+                        context,
+                        "WEBVIEW_ERROR",
+                        "Main frame error code=${error?.errorCode ?: -1} desc=${error?.description} url=$failingUrl"
+                    )
                     errorHandler?.onMainFrameLoadError(error?.errorCode ?: -1, error?.description?.toString() ?: "Error loading page", failingUrl)
                 }
             }
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                Log.e(TAG, "WebView render process crashed! didCrash=${detail?.didCrash()}")
-                renderProcessGoneHandler?.onRenderProcessGone()
+                val didCrash = detail?.didCrash() ?: true
+                val priority = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    detail?.rendererPriorityAtExit()
+                } else {
+                    null
+                }
+                CrashLogger.log(
+                    context,
+                    "RENDERER_GONE",
+                    "WebView render process gone didCrash=$didCrash priorityAtExit=$priority url=${view?.url ?: ""}"
+                )
+                renderProcessGoneHandler?.onRenderProcessGone(didCrash, priority)
                 return true
             }
 
@@ -444,8 +466,21 @@ object WebViewConfigurator {
             }
 
             override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
-                if (isDebuggable && consoleMessage != null) {
-                    Log.d(TAG, "[WebView Console] ${consoleMessage.message()} -- line ${consoleMessage.lineNumber()}")
+                if (consoleMessage != null) {
+                    val level = consoleMessage.messageLevel()
+                    val msg = "${consoleMessage.message()} (${consoleMessage.sourceId()}:${consoleMessage.lineNumber()})"
+                    when (level) {
+                        ConsoleMessage.MessageLevel.ERROR -> {
+                            Log.e(TAG, "[WebView Console ERROR] $msg")
+                            CrashLogger.log(context, "WEBVIEW_CONSOLE_ERROR", msg)
+                        }
+                        ConsoleMessage.MessageLevel.WARNING -> {
+                            Log.w(TAG, "[WebView Console WARN] $msg")
+                        }
+                        else -> if (isDebuggable) {
+                            Log.d(TAG, "[WebView Console] $msg")
+                        }
+                    }
                 }
                 return super.onConsoleMessage(consoleMessage)
             }
