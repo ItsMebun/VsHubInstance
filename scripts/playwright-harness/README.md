@@ -2,7 +2,7 @@
 
 Captures mobile viewport screenshots of the VSCodium web workbench (`vscodium-reh-web-linux-x64-1.143.17232`) across portrait (`360x800`, `390x844`, `412x915`, `600x960`) and landscape (`844x390`, `915x412`) with touch enabled.
 
-> **Important limitation**: Desktop Playwright Chromium only approximates Android System WebView. IME soft-keyboard resizing, Android `WindowInsets`, hardware keyboard suppression, `TouchAccessoryBar`, native Compose dialogs, and WebView Multi-Profile behavior **must still be verified on a real Android device** (see `UI_COVERAGE.md` / `PROGRESS.md` device checklists).
+> **Important limitation**: Desktop Playwright Chromium only approximates Android System WebView. IME soft-keyboard resizing, Android `WindowInsets`, hardware keyboard suppression, `TouchAccessoryBar`, native Compose dialogs, and WebView Multi-Profile behavior **must still be verified on a real Android device**.
 
 ## Single Source of Truth
 
